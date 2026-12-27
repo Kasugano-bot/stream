@@ -43,6 +43,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -769,6 +770,24 @@ class SharedStreamRecorderTest {
                 assertTrue("Audio timestamps must be strictly monotonic", t.timestampMs > prevAudioTs)
                 prevAudioTs = t.timestampMs
             }
+        }
+    }
+
+    @Test
+    fun advertisedCodecCannotOverrideTheBytesAlreadyRecorded() {
+        val avc = makeAvcNaluTag(0, true, byteArrayOf(0x65, 0x7f))
+        val hevc = makeRawFlvTag(9, 0, byteArrayOf(0x1c, 1, 0, 0, 0, 0x26))
+        val enhanced = makeRawFlvTag(9, 0, byteArrayOf(0x91.toByte()) + "hvc1".toByteArray() + byteArrayOf(0, 0, 0))
+        for ((first, next) in listOf(avc to hevc, hevc to avc, avc to enhanced, enhanced to avc)) {
+            val muxer = FlvRecordingMuxer()
+            val output = ByteArrayOutputStream()
+            muxer.onFlvHeader(1, makeFlvHeader(1))
+            muxer.onFlvTag(1, first, 9, 0, 0, true, false, output)
+            val before = output.toByteArray()
+            assertThrows(FlvCodecChangedException::class.java) {
+                muxer.onFlvTag(2, next, 9, 100, 100, true, true, output)
+            }
+            assertArrayEquals(before, output.toByteArray())
         }
     }
 

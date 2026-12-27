@@ -318,7 +318,7 @@ class StreamPlayerController internal constructor(
     private val drainingFlvRegistrations = ArrayList<FlvTapListenerRegistration>(2)
     private var activeFlvSplicer: FlvTagSplicer? = null
     private var activeFlvSourceGeneration: Long = 0L
-    private var activeFlvRecordingStream: PlayableStream? = null
+    private var activeRecordingStream: PlayableStream? = null
     internal val hlsTapHub = HlsStreamTapHub()
     private var activeHlsTapSubscription: HlsTapSubscriptionHandle? = null
     private var attachedSurfaceView: SurfaceView? = null
@@ -3069,7 +3069,8 @@ class StreamPlayerController internal constructor(
     }
 
     private class FlvTapListenerRegistration(
-        val listener: FlvStreamTapListener
+        val listener: FlvStreamTapListener,
+        val videoCodec: String?
     ) {
         @Volatile var latestStream: PlayableStream? = null
         val closed = AtomicBoolean(false)
@@ -3213,8 +3214,8 @@ class StreamPlayerController internal constructor(
 
     internal fun recordingSource(room: LiveRoom, selected: PlayableStream): PlayableStream =
         synchronized(tapLock) {
-            activeFlvRecordingStream?.takeIf {
-                !released && !activeCandidateIsHls && !it.currentQuality.isAudioOnly &&
+            activeRecordingStream?.takeIf {
+                !released && activeCandidateIsHls == isHlsStream(it) && !it.currentQuality.isAudioOnly &&
                     isSameLiveRoom(it, room, selected)
             } ?: selected
         }
@@ -3224,6 +3225,9 @@ class StreamPlayerController internal constructor(
         val current = _currentStream.value ?: return false
         if (!isSameLiveRoom(current, room, stream)) return false
         if (isHlsStream(stream) != activeCandidateIsHls) return false
+        if (!activeCandidateIsHls && _activePlaybackLine.value?.videoCodec != stream.currentLine.videoCodec) {
+            return false
+        }
         if (!userWantsPlay || isAudioFocusSuppressed()) return false
         val state = currentPlaybackState
         if (state == Player.STATE_IDLE || state == Player.STATE_ENDED) return false
@@ -3277,8 +3281,8 @@ class StreamPlayerController internal constructor(
             // Dekker store-before-load ordering: publish activeFlvTapListener BEFORE taking
             // snapshotBootstrap so concurrent Segment-0 header / codec sequence-header commits
             // on ExoPlayer's Loader thread can never slip between snapshot and listener publish!
-            val reg = FlvTapListenerRegistration(listener)
-            reg.latestStream = activeFlvRecordingStream
+            val reg = FlvTapListenerRegistration(listener, stream.currentLine.videoCodec)
+            reg.latestStream = activeRecordingStream
             val sub = FlvTapSubscriptionHandle(reg)
             activeFlvTapRegistration = reg
             activeFlvTapSubscription = sub
@@ -3404,7 +3408,7 @@ class StreamPlayerController internal constructor(
                 mediaSourceGeneration.incrementAndGet()
                 playbackRoutes = null
                 _activePlaybackLine.value = null
-                activeFlvRecordingStream = null
+                activeRecordingStream = null
                 activeFlvSplicer = null
                 activeFlvSourceGeneration = 0L
                 hlsRegsToAwait.addAll(hlsTapHub.clearNoWait(detachActiveListener = true))
@@ -3631,7 +3635,7 @@ class StreamPlayerController internal constructor(
                     if (released || playbackGeneration.get() != playbackGen || playbackRoutes !== routes ||
                         mediaSourceGeneration.get() != sourceGen || routes.active !== active
                     ) return@activation
-                    activeFlvRecordingStream = recordingStream
+                    activeRecordingStream = recordingStream
                     activeFlvTapRegistration?.latestStream = recordingStream
                 }
                 controllerScope.launch {
@@ -3733,7 +3737,8 @@ class StreamPlayerController internal constructor(
     ): MediaSource {
         val isHls = isHlsCandidate(candidate)
         val hasIncompatibleAttachedTap = synchronized(tapLock) {
-            (isHls && activeFlvTapSubscription != null) || (!isHls && activeHlsTapSubscription != null)
+            activeFlvTapRegistration?.let { isHls || it.videoCodec != candidate.line.videoCodec } == true ||
+                (!isHls && activeHlsTapSubscription != null)
         }
         if (hasIncompatibleAttachedTap) {
             detachActiveTap(REASON_TAP_DETACHED_FORMAT_CHANGED, clearHlsCache = true)
@@ -3746,13 +3751,18 @@ class StreamPlayerController internal constructor(
         cancelActiveFlvRequests()
 
         if (isHls) {
+            val initialDemuxedAudio = candidate.hasExternalDemuxedAudio ||
+                (candidate.url == baseStream.url.trim() && baseStream.hasExternalDemuxedAudio)
             synchronized(tapLock) {
-                activeFlvRecordingStream = null
+                activeRecordingStream = if (candidate.url == baseStream.url && isHlsStream(baseStream) &&
+                    candidate.line == baseStream.currentLine && initialDemuxedAudio == baseStream.hasExternalDemuxedAudio
+                ) baseStream else baseStream.copy(
+                    url = candidate.url, currentLine = candidate.line, format = StreamFormat.HLS,
+                    headers = candidate.headers, hasExternalDemuxedAudio = initialDemuxedAudio
+                )
                 activeFlvSplicer = null
                 activeFlvSourceGeneration = 0L
             }
-            val initialDemuxedAudio = candidate.hasExternalDemuxedAudio ||
-                (candidate.url == baseStream.url.trim() && baseStream.hasExternalDemuxedAudio)
             hlsTapHub.advanceSourceGeneration(
                 sourceGeneration = sourceGen,
                 initialIncompatibleExternalAudio = initialDemuxedAudio
@@ -3760,7 +3770,7 @@ class StreamPlayerController internal constructor(
             scheduleHlsProactiveRenewalIfNeeded(baseStream)
         } else {
             synchronized(tapLock) {
-                activeFlvRecordingStream = null
+                activeRecordingStream = null
                 activeFlvSplicer = null
                 activeFlvSourceGeneration = sourceGen
             }

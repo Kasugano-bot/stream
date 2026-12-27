@@ -33,6 +33,33 @@ class FlvTag(
     val isSequenceHeader: Boolean
 )
 
+/** Standard FLV codec IDs and enhanced RTMP FourCCs used by the live sources. */
+internal enum class FlvVideoCodec {
+    AVC, HEVC, AV1, VP9;
+
+    companion object {
+        fun read(raw: ByteArray, start: Int = 0, length: Int = raw.size - start): FlvVideoCodec? {
+            if (length <= 15) return null
+            val first = raw[start + 11].toInt() and 0xff
+            if (first and 0x80 == 0) return when (first and 15) {
+                7 -> AVC
+                12 -> HEVC
+                else -> null
+            }
+            if (length < 20) return null
+            var code = 0
+            for (i in 12..15) code = (code shl 8) or (raw[start + i].toInt() and 0xff)
+            return when (code) {
+                0x61766331 -> AVC // avc1
+                0x68766331, 0x68657631 -> HEVC // hvc1, hev1
+                0x61763031 -> AV1 // av01
+                0x76703039 -> VP9 // vp09
+                else -> null
+            }
+        }
+    }
+}
+
 /**
  * Borrowed view of a complete FLV tag inside [FlvDemuxer]'s reusable backing buffer.
  * Valid only during the synchronous [FlvDemuxer.forEachNextTagSlice] callback; callers that need

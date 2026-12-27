@@ -1206,6 +1206,43 @@ class PlayerStreamTapTest {
     }
 
     @Test
+    fun flvCodecChangeDetachesOldRecordingAndOnlyAcceptsCompatibleReattachment() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val player = FakeTapExoPlayer()
+        val controller = StreamPlayerController(
+            ContextWrapper(null), OkHttpClient(), dispatcher, dispatcher,
+            exoPlayerFactory = { player.proxy },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+        fun source(codec: String): PlayableStream {
+            val line = StreamLine(codec, codec, videoCodec = codec)
+            return buildPlayableStream(url = "https://cdn.example.org/$codec.flv")
+                .copy(lines = listOf(line), currentLine = line)
+        }
+        val room = buildRoom()
+        val avc = source("avc")
+        val hevc = source("hevc")
+        fun play(stream: PlayableStream) {
+            controller.playStream(stream)
+            player.emitState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+        }
+        try {
+            play(avc)
+            val original = checkNotNull(controller.attachFlvTap(room, avc, NoopFlvTapListener))
+            play(hevc)
+            assertFalse(original.subscription.isAttached)
+            assertNull(controller.attachFlvTap(room, avc, NoopFlvTapListener))
+            assertTrue(controller.isActivelyStreamingForTap(room, hevc))
+            play(avc)
+            assertNotNull(controller.attachFlvTap(room, avc, NoopFlvTapListener))
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
     fun activatedFlvRenewalRetainsFreshCandidatesAndHeadersAcrossDecoderRebuild() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         for (failPrimary in listOf(false, true)) {

@@ -5,7 +5,11 @@ import io.github.kasuganobot.stream.player.FlvConstants
 import io.github.kasuganobot.stream.player.FlvKeyframeHistory
 import io.github.kasuganobot.stream.player.FlvTag
 import io.github.kasuganobot.stream.player.FlvTagSplicer
+import io.github.kasuganobot.stream.player.FlvVideoCodec
+import java.io.IOException
 import java.io.OutputStream
+
+internal class FlvCodecChangedException : IOException("直播视频编码发生变化，已保留切换前可播放的录像")
 
 /**
  * Single-writer, keyframe-aligned FLV recording muxer capable of:
@@ -62,6 +66,15 @@ internal class FlvRecordingMuxer(
 
     private var emittedVideoSeqPayload: ByteArray? = null
     private var emittedAudioSeqPayload: ByteArray? = null
+    private var videoCodec: FlvVideoCodec? = null
+
+    // A CDN can return bytes that disagree with the advertised line. Never append an
+    // incompatible decoder configuration to the only playable copy of the recording.
+    private fun checkVideoCodec(raw: ByteArray) {
+        val next = FlvVideoCodec.read(raw) ?: return
+        if (videoCodec != null && videoCodec != next) throw FlvCodecChangedException()
+        videoCodec = next
+    }
 
     private var gateAudioTagCount: Int = 0
     private var gateFirstAudioTs: Long = -1L
@@ -80,6 +93,7 @@ internal class FlvRecordingMuxer(
         bootstrap.flvHeaderBytes?.takeIf { it.size >= 9 }?.let { flvHeaderBytes = it }
         bootstrap.scriptTagRaw?.takeIf { it.size >= MIN_FLV_TAG_BYTES }?.let { scriptTagRaw = it }
         bootstrap.videoSeqHeaderTagRaw?.takeIf { it.size >= MIN_FLV_TAG_BYTES }?.let {
+            checkVideoCodec(it)
             videoSeqHeaderTagRaw = it
             seenVideoTagOrSeqHeader = true
             hasVideoTrack = true
@@ -129,6 +143,7 @@ internal class FlvRecordingMuxer(
             }
 
             FlvConstants.TAG_VIDEO -> {
+                checkVideoCodec(raw)
                 hasVideoTrack = true
                 seenVideoTagOrSeqHeader = true
                 if (isSequenceHeader) {

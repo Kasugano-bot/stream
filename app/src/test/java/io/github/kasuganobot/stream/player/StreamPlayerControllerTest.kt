@@ -3472,7 +3472,10 @@ class StreamPlayerControllerTest {
         val backup = if (fallback == StreamFormat.HLS) "https://second.example/live.m3u8" else "https://second.example/live.flv"
         val stream = if (!alternate) initial else initial.copy(
             lines = if (sameLine) initial.lines else initial.lines + second,
-            candidateUrls = listOf(StreamCandidateUrl(second, backup, fallback))
+            candidateUrls = listOf(StreamCandidateUrl(
+                second, backup, fallback, headers = mapOf("X-Route" to "B"),
+                hasExternalDemuxedAudio = fallback == StreamFormat.HLS
+            ))
         )
         fun ready() {
             player.emitPlaybackState(Player.STATE_READY)
@@ -3517,6 +3520,16 @@ class StreamPlayerControllerTest {
             assertEquals(2, player.prepareCount)
             assertEquals(if (alternate) second else initial.currentLine, controller.activePlaybackLine.value)
             ready()
+            if (alternate && fallback == StreamFormat.HLS) {
+                val room = LiveRoom(stream.platform, stream.roomId, title = "Test", streamerName = "Test")
+                val source = controller.recordingSource(room, stream)
+                assertEquals(backup, source.url)
+                assertEquals(StreamFormat.HLS, source.format)
+                assertEquals(second, source.currentLine)
+                assertEquals("B", source.headers["X-Route"])
+                assertTrue(source.hasExternalDemuxedAudio)
+                assertTrue(controller.isActivelyStreamingForTap(room, source))
+            }
             rebuffer()
             advanceTimeBy(3_000)
             assertEquals(priorRefreshes + 1, controller.stallRecoveryCount.value)

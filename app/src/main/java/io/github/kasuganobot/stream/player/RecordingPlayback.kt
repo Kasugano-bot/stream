@@ -48,14 +48,7 @@ internal fun probeRecordedFlv(input: InputStream): RecordingFlvInfo? {
                 }
                 if (tag.type == FlvConstants.TAG_VIDEO && observed and 1 == 0) {
                     observed = observed or 1
-                    val offset = tag.offset + 11
-                    val first = tag.buffer[offset].toInt() and 0xff
-                    hevc = if (first and 0x80 == 0) first and 15 == 12 else {
-                        tag.length >= 20 && when (String(tag.buffer, offset + 1, 4, Charsets.US_ASCII)) {
-                            "hvc1", "hev1" -> true
-                            else -> false
-                        }
-                    }
+                    hevc = FlvVideoCodec.read(tag.buffer, tag.offset, tag.length) == FlvVideoCodec.HEVC
                 }
             }
         }

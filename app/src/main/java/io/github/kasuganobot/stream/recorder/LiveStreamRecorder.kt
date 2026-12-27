@@ -341,6 +341,8 @@ class LiveStreamRecorder private constructor(
                 }
             } catch (ce: CancellationException) {
                 throw ce
+            } catch (changed: FlvCodecChangedException) {
+                session.recordUnrecoverableGap(changed.message.orEmpty())
             } catch (t: Exception) {
                 if (!session.stopRequested.get()) {
                     session.failureReason = t.localizedMessage ?: "录制流中断"
@@ -486,6 +488,7 @@ class LiveStreamRecorder private constructor(
         fun adoptActivatedRoute() {
             val route = tapAttachment?.latestStream?.invoke() ?: return
             if (isHlsStream(route) || route.currentQuality.isAudioOnly ||
+                route.currentLine.videoCodec != session.initialStream.currentLine.videoCodec ||
                 !StreamPlayerController.isSameLiveRoom(route, session.room, session.initialStream)
             ) return
             // A short resume may reuse exactly the same player request after the
@@ -5036,7 +5039,7 @@ class LiveStreamRecorder private constructor(
         val activatedStream: PlayableStream = candidates[candidateIndex].url.let { requested ->
             if (requested == stream.url.trim()) stream else stream.candidateUrls.firstOrNull {
                 it.format == StreamFormat.FLV && it.url.trim() == requested
-            }?.let { stream.copy(url = requested, currentLine = it.line) } ?: stream
+            }?.let { stream.copy(url = requested, currentLine = it.line, format = StreamFormat.FLV) } ?: stream
         }
 
         fun closeQuietly(session: ActiveRecordingSession) {
@@ -5053,10 +5056,12 @@ class LiveStreamRecorder private constructor(
         stream: PlayableStream,
         startIndex: Int
     ): OpenedFlvConnection {
-        if (isHlsStream(stream)) throw IOException("续录线路格式已变更，无法接入 FLV 录像")
+        val codec = session.initialStream.currentLine.videoCodec
         val seen = LinkedHashSet<String>()
         val candidates = ArrayList<FlvCandidate>()
-        if (stream.url.isNotBlank() && seen.add(stream.url.trim())) {
+        if (!isHlsStream(stream) && stream.currentLine.videoCodec == codec &&
+            stream.url.isNotBlank() && seen.add(stream.url.trim())
+        ) {
             val requested = stream.url.trim()
             val selected = stream.candidateUrls.firstOrNull {
                 it.format == StreamFormat.FLV && it.url.trim() == requested && it.line.id == stream.currentLine.id
@@ -5064,11 +5069,14 @@ class LiveStreamRecorder private constructor(
             candidates.add(FlvCandidate(requested, mergeStreamHeaders(stream, selected?.headers.orEmpty())))
         }
         for (c in stream.candidateUrls) {
-            if (c.format == StreamFormat.FLV && c.url.isNotBlank() && seen.add(c.url.trim())) {
+            if (!StreamPlayerController.isHlsCandidate(c) && c.line.videoCodec == codec &&
+                c.url.isNotBlank() && seen.add(c.url.trim())
+            ) {
                 candidates.add(FlvCandidate(c.url.trim(), mergeStreamHeaders(stream, c.headers)))
             }
         }
 
+        if (candidates.isEmpty()) throw IOException("没有与原录像编码相同的 FLV 线路，无法继续录制")
         var lastErr: IOException? = null
         for (i in startIndex until candidates.size) {
             if (session.stopRequested.get()) throw IOException("Recording stopped")
