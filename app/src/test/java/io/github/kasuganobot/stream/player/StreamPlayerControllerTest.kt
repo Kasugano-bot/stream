@@ -3823,6 +3823,10 @@ class StreamPlayerControllerTest {
         checkRecurringRebuffer(4_500, firstStallMs = 1_528, secondStallMs = 1_189, sameLine = true)
         checkRecurringRebuffer(4_500, firstStallMs = 1_528, secondStallMs = 1_189, fallback = StreamFormat.HLS)
         checkRecurringRebuffer(4_500, firstStallMs = 1_528, secondStallMs = 1_189, recording = true)
+        checkRecurringRebuffer(4_500, firstStallMs = 1_528, secondStallMs = 1_189, expiresAt = 1)
+        checkRecurringRebuffer(4_500, firstStallMs = 1_528, secondStallMs = 1_189, otherCodec = true)
+        // The list becomes stale between arming the early check and its deadline.
+        checkRecurringRebuffer(4_500, firstStallMs = 1_528, playMs = 8_250, secondStallMs = 1_189)
     }
 
     @Test
@@ -3832,25 +3836,37 @@ class StreamPlayerControllerTest {
         checkRecurringRebuffer(5_500, firstStallMs = 1_528, secondStallMs = 1_189) { it.flvInPlaceRecoveryActive.set(true) }
     }
 
+    @Test
+    fun delayedBurstCheckStillUsesTheOriginalTransferDeadline() {
+        for (lateMs in listOf(600L, 1_050L)) {
+            checkRecurringRebuffer(
+                4_500, firstStallMs = 1_528, secondStallMs = 1_189, callbackDelayMs = lateMs
+            ) { it.onRecordingChanged(true) }
+        }
+    }
+
     private fun checkRecurringRebuffer(
         expectedDeadline: Long, firstStallMs: Long = 3_157, playMs: Long = 1_684,
         format: StreamFormat = StreamFormat.FLV, alternate: Boolean = true,
         sameLine: Boolean = false, fallback: StreamFormat = format,
         recording: Boolean = false, splicing: Boolean = false,
-        secondStallMs: Long? = null,
+        secondStallMs: Long? = null, expiresAt: Long? = null,
+        otherCodec: Boolean = false, callbackDelayMs: Long = 0L,
         duringFinalStall: ((StreamPlayerController) -> Unit)? = null
     ) = runTest {
+        var extraElapsedMs = 0L
+        var renewals = 0
         val dispatcher = StandardTestDispatcher(testScheduler)
         val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
         val controller = StreamPlayerController(
             ContextWrapper(null), dummyCallFactory, dispatcher, dispatcher,
             exoPlayerFactory = { player.proxy },
             mediaSourceBuilder = { _, _ -> fakeMediaSource() },
-            clockMs = { testScheduler.currentTime }
+            clockMs = { testScheduler.currentTime + extraElapsedMs }
         )
         val extension = if (format == StreamFormat.HLS) "m3u8" else "flv"
-        val initial = sampleStream(url = "https://first.example/live.$extension", format = format)
-        val second = if (sameLine) initial.currentLine else StreamLine("line2", "线路 2")
+        val initial = sampleStream(url = "https://first.example/live.$extension", format = format, expiresAtEpochSec = expiresAt)
+        val second = if (sameLine) initial.currentLine else StreamLine("line2", "线路 2", videoCodec = if (otherCodec) "hevc" else null)
         val backup = if (fallback == StreamFormat.HLS) "https://second.example/live.m3u8" else "https://second.example/live.flv"
         val stream = if (!alternate) initial else initial.copy(
             lines = if (sameLine) initial.lines else initial.lines + second,
@@ -3883,6 +3899,7 @@ class StreamPlayerControllerTest {
         val priorRefreshes = if (firstStallMs > 4_500L) 1 else 0
         try {
             controller.playStream(stream, onRenewStream = {
+                renewals++
                 if (priorRefreshes == 1 && controller.stallRecoveryCount.value == 1) pending.await() else stream
             })
             ready()
@@ -3913,17 +3930,21 @@ class StreamPlayerControllerTest {
             }
             controller.flvInPlaceRecoveryActive.set(splicing)
             rebuffer()
+            val startMs = testScheduler.currentTime
             if (duringFinalStall != null) {
                 advanceTimeBy(750)
                 duringFinalStall(controller)
+                extraElapsedMs = callbackDelayMs
             }
-            advanceTimeBy(expectedDeadline - 1 - if (duringFinalStall != null) 750L else 0L)
+            val elapsed = testScheduler.currentTime - startMs + extraElapsedMs
+            advanceTimeBy(expectedDeadline - elapsed - 1)
             runCurrent()
             assertEquals(priorRefreshes, controller.stallRecoveryCount.value)
             advanceTimeBy(1)
             runCurrent()
             assertEquals(priorRefreshes + 1, controller.stallRecoveryCount.value)
             assertEquals(2, player.prepareCount)
+            if (expectedDeadline == 1_200L) assertEquals(0, renewals)
             assertEquals(if (alternate) second else initial.currentLine, controller.activePlaybackLine.value)
             ready()
             if (alternate && fallback == StreamFormat.HLS) {
