@@ -99,6 +99,7 @@ class KuaishouExtractor internal constructor(
     )
 
     override val platform: Platform = Platform.KUAISHOU
+    override val serializesRoomDetails: Boolean = true
 
     internal val qrLoginClient: KuaishouQrLoginClient = KuaishouQrLoginClient(
         httpClient = httpClient,

@@ -313,8 +313,7 @@ class DanmakuLaneAllocator<TPayload> {
     private var laneRightmostX: FloatArray = FloatArray(laneArrayCapacity)
     private var laneRightmostWidth: FloatArray = FloatArray(laneArrayCapacity)
     private var laneRightmostSpeed: FloatArray = FloatArray(laneArrayCapacity)
-    private var topLaneOccupied: BooleanArray = BooleanArray(laneArrayCapacity)
-    private var bottomLaneOccupied: BooleanArray = BooleanArray(laneArrayCapacity)
+    private var laneHasFixed = BooleanArray(laneArrayCapacity)
 
     private var viewportWidthPx: Float = 0f
     private var viewportHeightPx: Float = 0f
@@ -690,8 +689,7 @@ class DanmakuLaneAllocator<TPayload> {
 
         for (lane in 0 until laneCount) {
             laneHasScroll[lane] = false
-            topLaneOccupied[lane] = false
-            bottomLaneOccupied[lane] = false
+            laneHasFixed[lane] = false
         }
 
         for (i in 0 until _activeBullets.size) {
@@ -711,14 +709,14 @@ class DanmakuLaneAllocator<TPayload> {
                     }
                 }
 
-                DanmakuType.TOP -> topLaneOccupied[lane] = true
-                DanmakuType.BOTTOM -> bottomLaneOccupied[lane] = true
+                DanmakuType.TOP, DanmakuType.BOTTOM -> laneHasFixed[lane] = true
                 else -> Unit
             }
         }
 
         var openScrollEdgeLanes = 0
         for (lane in 0 until laneCount) {
+            if (laneHasFixed[lane]) continue
             if (!laneHasScroll[lane] ||
                 laneRightmostX[lane] + laneRightmostWidth[lane] +
                 DanmakuKinematics.DEFAULT_SPAWN_GAP_PX <= viewportWidthPx
@@ -730,7 +728,7 @@ class DanmakuLaneAllocator<TPayload> {
         val maxTopLane = min(max(0, laneCount / 2), laneCount - 1)
         var openTopLanes = 0
         for (lane in 0..maxTopLane) {
-            if (!topLaneOccupied[lane]) {
+            if (!laneHasFixed[lane] && !laneHasScroll[lane]) {
                 openTopLanes++
             }
         }
@@ -738,7 +736,7 @@ class DanmakuLaneAllocator<TPayload> {
         val minBottomLane = if (laneCount > 2) (laneCount / 2) + 1 else 0
         var openBottomLanes = 0
         for (lane in (laneCount - 1) downTo minBottomLane) {
-            if (!bottomLaneOccupied[lane]) {
+            if (!laneHasFixed[lane] && !laneHasScroll[lane]) {
                 openBottomLanes++
             }
         }
@@ -831,27 +829,21 @@ class DanmakuLaneAllocator<TPayload> {
             recycleQueuedBullet(item)
             spawnedThisFrame++
 
-            when (mode) {
-                DanmakuType.SCROLL -> {
-                    activeScrollingCount++
-                    laneHasScroll[lane] = true
-                    laneRightmostX[lane] = startX
-                    laneRightmostWidth[lane] = measured.widthPx
-                    laneRightmostSpeed[lane] = speed
-                    openScrollEdgeLanes = (openScrollEdgeLanes - 1).coerceAtLeast(0)
-                }
-
-                DanmakuType.TOP -> {
-                    topLaneOccupied[lane] = true
-                    openTopLanes = (openTopLanes - 1).coerceAtLeast(0)
-                }
-
-                DanmakuType.BOTTOM -> {
-                    bottomLaneOccupied[lane] = true
-                    openBottomLanes = (openBottomLanes - 1).coerceAtLeast(0)
-                }
-
-                else -> Unit
+            // Fixed comments occupy the whole lane for their lifetime. The first scrolling
+            // comment also closes that lane to fixed comments, including in single-lane layouts.
+            if (!laneHasScroll[lane]) {
+                if (lane <= maxTopLane) openTopLanes--
+                if (lane >= minBottomLane) openBottomLanes--
+            }
+            openScrollEdgeLanes--
+            if (mode == DanmakuType.SCROLL) {
+                activeScrollingCount++
+                laneHasScroll[lane] = true
+                laneRightmostX[lane] = startX
+                laneRightmostWidth[lane] = measured.widthPx
+                laneRightmostSpeed[lane] = speed
+            } else {
+                laneHasFixed[lane] = true
             }
         }
 
@@ -868,6 +860,7 @@ class DanmakuLaneAllocator<TPayload> {
         return when (mode) {
             DanmakuType.SCROLL -> {
                 for (lane in 0 until laneCount) {
+                    if (laneHasFixed[lane]) continue
                     if (DanmakuKinematics.canFitScrollLane(
                             hasLastBullet = laneHasScroll[lane],
                             lastX = laneRightmostX[lane],
@@ -885,14 +878,14 @@ class DanmakuLaneAllocator<TPayload> {
 
             DanmakuType.TOP -> {
                 for (lane in 0..maxTopLane) {
-                    if (!topLaneOccupied[lane]) return lane
+                    if (!laneHasFixed[lane] && !laneHasScroll[lane]) return lane
                 }
                 -1
             }
 
             DanmakuType.BOTTOM -> {
                 for (lane in (laneCount - 1) downTo minBottomLane) {
-                    if (!bottomLaneOccupied[lane]) return lane
+                    if (!laneHasFixed[lane] && !laneHasScroll[lane]) return lane
                 }
                 -1
             }
@@ -912,8 +905,7 @@ class DanmakuLaneAllocator<TPayload> {
         laneRightmostX = FloatArray(newCap)
         laneRightmostWidth = FloatArray(newCap)
         laneRightmostSpeed = FloatArray(newCap)
-        topLaneOccupied = BooleanArray(newCap)
-        bottomLaneOccupied = BooleanArray(newCap)
+        laneHasFixed = BooleanArray(newCap)
     }
 
     private fun recordRecentEnqueue(displayText: String, nowMs: Long) {

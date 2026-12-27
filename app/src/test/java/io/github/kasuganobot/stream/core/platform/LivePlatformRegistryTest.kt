@@ -49,6 +49,7 @@ class LivePlatformRegistryTest {
 
     private class FakePlatformExtractor(
         override val platform: Platform,
+        override val serializesRoomDetails: Boolean = false,
         private val onGetPopularRooms: suspend (Int) -> Result<List<LiveRoom>> = { Result.success(emptyList()) },
         private val onSearchRooms: suspend (String, Int) -> Result<List<LiveRoom>> = { _, _ -> Result.success(emptyList()) },
         private val onRefreshBatch: (suspend (List<LiveRoom>) -> Map<String, LiveRoom>?)? = null,
@@ -94,6 +95,31 @@ class LivePlatformRegistryTest {
         isFollowed = isFollowed,
         isPinned = isPinned
     )
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun serializedDetailsWaitOutsideTheTimeoutAndLeaveCapacityForOtherPlatforms() = runTest {
+        val starts = mutableListOf<Long>()
+        var otherAt = -1L
+        val registry = LivePlatformRegistry(listOf(
+            FakePlatformExtractor(Platform.KUAISHOU, serializesRoomDetails = true) { id ->
+                starts.add(currentTime)
+                delay(1_200)
+                Result.success(sampleRoom(Platform.KUAISHOU, id, title = "fresh"))
+            },
+            FakePlatformExtractor(Platform.TWITCH) { id ->
+                otherAt = currentTime
+                Result.success(sampleRoom(Platform.TWITCH, id, title = "fresh"))
+            }
+        ))
+        val rooms = (1..7).map { sampleRoom(Platform.KUAISHOU, it.toString()) } +
+            sampleRoom(Platform.TWITCH, "other")
+        val refreshed = registry.refreshRoomsStatus(rooms, concurrency = 2)
+        assertEquals(rooms.map { it.roomId }, refreshed.map { it.roomId })
+        assertTrue(refreshed.all { it.title == "fresh" })
+        assertEquals((0..6).map { it * 1_200L }, starts)
+        assertEquals(0L, otherAt)
+    }
 
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test

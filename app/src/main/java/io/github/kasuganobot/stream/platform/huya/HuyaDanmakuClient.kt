@@ -9,6 +9,7 @@ import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
 import io.github.kasuganobot.stream.platform.DanmakuConnectionEvents
+import io.github.kasuganobot.stream.platform.DanmakuReconnectBackoff
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -44,7 +45,7 @@ class HuyaDanmakuClient internal constructor(
     private val httpClient: OkHttpClient = NetworkClientFactory.apiClient,
     private val wsUrl: String = WS_DANMAKU_URL,
     private val heartbeatIntervalMs: Long = DEFAULT_HEARTBEAT_INTERVAL_MS,
-    private val baseReconnectDelayMs: Long = DEFAULT_RECONNECT_BASE_DELAY_MS,
+    baseReconnectDelayMs: Long = DEFAULT_RECONNECT_BASE_DELAY_MS,
     private val roomResolver: (suspend (String) -> HuyaExtractor.HuyaRoomSnapshot)? = null
 ) : DanmakuClient {
 
@@ -78,7 +79,7 @@ class HuyaDanmakuClient internal constructor(
     private var connectJob: Job? = null
     private var heartbeatJob: Job? = null
     private var reconnectJob: Job? = null
-    private var reconnectAttempt: Int = 0
+    private val backoff = DanmakuReconnectBackoff(baseReconnectDelayMs)
 
     internal val isScopeActiveForTest: Boolean
         get() = synchronized(lock) { scope?.isActive == true }
@@ -86,7 +87,7 @@ class HuyaDanmakuClient internal constructor(
     override fun connect() {
         synchronized(lock) {
             if (!running.compareAndSet(false, true)) return
-            reconnectAttempt = 0
+            backoff.reset()
             val clientScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             scope = clientScope
             launchConnectionAttemptLocked(clientScope, delayMs = 0L)
@@ -223,11 +224,11 @@ class HuyaDanmakuClient internal constructor(
                     if (!running.get()) {
                         false
                     } else if (webSocket === activeWebSocket) {
-                        reconnectAttempt = 0
+                        backoff.opened()
                         true
                     } else if (activeWebSocket == null && activeListener === this) {
                         activeWebSocket = webSocket
-                        reconnectAttempt = 0
+                        backoff.opened()
                         true
                     } else {
                         false
@@ -341,9 +342,7 @@ class HuyaDanmakuClient internal constructor(
             val currentScope = scope ?: return
             if (!running.get()) return
             reconnectJob?.cancel()
-            val shift = reconnectAttempt.coerceAtMost(4)
-            reconnectAttempt++
-            val backoffMs = (baseReconnectDelayMs shl shift).coerceAtMost(MAX_RECONNECT_BACKOFF_MS)
+            val backoffMs = backoff.nextDelayMs()
             reconnectJob = currentScope.launch {
                 delay(backoffMs)
                 if (!running.get()) return@launch
@@ -367,7 +366,6 @@ class HuyaDanmakuClient internal constructor(
         const val WS_DANMAKU_URL = "wss://cdnws.api.huya.com"
         const val DEFAULT_HEARTBEAT_INTERVAL_MS = 60_000L
         internal const val DEFAULT_RECONNECT_BASE_DELAY_MS = 2_000L
-        private const val MAX_RECONNECT_BACKOFF_MS = 30_000L
 
         const val CMD_REGISTER_USER_INFO = 1
         const val CMD_WUP_HEARTBEAT = 3

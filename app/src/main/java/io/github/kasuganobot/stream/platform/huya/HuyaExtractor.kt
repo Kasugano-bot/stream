@@ -69,6 +69,7 @@ class HuyaExtractor internal constructor(
     )
 
     override val platform: Platform = Platform.HUYA
+    override val serializesRoomDetails: Boolean = true
 
     internal val qrLoginClient: HuyaQrLoginClient = HuyaQrLoginClient(
         httpClient = httpClient,

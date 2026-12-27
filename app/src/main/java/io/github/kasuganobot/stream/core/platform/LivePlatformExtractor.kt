@@ -227,6 +227,9 @@ data class RoomPageResult(
 interface LivePlatformExtractor {
     val platform: Platform
 
+    /** Detail requests that share a snapshot lock or a rate limiter should queue outside timeouts. */
+    val serializesRoomDetails: Boolean get() = false
+
     suspend fun getPopularRooms(page: Int = 1): Result<List<LiveRoom>>
     suspend fun getPopularRoomPage(page: Int = 1): Result<RoomPageResult> =
         getPopularRooms(page).map { RoomPageResult(rooms = it, hasMore = null) }
@@ -575,6 +578,8 @@ class LivePlatformRegistry(
                 val extractor = extractorMap[platform]
                     ?: return@async entries.map { it.index to it.value }
 
+                // A waiting request must not consume a global slot or its own 6s network budget.
+                val platformSlots = Semaphore(if (extractor.serializesRoomDetails) 1 else concurrency.coerceAtLeast(1))
                 var batchTimedOut = false
                 val batchResolved: Map<String, LiveRoom> = try {
                     withTimeout(CROSS_PLATFORM_QUERY_TIMEOUT_MS) {
@@ -599,27 +604,29 @@ class LivePlatformRegistry(
                         async { idx to saved }
                     } else {
                         async {
-                            semaphore.withPermit {
-                                val resolved = try {
-                                    withTimeoutOrNull(CROSS_PLATFORM_QUERY_TIMEOUT_MS) {
-                                        extractor.getRoomDetail(saved.roomId)
-                                    }?.fold(
-                                        onSuccess = { fresh -> mergeRefreshedRoom(saved, fresh) },
-                                        onFailure = {
+                            platformSlots.withPermit {
+                                semaphore.withPermit {
+                                    val resolved = try {
+                                        withTimeoutOrNull(CROSS_PLATFORM_QUERY_TIMEOUT_MS) {
+                                            extractor.getRoomDetail(saved.roomId)
+                                        }?.fold(
+                                            onSuccess = { fresh -> mergeRefreshedRoom(saved, fresh) },
+                                            onFailure = {
+                                                coroutineContext.ensureActive()
+                                                saved
+                                            }
+                                        ) ?: run {
                                             coroutineContext.ensureActive()
                                             saved
                                         }
-                                    ) ?: run {
+                                    } catch (ce: CancellationException) {
+                                        throw ce
+                                    } catch (_: Exception) {
                                         coroutineContext.ensureActive()
                                         saved
                                     }
-                                } catch (ce: CancellationException) {
-                                    throw ce
-                                } catch (_: Exception) {
-                                    coroutineContext.ensureActive()
-                                    saved
+                                    idx to resolved
                                 }
-                                idx to resolved
                             }
                         }
                     }

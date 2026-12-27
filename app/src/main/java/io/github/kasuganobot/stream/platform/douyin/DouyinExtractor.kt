@@ -75,6 +75,7 @@ class DouyinExtractor internal constructor(
     )
 
     override val platform: Platform = Platform.DOUYIN
+    override val serializesRoomDetails: Boolean = true
 
     internal var optionalFallbackTimeoutMs: Long = OPTIONAL_FALLBACK_TIMEOUT_MS
 

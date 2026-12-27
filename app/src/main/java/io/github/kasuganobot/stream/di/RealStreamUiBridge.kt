@@ -230,6 +230,8 @@ class RealStreamUiBridge(
     )
     override val liveRoomState: StateFlow<LiveRoomUiState> = _liveRoomState.asStateFlow()
 
+    private val chatSequence = ChatSequence()
+    private val chatGeneration = MutableStateFlow(0L)
     private val _liveChatMessages = MutableStateFlow<List<DanmakuMessage>>(emptyList())
     override val liveChatMessages: StateFlow<List<DanmakuMessage>> = _liveChatMessages.asStateFlow()
 
@@ -321,6 +323,9 @@ class RealStreamUiBridge(
         private set
 
     private val _isAppInForeground = MutableStateFlow(true)
+    private val feedVisible = combine(_isAppInForeground, _liveRoomState) { foreground, state ->
+        foreground && state.room == null && !state.isInPictureInPicture
+    }
     @Volatile
     private var danmakuSuspendedForPiP = false
     @Volatile
@@ -396,6 +401,7 @@ class RealStreamUiBridge(
             initial = remember { _liveRoomState.snapshotMapped { !it.isPlaying } }
         )
         val wantsPlayback by playerController.wantsActivePlayback.collectAsState()
+        val generation by chatGeneration.collectAsState()
         val isInPiP by isInPiPFlow.collectAsState(
             initial = remember { _liveRoomState.snapshotMapped { it.isInPictureInPicture } }
         )
@@ -410,7 +416,7 @@ class RealStreamUiBridge(
             )
             // A deliberate stop releases the stage and its frozen sprites. Transient
             // buffering or a phone call only pauses the existing animation.
-            if (!isInPiP && wantsPlayback) key(filters) {
+            if (!isInPiP && wantsPlayback) key(filters, generation) {
                 DanmakuStage(
                     messages = incomingDanmakuFlow,
                     config = danmakuConfig,
@@ -973,13 +979,15 @@ class RealStreamUiBridge(
         platform: Platform?,
         page: Int,
         forceRefresh: Boolean
-    ): Result<RoomPageResult> = feedCacheCoordinator.loadExploreRoomPage(
-        platform = platform,
-        page = page,
-        forceRefresh = forceRefresh,
-        annotator = ::annotateFollowState
-    ) {
-        registry.getAggregatedPopularRoomPage(platform = platform, page = page)
+    ): Result<RoomPageResult> = loadVisibleFeed(feedVisible) {
+        feedCacheCoordinator.loadExploreRoomPage(
+            platform = platform,
+            page = page,
+            forceRefresh = forceRefresh,
+            annotator = ::annotateFollowState
+        ) {
+            registry.getAggregatedPopularRoomPage(platform = platform, page = page)
+        }
     }
 
     override suspend fun loadExploreRooms(
@@ -995,24 +1003,28 @@ class RealStreamUiBridge(
     override suspend fun loadCategories(
         platform: Platform,
         forceRefresh: Boolean
-    ): Result<List<LiveCategoryGroup>> = feedCacheCoordinator.loadCategories(
-        platform = platform,
-        forceRefresh = forceRefresh
-    ) {
-        registry.get(platform).getCategories()
+    ): Result<List<LiveCategoryGroup>> = loadVisibleFeed(feedVisible) {
+        feedCacheCoordinator.loadCategories(
+            platform = platform,
+            forceRefresh = forceRefresh
+        ) {
+            registry.get(platform).getCategories()
+        }
     }
 
     override suspend fun loadCategoryRoomPage(
         category: LiveCategory,
         page: Int,
         forceRefresh: Boolean
-    ): Result<RoomPageResult> = feedCacheCoordinator.loadCategoryRoomPage(
-        category = category,
-        page = page,
-        forceRefresh = forceRefresh,
-        annotator = ::annotateFollowState
-    ) {
-        registry.getCategoryRoomPage(category = category, page = page)
+    ): Result<RoomPageResult> = loadVisibleFeed(feedVisible) {
+        feedCacheCoordinator.loadCategoryRoomPage(
+            category = category,
+            page = page,
+            forceRefresh = forceRefresh,
+            annotator = ::annotateFollowState
+        ) {
+            registry.getCategoryRoomPage(category = category, page = page)
+        }
     }
 
     override suspend fun loadCategoryRooms(
@@ -1290,17 +1302,21 @@ class RealStreamUiBridge(
 
             val targetChanged = canFastStart &&
                 streamTargetRoomId(resolvedRoom) != streamTargetRoomId(initialRoom)
+            val chatChanged = canFastStart && (targetChanged || chatTargetChanged(initialRoom, resolvedRoom))
+            if (chatChanged) {
+                stopDanmakuSession()
+                chatGeneration.value++
+                _liveChatMessages.value = emptyList()
+            }
             if (targetChanged) {
                 // A confirmed room may differ from a cached alias. Never renew, resume
                 // or append a recording from that obsolete preliminary source.
                 streamResolveJob?.cancel()
                 streamResolveJob = null
                 playbackIntent.discardSource()
-                stopDanmakuSession()
                 stopActiveRecordingAsync(RecordingStopReason.STREAM_UNAVAILABLE)
                 playerController.discardStream()
                 lastVideoQualityId = null
-                _liveChatMessages.value = emptyList()
                 _liveRoomState.update {
                     it.copy(
                         stream = null, livePopularity = 0L, hasSelectedAudio = false,
@@ -1313,7 +1329,7 @@ class RealStreamUiBridge(
                 prev.copy(
                     room = resolvedRoom,
                     isLoadingRoom = false,
-                    livePopularity = if (prev.livePopularity > 0L) {
+                    livePopularity = if (!chatChanged && prev.livePopularity > 0L) {
                         prev.livePopularity
                     } else {
                         resolvedRoom.viewerCount
@@ -1337,9 +1353,7 @@ class RealStreamUiBridge(
                 return@launch
             }
 
-            val needsSessionStartOrRestart = !canFastStart || targetChanged
-
-            if (needsSessionStartOrRestart) {
+            if ((!canFastStart || chatChanged) && _liveRoomState.value.resolveRetryAtMs == null) {
                 if (_liveRoomState.value.isInPictureInPicture) {
                     danmakuSuspendedForPiP = true
                 } else if (_isAppInForeground.value) {
@@ -1350,7 +1364,7 @@ class RealStreamUiBridge(
             }
 
             // A stop followed by Play can cancel a fast lookup before metadata finishes.
-            if (needsSessionStartOrRestart || (streamResolveJob == null && _liveRoomState.value.stream == null)) {
+            if (!canFastStart || targetChanged || (streamResolveJob == null && _liveRoomState.value.stream == null)) {
                 resolveAndPlayStream(
                     room = resolvedRoom,
                     preferredQualityId = null,
@@ -1658,7 +1672,7 @@ class RealStreamUiBridge(
             // even when the room is quiet, without reconnecting or polling.
             launch {
                 danmakuFiltersFlow.collect { rules ->
-                    if (token != activeRoomSessionToken) return@collect
+                    if (token != activeRoomSessionToken || activeDanmakuClient !== client) return@collect
                     filter = DanmakuFilter(rules, room.platform)
                     synchronized(chatLock) {
                         chatDeque.removeAll(filter::blocks)
@@ -1673,7 +1687,7 @@ class RealStreamUiBridge(
             launch {
                 var lastFlushAtMs = 0L
                 for (signal in chatFlushSignal) {
-                    if (token != activeRoomSessionToken) break
+                    if (token != activeRoomSessionToken || activeDanmakuClient !== client) break
                     val now = monotonicNowMs()
                     val elapsed = if (lastFlushAtMs == 0L) {
                         CHAT_BATCH_WINDOW_MS
@@ -1683,7 +1697,7 @@ class RealStreamUiBridge(
                     if (elapsed < CHAT_BATCH_WINDOW_MS) {
                         delay(CHAT_BATCH_WINDOW_MS - elapsed)
                     }
-                    if (token != activeRoomSessionToken) break
+                    if (token != activeRoomSessionToken || activeDanmakuClient !== client) break
                     val snapshot = synchronized(chatLock) {
                         chatFlushSignal.tryReceive()
                         chatDeque.toList()
@@ -1728,7 +1742,7 @@ class RealStreamUiBridge(
                                 if (chatDeque.size >= CHAT_HISTORY_CAPACITY) {
                                     chatDeque.removeFirst()
                                 }
-                                chatDeque.addLast(event.message)
+                                chatDeque.addLast(chatSequence.append(event.message))
                                 chatFlushSignal.trySend(Unit)
                             }
                         }

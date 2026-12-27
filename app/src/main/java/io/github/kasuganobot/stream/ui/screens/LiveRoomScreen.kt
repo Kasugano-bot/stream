@@ -331,6 +331,12 @@ internal object ChatAutoScrollLogic {
     const val FAST_PREJUMP_DISTANCE_THRESHOLD = 24
     const val FAST_PREJUMP_TAIL_OFFSET = 10
 
+    fun countAfter(messages: List<DanmakuMessage>, lastRead: Long?): Int {
+        if (lastRead == null) return 0
+        val previous = messages.indexOfLast { it.id <= lastRead }
+        return messages.lastIndex - previous
+    }
+
     fun isNearBottom(
         lastVisibleIndex: Int,
         totalItemsCount: Int,
@@ -2228,7 +2234,7 @@ private fun BoundLiveChatPanel(
     val scope = rememberCoroutineScope()
     val isUserDragging by listState.interactionSource.collectIsDraggedAsState()
 
-    var unreadWhileScrolledUp by remember(platform, roomId) { mutableIntStateOf(0) }
+    var unreadAfter by remember(platform, roomId) { mutableStateOf<Long?>(null) }
     var isPinnedToBottom by remember(platform, roomId) { mutableStateOf(true) }
     var hasActiveUserScrollGesture by remember(platform, roomId) { mutableStateOf(false) }
     var isProgrammaticScrollToBottom by remember(platform, roomId) { mutableStateOf(false) }
@@ -2280,33 +2286,26 @@ private fun BoundLiveChatPanel(
             hasActiveUserScrollGesture = hasActiveUserScrollGesture,
             isProgrammaticScrollToBottom = isProgrammaticScrollToBottom
         )
+        if (isPinnedToBottom && !nextPinned) unreadAfter = currentMessages.value.lastOrNull()?.id
         isPinnedToBottom = nextPinned
-        if (nextPinned) {
-            unreadWhileScrolledUp = 0
-        }
+        if (nextPinned) unreadAfter = null
     }
 
     val latestMessageId = messages.lastOrNull()?.id
     LaunchedEffect(latestMessageId) {
         if (latestMessageId == null) {
             lastObservedTailId = null
-            unreadWhileScrolledUp = 0
+            unreadAfter = null
             isPinnedToBottom = true
             return@LaunchedEffect
         }
         val prevTailId = lastObservedTailId
-        lastObservedTailId = latestMessageId
         if (prevTailId == latestMessageId) return@LaunchedEffect
-
-        val newlyArrivedCount = if (prevTailId == null) {
-            0
-        } else {
-            val prevIdx = messages.indexOfLast { it.id == prevTailId }
-            if (prevIdx >= 0) (messages.lastIndex - prevIdx).coerceAtLeast(1) else messages.size
-        }
+        lastObservedTailId = latestMessageId
+        val newlyArrivedCount = ChatAutoScrollLogic.countAfter(messages, prevTailId)
 
         if (isPinnedToBottom) {
-            unreadWhileScrolledUp = 0
+            unreadAfter = null
             if (!isProgrammaticScrollToBottom && !isUserDragging) {
                 if (newlyArrivedCount == 1 && isNearChatBottom) {
                     listState.animateScrollToItem(messages.lastIndex)
@@ -2314,8 +2313,6 @@ private fun BoundLiveChatPanel(
                     listState.scrollToItem(messages.lastIndex)
                 }
             }
-        } else if (newlyArrivedCount > 0) {
-            unreadWhileScrolledUp += newlyArrivedCount
         }
     }
 
@@ -2324,13 +2321,13 @@ private fun BoundLiveChatPanel(
         onMessageAction = { selectedMessage = it },
         listState = listState,
         isPinnedToBottom = isPinnedToBottom,
-        unreadCount = unreadWhileScrolledUp,
+        unreadCount = ChatAutoScrollLogic.countAfter(messages, unreadAfter),
         danmakuConnected = danmakuConnected,
         onScrollToBottom = {
             programmaticScrollJob?.cancel()
             hasActiveUserScrollGesture = false
             isPinnedToBottom = true
-            unreadWhileScrolledUp = 0
+            unreadAfter = null
             if (currentMessages.value.isNotEmpty()) {
                 isProgrammaticScrollToBottom = true
                 programmaticScrollJob = scope.launch {
@@ -2360,7 +2357,7 @@ private fun BoundLiveChatPanel(
                             }
                         }
                         isPinnedToBottom = true
-                        unreadWhileScrolledUp = 0
+                        unreadAfter = null
                     } finally {
                         isProgrammaticScrollToBottom = false
                     }

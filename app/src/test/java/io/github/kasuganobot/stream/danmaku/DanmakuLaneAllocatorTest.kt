@@ -43,6 +43,50 @@ class DanmakuLaneAllocatorTest {
     }
 
     @Test
+    fun singleLaneNeverOverlaysFixedAndMovingCommentsInEitherOrder() {
+        val modes = listOf(DanmakuType.TOP, DanmakuType.BOTTOM, DanmakuType.SCROLL)
+        for (first in modes) {
+            val allocator = DanmakuLaneAllocator<String>()
+            allocator.updateEnvironment(360f, 200f, 360f, 16f, DanmakuConfig(areaFraction = 0.1f))
+            assertEquals(1, allocator.currentLaneMetrics.laneCount)
+            allocator.enqueue(msg(1, "first", first), 0L)
+            modes.filter { it != first }.forEachIndexed { i, mode ->
+                allocator.enqueue(msg(2L + i, "second $i", mode), 0L)
+            }
+            var measured = 0
+            val measure: (String) -> DanmakuLaneAllocator.MeasuredGlyph<String> = {
+                measured++
+                fakeMeasurer(it)
+            }
+            allocator.stepFrame(0f, 0L, measurer = measure)
+            assertEquals(first, allocator.activeBullets.single().mode)
+            assertEquals(1, measured)
+            repeat(10) { allocator.stepFrame(0.1f, 100L * (it + 1), measurer = measure) }
+            assertEquals(first, allocator.activeBullets.single().mode)
+            assertEquals(1, measured)
+            repeat(120) { allocator.stepFrame(0.1f, 1_100L + 100L * it, measurer = measure) }
+            assertTrue(allocator.activeBullets.isEmpty())
+            allocator.enqueue(msg(10, "new", DanmakuType.TOP), 14_000L)
+            allocator.stepFrame(0f, 14_000L, measurer = measure)
+            assertEquals("new", allocator.activeBullets.single().text)
+        }
+    }
+
+    @Test
+    fun twoLanesShareFixedOccupancyAndDoNotLetAScrollThrough() {
+        val allocator = DanmakuLaneAllocator<String>()
+        allocator.updateEnvironment(360f, 200f, 360f, 16f, DanmakuConfig(areaFraction = 0.25f))
+        assertEquals(2, allocator.currentLaneMetrics.laneCount)
+        allocator.enqueue(msg(1, "top", DanmakuType.TOP), 100L)
+        allocator.enqueue(msg(2, "bottom", DanmakuType.BOTTOM), 100L)
+        allocator.enqueue(msg(3, "moving"), 100L)
+        allocator.stepFrame(0f, 100L, measurer = fakeMeasurer)
+        assertEquals(listOf(0, 1), allocator.activeBullets.map { it.lane })
+        allocator.stepFrame(0.1f, 200L, measurer = fakeMeasurer)
+        assertFalse(allocator.hasScrollingBullets)
+    }
+
+    @Test
     fun areaFractionStrictlyBoundsTrackCountAndViewportClipHeight() {
         // Viewport height = 1000px, fontSizePx = 30px -> laneHeightPx = ceil(30 * 1.42) = 43px
         val quarter = DanmakuKinematics.computeLaneMetrics(

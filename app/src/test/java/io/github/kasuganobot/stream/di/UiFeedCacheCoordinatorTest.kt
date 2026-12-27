@@ -10,6 +10,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -400,6 +401,59 @@ class UiFeedCacheCoordinatorTest {
         assertTrue(afterReturn.isSuccess)
         assertEquals(2, followedAttempts.get())
         assertTrue(coordinator.lastFollowedRefreshCompletedAtMs > 0L)
+    }
+
+    @Test
+    fun backgroundAfterTrimCancelsOldAndNewLoadsAndRetriesOnlyWhenTheScreenReturns() = runTest {
+        val coordinator = UiFeedCacheCoordinator(backgroundScope, StandardTestDispatcher(testScheduler)) { testScheduler.currentTime }
+        val visible = MutableStateFlow(true)
+        var attempts = 0
+        var interrupted = 0
+        fun start() = async {
+            loadVisibleFeed(visible) {
+                coordinator.loadExploreRooms(Platform.HUYA, 1, false, { it }) {
+                    if (++attempts <= 2) {
+                        try {
+                            kotlinx.coroutines.awaitCancellation()
+                        } finally {
+                            interrupted++
+                        }
+                    }
+                    Result.success(listOf(sampleRoom(Platform.HUYA, "fresh")))
+                }
+            }
+        }
+        val first = start()
+        runCurrent()
+        coordinator.clearAll()
+        val second = start()
+        runCurrent()
+        assertEquals(2, attempts)
+        visible.value = false
+        coordinator.clearAll(cancelInFlight = true)
+        runCurrent()
+        assertEquals(2, interrupted)
+        assertFalse(first.isCompleted)
+        assertFalse(second.isCompleted)
+        first.cancel()
+        visible.value = true
+        runCurrent()
+        assertEquals("fresh", second.await().getOrThrow().single().roomId)
+        assertEquals(3, attempts)
+        val failed = loadVisibleFeed<Unit>(visible) {
+            attempts++
+            Result.failure(IOException("network"))
+        }
+        assertEquals("network", failed.exceptionOrNull()?.message)
+        assertEquals(4, attempts)
+    }
+
+    @Test
+    fun immediateDispatcherDoesNotReadAnUninitializedJob() = runTest {
+        val coordinator = UiFeedCacheCoordinator(backgroundScope, kotlinx.coroutines.Dispatchers.Unconfined) { 1_000L }
+        assertTrue(coordinator.loadCategories(Platform.DOUYU, false) { Result.success(emptyList()) }.isSuccess)
+        assertTrue(coordinator.refreshFollowedRooms(true, { emptyList() }) { Result.success(emptyList()) }.isSuccess)
+        assertEquals(1_000L, coordinator.lastFollowedRefreshCompletedAtMs)
     }
 
     @Test

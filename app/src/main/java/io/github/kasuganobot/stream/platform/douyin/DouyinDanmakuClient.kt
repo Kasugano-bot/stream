@@ -9,6 +9,7 @@ import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
 import io.github.kasuganobot.stream.platform.DanmakuConnectionEvents
+import io.github.kasuganobot.stream.platform.DanmakuReconnectBackoff
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -55,7 +56,7 @@ class DouyinDanmakuClient internal constructor(
     private val imFetchUrl: String = URL_IM_FETCH,
     private val enableImPrefetch: Boolean = true,
     private val defaultHeartbeatIntervalMs: Long = DEFAULT_HEARTBEAT_INTERVAL_MS,
-    private val baseReconnectDelayMs: Long = DEFAULT_RECONNECT_BASE_DELAY_MS,
+    baseReconnectDelayMs: Long = DEFAULT_RECONNECT_BASE_DELAY_MS,
     private val realRoomIdResolver: (suspend (String) -> String)? = null
 ) : DanmakuClient {
 
@@ -95,7 +96,7 @@ class DouyinDanmakuClient internal constructor(
     private var heartbeatJob: Job? = null
     private var reconnectJob: Job? = null
 
-    private var reconnectAttempt: Int = 0
+    private val backoff = DanmakuReconnectBackoff(baseReconnectDelayMs)
     private var hostCursorIndex: Int = 0
     private var resolvedRealRoomId: String = ""
 
@@ -115,7 +116,7 @@ class DouyinDanmakuClient internal constructor(
     override fun connect() {
         synchronized(lock) {
             if (!running.compareAndSet(false, true)) return
-            reconnectAttempt = 0
+            backoff.reset()
             hostCursorIndex = 0
             heartbeatIntervalMs = defaultHeartbeatIntervalMs
             val clientScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -375,11 +376,11 @@ class DouyinDanmakuClient internal constructor(
                     if (!running.get()) {
                         false
                     } else if (webSocket === activeWebSocket) {
-                        reconnectAttempt = 0
+                        backoff.opened()
                         true
                     } else if (activeWebSocket == null && activeListener === this) {
                         activeWebSocket = webSocket
-                        reconnectAttempt = 0
+                        backoff.opened()
                         true
                     } else {
                         false
@@ -473,7 +474,7 @@ class DouyinDanmakuClient internal constructor(
                     running.get()
                 }
                 if (shouldReconnect) {
-                    val fastFailover = !opened.get() && reconnectAttempt < ctx.candidateHostCount
+                    val fastFailover = !opened.get() && synchronized(lock) { backoff.attempts < ctx.candidateHostCount }
                     if (!fastFailover) {
                         _events.tryEmit(
                             DanmakuEvent.Error("抖音弹幕连接异常: ${t.message ?: t::class.simpleName}")
@@ -528,14 +529,7 @@ class DouyinDanmakuClient internal constructor(
             if (advanceHost) {
                 hostCursorIndex++
             }
-            val delayMs = if (fastHostFailover) {
-                reconnectAttempt++
-                FAST_HOST_FAILOVER_DELAY_MS
-            } else {
-                val shift = reconnectAttempt.coerceAtMost(4)
-                reconnectAttempt++
-                (baseReconnectDelayMs shl shift).coerceAtMost(MAX_RECONNECT_BACKOFF_MS)
-            }
+            val delayMs = backoff.nextDelayMs(if (fastHostFailover) FAST_HOST_FAILOVER_DELAY_MS else null)
             reconnectJob = currentScope.launch {
                 delay(delayMs)
                 if (!running.get()) return@launch
@@ -579,7 +573,6 @@ class DouyinDanmakuClient internal constructor(
 
         internal const val DEFAULT_RECONNECT_BASE_DELAY_MS = 2_000L
         private const val FAST_HOST_FAILOVER_DELAY_MS = 250L
-        private const val MAX_RECONNECT_BACKOFF_MS = 30_000L
         private const val MAX_IM_PREFETCH_BYTES = 2 * 1024 * 1024
 
         private val HEARTBEAT_BYTE_STRING: ByteString = DouyinDanmakuCodec.HEARTBEAT_FRAME.toByteString()

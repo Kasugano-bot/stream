@@ -12,6 +12,25 @@ class DanmakuConnectionEventsTest {
     private val connection = DanmakuConnectionEvents(Any(), events)
 
     @Test
+    fun shortLivedHandshakesBackOffAndStableConnectionsResetTheDelay() {
+        var clock = 0L
+        val backoff = DanmakuReconnectBackoff(2_000) { clock }
+        val delays = List(6) {
+            backoff.opened()
+            clock += 1_000L
+            backoff.nextDelayMs()
+        }
+        assertEquals(listOf(2_000L, 4_000L, 8_000L, 16_000L, 30_000L, 30_000L), delays)
+        backoff.opened()
+        clock += 15_000L
+        assertEquals(2_000L, backoff.nextDelayMs())
+        backoff.reset()
+        assertEquals(0, backoff.attempts)
+        assertEquals(100L, backoff.nextDelayMs(fastFailoverMs = 100L))
+        assertEquals(4_000L, backoff.nextDelayMs())
+    }
+
+    @Test
     fun failedHandshakeAndLateCallbacksDoNotReportAConnection() {
         val failed = Any()
         connection.begin(failed)

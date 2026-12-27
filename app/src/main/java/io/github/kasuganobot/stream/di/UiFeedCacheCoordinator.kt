@@ -10,12 +10,36 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
+
+private class FeedHidden : CancellationException("Feed is no longer visible")
+private class FeedInterrupted(cause: FeedHidden) : IOException("列表暂不可见", cause)
+
+private fun interruptedLoad(message: String, cause: CancellationException): IOException =
+    if (cause is FeedHidden) FeedInterrupted(cause) else IOException(message, cause)
+
+/** Only a still-mounted screen gets to retry. Real network failures go straight to its retry UI. */
+internal suspend fun <T> loadVisibleFeed(
+    visible: Flow<Boolean>,
+    load: suspend () -> Result<T>
+): Result<T> {
+    while (true) {
+        visible.first { it }
+        val result = load()
+        if (result.exceptionOrNull() !is FeedInterrupted) return result
+        // Room entry invalidates the feed before publishing the room on the main dispatcher.
+        yield()
+    }
+}
 
 /**
  * Bounded, thread-safe in-memory feed & category TTL caches with single-flight [Deferred] coalescing,
@@ -32,6 +56,17 @@ internal class UiFeedCacheCoordinator(
     )
 
     private val cacheLock = Any()
+    // Cache eviction, forced refresh and account changes can replace the per-key reference
+    // while an older caller still needs its result. Keep cancellation handles until completion.
+    private val pendingFeedJobs = HashSet<Deferred<*>>()
+
+    private fun trackLocked(job: Deferred<*>) {
+        pendingFeedJobs.add(job)
+        job.invokeOnCompletion {
+            synchronized(cacheLock) { pendingFeedJobs.remove(job) }
+        }
+    }
+
     private var globalEpoch: Long = 0L
     private var anyPlatformEpoch: Long = 0L
     private val platformEpochs = HashMap<Platform, Long>()
@@ -87,9 +122,7 @@ internal class UiFeedCacheCoordinator(
     fun clearAll(cancelInFlight: Boolean = false) {
         val toCancel = if (cancelInFlight) ArrayList<Deferred<*>>() else null
         synchronized(cacheLock) {
-            toCancel?.addAll(inFlightExplorePage1.values)
-            toCancel?.addAll(inFlightCategories.values)
-            toCancel?.addAll(inFlightCategoryRoomsPage1.values)
+            toCancel?.addAll(pendingFeedJobs)
             globalEpoch += 1L
             anyPlatformEpoch += 1L
             explorePage1Cache.clear()
@@ -108,7 +141,7 @@ internal class UiFeedCacheCoordinator(
                 inFlightFollowedRefresh = null
             }
             // Completion handlers may acquire these same locks.
-            for (job in toCancel) job.cancel()
+            for (job in toCancel) job.cancel(FeedHidden())
         }
     }
 
@@ -185,7 +218,7 @@ internal class UiFeedCacheCoordinator(
             }
         } catch (ce: CancellationException) {
             currentCoroutineContext().ensureActive()
-            Result.failure(IOException("已取消列表加载", ce))
+            Result.failure(interruptedLoad("已取消列表加载", ce))
         }
     }
 
@@ -241,6 +274,7 @@ internal class UiFeedCacheCoordinator(
             }
         }
         created = job
+        trackLocked(job)
         if (job.isActive) {
             inFlightExplorePage1[platform] = job
         } else if (latestExploreSeq[platform] == seq) {
@@ -275,7 +309,7 @@ internal class UiFeedCacheCoordinator(
             deferred.await()
         } catch (ce: CancellationException) {
             currentCoroutineContext().ensureActive()
-            Result.failure(IOException("已取消分区加载", ce))
+            Result.failure(interruptedLoad("已取消分区加载", ce))
         }
     }
 
@@ -287,7 +321,7 @@ internal class UiFeedCacheCoordinator(
         val seq = ++fetchSeq
         latestCategoriesSeq[platform] = seq
         lateinit var created: Deferred<Result<List<LiveCategoryGroup>>>
-        created = scope.async(ioDispatcher) {
+        created = scope.async(ioDispatcher, start = CoroutineStart.LAZY) {
             try {
                 val res = try {
                     fetcher()
@@ -315,6 +349,8 @@ internal class UiFeedCacheCoordinator(
             }
         }
         inFlightCategories[platform] = created
+        trackLocked(created)
+        created.start()
         return created
     }
 
@@ -357,7 +393,7 @@ internal class UiFeedCacheCoordinator(
             }
         } catch (ce: CancellationException) {
             currentCoroutineContext().ensureActive()
-            Result.failure(IOException("已取消分区房间加载", ce))
+            Result.failure(interruptedLoad("已取消分区房间加载", ce))
         }
     }
 
@@ -413,6 +449,7 @@ internal class UiFeedCacheCoordinator(
             }
         }
         created = job
+        trackLocked(job)
         if (job.isActive) {
             inFlightCategoryRoomsPage1[key] = job
         } else if (latestCategoryRoomsSeq[key] == seq) {
@@ -446,7 +483,7 @@ internal class UiFeedCacheCoordinator(
                     CompletableDeferred(Result.success(currentFollowedProvider()))
                 } else {
                     lateinit var created: Deferred<Result<LiveRoomList>>
-                    created = scope.async(ioDispatcher) {
+                    created = scope.async(ioDispatcher, start = CoroutineStart.LAZY) {
                         var completedNormally = false
                         try {
                             val res = try {
@@ -468,6 +505,7 @@ internal class UiFeedCacheCoordinator(
                         }
                     }
                     inFlightFollowedRefresh = created
+                    created.start()
                     created
                 }
             }
