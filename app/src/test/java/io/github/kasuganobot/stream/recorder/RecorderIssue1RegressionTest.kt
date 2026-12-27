@@ -4048,6 +4048,11 @@ class RecorderIssue1RegressionTest {
                 runCurrent()
                 val expected = Fmp4Samples.init + Fmp4Samples.group(0, 0)
                 assertEquals(expected.size.toLong(), recorder.activeBytesWritten)
+                if (stopFirst) {
+                    // Wake the suspended receive with a non-media event. Both media
+                    // segments then remain queued for the final drain after prepareStop.
+                    tap.onPlaylistFormatResolved(1L, true, false, 1L)
+                }
                 send(11, Fmp4Samples.group(0, 0))
                 send(12, Fmp4Samples.group(1_080_000, 576_000))
                 if (stopFirst) recorder.prepareStop()
