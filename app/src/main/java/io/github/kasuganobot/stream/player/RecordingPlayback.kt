@@ -18,6 +18,7 @@ import androidx.media3.extractor.mp4.FragmentedMp4Extractor
 import androidx.media3.extractor.text.SubtitleParser
 import androidx.media3.extractor.ts.TsExtractor
 import java.io.InputStream
+import java.util.BitSet
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** Correct only the local read view. Never rewrite an existing recording. */
@@ -25,7 +26,7 @@ internal data class RecordingFlvInfo(
     val hevc: Boolean,
     val extraFlags: Int,
     val unconfirmedAudio: Boolean = false,
-    val earlyAudio: List<Int> = emptyList()
+    val earlyAudio: BitSet = BitSet()
 ) {
     fun patch(buffer: ByteArray, offset: Int, count: Int, position: Long, videoOnly: Boolean) {
         if (position <= 4 && position + count > 4) {
@@ -33,14 +34,14 @@ internal data class RecordingFlvInfo(
             val flags = buffer[index].toInt() or extraFlags
             buffer[index] = (if (videoOnly) flags and 4.inv() else flags).toByte()
         }
-        if (earlyAudio.isEmpty() || position > earlyAudio.last()) return
+        if (position >= earlyAudio.length()) return
         // Media3 cannot enqueue an AAC sample before it has a format. Ignore only
         // those incomplete tags, keeping every byte offset and the later ASC intact.
-        var i = earlyAudio.binarySearch(position.toInt())
-        if (i < 0) i = i.inv()
-        while (i < earlyAudio.size && earlyAudio[i] < position + count) {
-            val index = offset + (earlyAudio[i++] - position).toInt()
+        var i = earlyAudio.nextSetBit(position.toInt())
+        while (i >= 0 && i < position + count) {
+            val index = offset + (i - position).toInt()
             if ((buffer[index].toInt() and 31) == FlvConstants.TAG_AUDIO) buffer[index] = 0
+            i = earlyAudio.nextSetBit(i + 1)
         }
     }
 }
@@ -52,7 +53,8 @@ internal fun probeRecordedFlv(input: InputStream): RecordingFlvInfo? {
     var observed = 0
     var hevc = false
     var bytesRead = 0
-    val earlyAudio = ArrayList<Int>()
+    // One bit per probed byte bounds even a long run of malformed tiny tags.
+    val earlyAudio = BitSet()
     // Never scan the whole recording for a missing stream. Typical files need just the first read.
     for (chunk in 0 until 128) {
         val size = input.read(scratch)
@@ -70,8 +72,8 @@ internal fun probeRecordedFlv(input: InputStream): RecordingFlvInfo? {
                     // decoder. Do not turn a viewable legacy video into a stalled A/V file.
                     if (format != 10 || (tag.isSequenceHeader && tag.length >= 19)) {
                         observed = observed or 4
-                    } else if (earlyAudio.size < 512) {
-                        earlyAudio.add(bytesRead - demux.pendingBytes)
+                    } else {
+                        earlyAudio.set(bytesRead - demux.pendingBytes)
                     }
                 }
                 if (tag.type == FlvConstants.TAG_VIDEO && observed and 1 == 0) {
@@ -86,7 +88,7 @@ internal fun probeRecordedFlv(input: InputStream): RecordingFlvInfo? {
     return RecordingFlvInfo(
         hevc, observed and flags.inv(),
         unconfirmedAudio = observed == 1 && flags and 4 != 0,
-        earlyAudio = if (observed and 4 != 0) earlyAudio else emptyList()
+        earlyAudio = if ((observed or flags) and 4 != 0) earlyAudio else BitSet()
     )
 }
 

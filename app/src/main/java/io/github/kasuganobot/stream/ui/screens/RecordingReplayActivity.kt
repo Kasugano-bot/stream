@@ -95,18 +95,25 @@ internal class RecordingReplayActivity : ComponentActivity() {
                 player = exo
                 val item = MediaItem.fromUri(uri)
                 var prepared = false
+                var retryQueued = false
                 fun retryUnconfirmedAudio(): Boolean {
-                    if (info?.unconfirmedAudio != true || prepared || !videoOnly.compareAndSet(false, true)) {
-                        return false
-                    }
+                    if (retryQueued) return true
+                    if (info?.unconfirmedAudio != true || prepared || videoOnly.get()) return false
+                    retryQueued = true
                     // Always attempt the declared audio first. Its configuration might
                     // simply be farther into the recording than the bounded probe.
                     lifecycleScope.launch {
                         yield() // Let the failed player's callback finish before preparing again.
                         lifecycle.currentStateFlow.first { it.isAtLeast(Lifecycle.State.STARTED) }
+                        retryQueued = false
                         if (player === exo && !isFinishing && !prepared) {
-                            exo.setMediaItem(item)
-                            exo.prepare()
+                            videoOnly.set(true)
+                            try {
+                                exo.setMediaItem(item)
+                                exo.prepare()
+                            } catch (_: IllegalStateException) {
+                                error = "无法读取录像，请确认文件仍在设备上"
+                            }
                         }
                     }
                     return true

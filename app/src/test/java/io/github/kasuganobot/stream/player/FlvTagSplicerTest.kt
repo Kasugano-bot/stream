@@ -1072,16 +1072,26 @@ class FlvTagSplicerTest {
             assertTrue(info.unconfirmedAudio)
             val view = input.copyOf()
             info.patch(view, 0, view.size, 0, videoOnly = false)
-            assertArrayEquals(input, view)
+            assertEquals(5, view[4].toInt())
+            if (input.size > video.size) {
+                assertEquals(8, input[video.size].toInt())
+                assertEquals(0, view[video.size].toInt())
+            }
             info.patch(view, 0, view.size, 0, videoOnly = true)
             assertEquals(1, view[4].toInt())
             assertEquals(5, input[4].toInt())
             assertNull(extractWithRealMedia3FlvExtractor(view).tracks[8])
         }
-        val input = video + early + early + config + speech
+        val input = ByteArrayOutputStream().apply {
+            write(video)
+            repeat(513) { write(early) }
+            write(config)
+            write(speech)
+        }.toByteArray()
         val info = checkNotNull(probeRecordedFlv(input.inputStream()))
         assertFalse(info.unconfirmedAudio)
-        assertEquals(listOf(video.size, video.size + early.size), info.earlyAudio)
+        assertEquals(513, info.earlyAudio.cardinality())
+        assertTrue(info.earlyAudio[video.size + 512 * early.size])
         for (chunkSize in listOf(1, 7, 16_384)) {
             val view = byteArrayOf(11, 22) + input
             for (i in input.indices step chunkSize) {
