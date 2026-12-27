@@ -4004,6 +4004,76 @@ class RecorderIssue1RegressionTest {
     }
 
     @Test
+    fun restartedHlsPlayerSkipsTwoReplayedStandaloneSegmentsAfterRenumberingAndCountsOnlyFreshMedia() {
+        val (room, stream) = sampleHlsRoomAndStream("https://example.com/live.m3u8")
+        val playing = AtomicBoolean(true)
+        lateinit var tap: HlsStreamTapListener
+        val provider = object : LiveStreamTapProvider {
+            override fun isActivelyStreamingForTap(room: LiveRoom, stream: PlayableStream) = playing.get()
+            override fun attachFlvTap(room: LiveRoom, stream: PlayableStream, listener: FlvStreamTapListener) = null
+            override fun attachHlsTap(
+                room: LiveRoom, stream: PlayableStream, listener: HlsStreamTapListener
+            ): HlsTapAttachment {
+                tap = listener
+                return HlsTapAttachment(SimpleSubscription {}, HlsTapBootstrap(1, true, false, false, null, null, null, null))
+            }
+        }
+        fun send(generation: Long, seq: Long, payload: String) {
+            val bytes = payload.toByteArray()
+            tap.onMediaSegment(
+                HlsTappedSegment(
+                    sourceGeneration = generation, url = "https://cdn-$generation.example.com/$seq.ts",
+                    sequenceNumber = seq, byteRange = null, partIndex = null, usesFmp4InitMap = false,
+                    initMapCacheKey = null, initMapUrl = null, initMapByteRange = null, durationSec = 3.0,
+                    chunks = listOf(bytes), chunkLengths = intArrayOf(bytes.size), totalBytes = bytes.size,
+                    sourceScopeKey = "gen:$generation:${stream.url}", sourceScopeRevision = generation
+                )
+            )
+        }
+        val manifest = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:3
+            #EXT-X-MEDIA-SEQUENCE:101
+            #EXTINF:3,
+            101.ts
+            #EXTINF:3,
+            102.ts
+        """.trimIndent()
+        var output: File? = null
+        val recorder = LiveStreamRecorder(
+            callFactory = fakeCallFactory { req ->
+                when (req.url.encodedPath) {
+                    "/live.m3u8" -> textResponse(req, manifest)
+                    "/101.ts" -> binaryResponse(req, "B".toByteArray())
+                    "/102.ts" -> binaryResponse(req, "C".toByteArray())
+                    else -> errorResponse(req, 404)
+                }
+            },
+            sinkFactory = createTempSinkFactory { output = it },
+            tapProvider = provider
+        )
+        try {
+            recorder.startRecording(room, stream)
+            send(1, 100, "A")
+            awaitCondition { recorder.activeBytesWritten >= 1 }
+            playing.set(false)
+            awaitCondition(timeoutMs = 6_000L) { recorder.activeBytesWritten >= 3 }
+            playing.set(true)
+            send(2, 1, "B")
+            send(2, 2, "C")
+            send(2, 3, "D")
+            send(2, 4, "D")
+            awaitCondition { recorder.activeBytesWritten >= 5 }
+            val saved = checkNotNull(recorder.stopRecording())
+            assertEquals("ABCDD", output!!.readText())
+            assertEquals(15L, saved.durationSec)
+            assertFalse(saved.isPartial)
+        } finally {
+            recorder.release()
+        }
+    }
+
+    @Test
     fun resumedHlsTapTakesOverBeforeRetryingAnExpiredStandaloneSegment() {
         val (room, stream) = sampleHlsRoomAndStream("https://example.com/live.m3u8")
         val playing = AtomicBoolean(true)
