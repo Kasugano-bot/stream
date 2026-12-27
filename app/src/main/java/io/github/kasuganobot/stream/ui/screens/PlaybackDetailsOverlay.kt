@@ -3,11 +3,14 @@ package io.github.kasuganobot.stream.ui.screens
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -42,6 +45,7 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -89,13 +93,21 @@ internal fun PlaybackDetailsOverlay(
             // Changing address visibility can add dozens of lines above the viewport.
             // Keep live samples stable, but always reveal the start of a newly expanded URL.
             val scroll = remember(data?.generation, expanded) { ScrollState(0) }
+            val address = remember(data?.generation, expanded) { AddressSelection<PlaybackDetails>() }
             Column {
                 Row(
                     Modifier.fillMaxWidth().padding(start = 12.dp, end = 3.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text("详细信息", fontSize = 14.sp, color = Color.White, fontWeight = FontWeight.Bold)
-                    Text(
+                    if (address.pinned) {
+                        TextButton(
+                            onClick = address::resume,
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(0.dp),
+                            colors = ButtonDefaults.textButtonColors(contentColor = Ice)
+                        ) { Text("恢复实时", fontSize = 12.sp, maxLines = 1) }
+                    } else Text(
                         when {
                             state.isBuffering || state.isResolvingStream -> "连接中"
                             state.isPlaying -> if (state.isListening) "仅音频" else "播放中"
@@ -141,7 +153,7 @@ internal fun PlaybackDetailsOverlay(
                             color = Hint, fontSize = 12.sp
                         )
                     } else {
-                        PlaybackDetailRows(data, state, expanded, compact)
+                        PlaybackDetailRows(data, state, expanded, compact, address)
                     }
                 }
                 if (scroll.maxValue in 1 until Int.MAX_VALUE) {
@@ -162,12 +174,14 @@ private fun PlaybackDetailRows(
     data: PlaybackDetails,
     state: LiveRoomUiState,
     expanded: Boolean,
-    compact: Boolean
+    compact: Boolean,
+    address: AddressSelection<PlaybackDetails>
 ) {
-    val endpoint = data.transport
+    val connection = address.sample ?: data
+    val endpoint = connection.transport
     val platform = state.room?.platform
-    val cdn = remember(endpoint.url, platform, data.line.cdnTag, data.network) {
-        cdnAttribution(endpoint.url, platform, data.line.cdnTag, data.network)
+    val cdn = remember(endpoint.url, platform, connection.line.cdnTag, connection.network) {
+        cdnAttribution(endpoint.url, platform, connection.line.cdnTag, connection.network)
     }
     val current = data.speeds.lastOrNull()?.let(UiFormatters::formatNetworkSpeed) ?: "采样中"
     val bitrate = data.mediaBitrateBps?.let(UiFormatters::formatMediaBitrate) ?: "—"
@@ -177,19 +191,21 @@ private fun PlaybackDetailRows(
         Text(current, fontSize = font.sp, color = Ice, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
         SpeedGraph(data.speeds, Modifier.weight(1f).padding(start = 10.dp).height(16.dp))
     }
-    DetailLine("播放 URL", visibleStreamUrl(data.playback.url, expanded), font, selectable = expanded)
-    if (data.media != null) {
-        DetailLine("分片 URL", visibleStreamUrl(data.media.url, expanded), font, selectable = expanded)
+    val selection = if (expanded) address else null
+    DetailLine("播放 URL", visibleStreamUrl(connection.playback.url, expanded), font, address = selection, data = connection)
+    if (connection.media != null) {
+        DetailLine("分片 URL", visibleStreamUrl(connection.media.url, expanded), font, address = selection, data = connection)
     }
     if (expanded) {
-        Text("完整地址可能包含临时凭证，请勿分享", color = Color(0xFFFFD294), fontSize = 11.sp)
+        val hint = if (address.pinned) "地址和连接信息已固定" else "长按可固定并选择地址"
+        Text("完整地址可能包含临时凭证，请勿分享 · $hint", color = Color(0xFFFFD294), fontSize = 11.sp)
     }
     DetailLine("CDN 归属", cdn, font)
     DetailLine(if (endpoint.viaProxy) "代理 IP" else "连接 IP", peerLabel(endpoint), font, color = Ice)
     DetailLine(
         "IP 属地",
         if (endpoint.viaProxy) "经代理连接，源站地址未知" else
-            listOf(data.location.ifBlank { "未知" }, data.network).filter { it.isNotBlank() }.joinToString(" · "),
+            listOf(connection.location.ifBlank { "未知" }, connection.network).filter { it.isNotBlank() }.joinToString(" · "),
         font
     )
     if (!state.isListening) {
@@ -219,7 +235,7 @@ private fun PlaybackDetailRows(
     ).joinToString(" · ")
     val quality = state.stream?.currentQuality?.name.orEmpty()
     DetailLine("传输协议", transport, font)
-    DetailLine("画质 / 线路", listOf(quality, data.line.name).filter { it.isNotBlank() }.joinToString(" · "), font)
+    DetailLine("画质 / 线路", listOf(quality, connection.line.name).filter { it.isNotBlank() }.joinToString(" · "), font)
     DetailLine("码率 / 流量", "$bitrate · ${UiFormatters.formatByteSize(data.totalBytes)}", font)
     DetailLine("音频", listOfNotNull(
         data.audioCodec.ifEmpty { null }, data.sampleRate?.let { "$it Hz" }, data.channels?.let { "$it 声道" }
@@ -233,8 +249,33 @@ private fun PlaybackDetailRows(
 
 private fun decimal(number: Float): String = String.format(Locale.ROOT, "%.1f", number)
 
+/** Keep the selected HLS URL stable even if the next segment arrives during a long press. */
+internal class AddressSelection<T : Any> {
+    var sample by mutableStateOf<T?>(null)
+        private set
+    var pinned by mutableStateOf(false)
+        private set
+
+    fun begin(data: T) {
+        if (!pinned) sample = data
+    }
+
+    fun finish(longPress: Boolean) {
+        if (pinned) return
+        if (longPress) pinned = sample != null else sample = null
+    }
+
+    fun resume() {
+        pinned = false
+        sample = null
+    }
+}
+
 @Composable
-private fun DetailLine(label: String, value: String, font: Int, selectable: Boolean = false, color: Color = Color.White) {
+private fun DetailLine(
+    label: String, value: String, font: Int, color: Color = Color.White,
+    address: AddressSelection<PlaybackDetails>? = null, data: PlaybackDetails? = null
+) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
         Text(label, Modifier.width(70.dp), color = Hint, fontSize = font.sp, lineHeight = (font + 4).sp)
         val content: @Composable () -> Unit = {
@@ -244,7 +285,33 @@ private fun DetailLine(label: String, value: String, font: Int, selectable: Bool
             )
         }
         Box(Modifier.weight(1f)) {
-            if (selectable) key(value) { SelectionContainer(content = content) } else content()
+            if (address != null && data != null) {
+                val current by rememberUpdatedState(data)
+                val observe = Modifier.pointerInput(address) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                        if (address.pinned) return@awaitEachGesture
+                        address.begin(current)
+                        var longPress = false
+                        try {
+                            // Observe only. SelectionContainer and verticalScroll own the events.
+                            longPress = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                                while (true) {
+                                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                                    val change = event.changes.singleOrNull() ?: break
+                                    if (change.id != down.id || !change.pressed ||
+                                        (change.position - down.position).getDistance() > viewConfiguration.touchSlop
+                                    ) break
+                                }
+                                true
+                            } == null
+                        } finally {
+                            address.finish(longPress)
+                        }
+                    }
+                }
+                key(value) { SelectionContainer(modifier = observe, content = content) }
+            } else content()
         }
     }
 }

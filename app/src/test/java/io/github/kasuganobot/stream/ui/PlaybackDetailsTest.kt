@@ -4,6 +4,7 @@ import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.network.PlaybackEndpoint
 import io.github.kasuganobot.stream.player.diagnostics.SpeedWindow
 import io.github.kasuganobot.stream.player.diagnostics.codecLabel
+import io.github.kasuganobot.stream.ui.screens.AddressSelection
 import io.github.kasuganobot.stream.ui.screens.cdnAttribution
 import io.github.kasuganobot.stream.ui.screens.peerLabel
 import io.github.kasuganobot.stream.ui.screens.visibleStreamUrl
@@ -46,6 +47,24 @@ class PlaybackDetailsTest {
         assertEquals("腾讯云 · 域名", cdnAttribution("https://edge.v.smtcdns.net/a", Platform.BILIBILI, "", "电信"))
         assertEquals("腾讯云 · 线路标识", cdnAttribution("https://video.huya.com/a", Platform.HUYA, "TX2", "电信"))
         assertEquals("Akamai · IP 推测", cdnAttribution("https://cdn.example.org", Platform.BILIBILI, "hw", "Akamai"))
+    }
+
+    @Test
+    fun scrollingReleasesAnAddressButLongPressPreservesItUntilResume() {
+        val address = AddressSelection<String>()
+        address.begin("segment-1")
+        address.finish(false)
+        assertFalse(address.pinned)
+        assertEquals(null, address.sample)
+        address.begin("segment-2")
+        address.finish(true)
+        address.begin("segment-3")
+        address.finish(false)
+        assertTrue(address.pinned)
+        assertEquals("segment-2", address.sample)
+        address.resume()
+        assertFalse(address.pinned)
+        assertEquals(null, address.sample)
     }
 
     @Test
