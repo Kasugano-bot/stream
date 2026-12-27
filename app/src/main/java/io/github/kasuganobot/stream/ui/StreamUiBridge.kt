@@ -11,8 +11,6 @@ import io.github.kasuganobot.stream.core.model.AppPreferences
 import io.github.kasuganobot.stream.core.model.BackupPreview
 import io.github.kasuganobot.stream.core.model.DanmakuConfig
 import io.github.kasuganobot.stream.core.model.DanmakuMessage
-import io.github.kasuganobot.stream.core.model.DanmakuSendCapability
-import io.github.kasuganobot.stream.core.model.DanmakuSendResult
 import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.DirectRoomTarget
 import io.github.kasuganobot.stream.core.model.FollowGroup
@@ -347,17 +345,6 @@ interface StreamUiBridge {
     fun setSleepTimer(minutes: Int?)
     fun toggleRecording()
     fun enterPictureInPicture()
-
-    // --- Authenticated Live Danmaku Sending ---
-    fun danmakuSendCapability(platform: Platform): DanmakuSendCapability =
-        if (platform.supportsAccountLogin && platform != Platform.DOUYIN) {
-            DanmakuSendCapability.Supported()
-        } else {
-            DanmakuSendCapability.Unsupported("${platform.displayName} 暂不支持发送弹幕")
-        }
-
-    suspend fun sendLiveDanmaku(content: String): DanmakuSendResult =
-        DanmakuSendResult.Unsupported("当前模式暂不支持发送弹幕")
 
     // --- App Lifecycle & Adaptive LTPO / Memory Trim Callbacks ---
     fun onAppForegrounded() {}

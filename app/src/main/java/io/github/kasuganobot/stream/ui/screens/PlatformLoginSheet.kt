@@ -901,7 +901,7 @@ private fun QrCodeLoginSection(
         }
 
         Text(
-            text = "登录后可解锁原画 / 4K 高码率画质以及实名弹幕流（避免昵称打码）",
+            text = "登录后，部分直播间可观看原画或 4K 画质，并查看完整的弹幕昵称。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center

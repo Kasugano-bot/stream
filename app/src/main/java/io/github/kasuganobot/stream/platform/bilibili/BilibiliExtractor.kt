@@ -1,8 +1,6 @@
 package io.github.kasuganobot.stream.platform.bilibili
 
 import io.github.kasuganobot.stream.core.log.AppLog
-import io.github.kasuganobot.stream.core.model.DanmakuSendCapability
-import io.github.kasuganobot.stream.core.model.DanmakuSendResult
 import io.github.kasuganobot.stream.core.model.LiveCategory
 import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
 import io.github.kasuganobot.stream.core.model.LiveRoom
@@ -42,7 +40,6 @@ import kotlinx.serialization.json.JsonObject
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -61,7 +58,6 @@ class BilibiliExtractor(
     internal val signer: BilibiliSigner = BilibiliSigner(httpClient = httpClient, clockMs = clockMs)
 
     internal var correspondPublicKeyBase64: String = BilibiliSigner.BILIBILI_CORRESPOND_PUBLIC_KEY_B64
-    internal var sendDanmakuUrl: String = URL_SEND_DANMAKU
     internal var optionalFallbackTimeoutMs: Long = OPTIONAL_FALLBACK_TIMEOUT_MS
 
     private val sessionMaintainer = BilibiliSessionMaintainer(
@@ -971,150 +967,6 @@ class BilibiliExtractor(
             httpClient = httpClient
         )
 
-    override val danmakuSendCapability: DanmakuSendCapability =
-        DanmakuSendCapability.Supported(
-            maxLength = 40,
-            cooldownMs = 1_500L
-        )
-
-    override suspend fun sendDanmaku(room: LiveRoom, content: String): DanmakuSendResult {
-        val trimmed = content.trim()
-        if (trimmed.isEmpty()) {
-            return DanmakuSendResult.Rejected("弹幕内容不能为空")
-        }
-        val rawCookie = authStore.getCookie(Platform.BILIBILI)
-        if (!BilibiliCookieHelper.hasLoginSession(rawCookie)) {
-            return DanmakuSendResult.AuthRequired("请先登录 B 站账号后再发送弹幕")
-        }
-        val csrf = BilibiliCookieHelper.extractCookieValue(rawCookie, "bili_jct").orEmpty().trim()
-        if (csrf.isEmpty()) {
-            return DanmakuSendResult.AuthRequired("当前 B 站凭证缺少 bili_jct，请重新登录")
-        }
-
-        val normalizedInput = BilibiliJson.normalizeRoomId(room.realRoomId.ifBlank { room.roomId })
-        val targetRoomId = resolveTargetRoomIdForSend(room, normalizedInput)
-        if (targetRoomId.isEmpty()) {
-            return DanmakuSendResult.Rejected("无效的 B 站直播间号")
-        }
-
-        val effectiveCookie = getEffectiveCookieHeader()
-        val requestUrl = try {
-            signer.signUrl(
-                baseUrl = sendDanmakuUrl,
-                params = mapOf("web_location" to "444.8"),
-                cookieHeader = effectiveCookie
-            )
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: Throwable) {
-            sendDanmakuUrl
-        }
-
-        val rndSec = (clockMs() / 1_000L).toString()
-        val body = MultipartBody.Builder()
-            .setType(MultipartBody.FORM)
-            .addFormDataPart("bubble", "0")
-            .addFormDataPart("msg", trimmed)
-            .addFormDataPart("color", "16777215")
-            .addFormDataPart("mode", "1")
-            .addFormDataPart("room_type", "0")
-            .addFormDataPart("jumpfrom", "0")
-            .addFormDataPart("reply_mid", "0")
-            .addFormDataPart("reply_attr", "0")
-            .addFormDataPart("replay_dmid", "")
-            .addFormDataPart("statistics", """{"appId":100,"platform":5}""")
-            .addFormDataPart("reply_type", "0")
-            .addFormDataPart("reply_uname", "")
-            .addFormDataPart("fontsize", "25")
-            .addFormDataPart("rnd", rndSec)
-            .addFormDataPart("roomid", targetRoomId)
-            .addFormDataPart("csrf", csrf)
-            .addFormDataPart("csrf_token", csrf)
-            .build()
-
-        return try {
-            val responseText = withContext(Dispatchers.IO) {
-                val request = Request.Builder()
-                    .url(requestUrl)
-                    .post(body)
-                    .header("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
-                    .header("Accept", "application/json, text/plain, */*")
-                    .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-                    .header("Origin", DEFAULT_LIVE_ORIGIN)
-                    .header("Referer", "https://live.bilibili.com/$targetRoomId")
-                    .header("Cookie", effectiveCookie)
-                    .build()
-                httpClient.newCall(request).useCancellable { resp ->
-                    if (!resp.isSuccessful) {
-                        throw IOException("HTTP ${resp.code}")
-                    }
-                    resp.body.readUtf8Limited(MAX_API_JSON_BYTES, "Bilibili msg/send")
-                }
-            }
-            val root = BilibiliJson.parseObject(responseText)
-            parseSendDanmakuResponse(root, rawCookie)
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (e: Exception) {
-            DanmakuSendResult.NetworkError("发送失败: ${e.message ?: "网络异常"}")
-        }
-    }
-
-    private suspend fun resolveTargetRoomIdForSend(room: LiveRoom, normalizedInput: String): String {
-        val cached = realRoomIdCache[normalizedInput]
-        if (!cached.isNullOrBlank()) return cached
-        val explicitReal = BilibiliJson.normalizeRoomId(room.realRoomId)
-        if (explicitReal.isNotEmpty() && explicitReal != room.roomId) {
-            putBoundedCache(realRoomIdCache, normalizedInput, explicitReal)
-            return explicitReal
-        }
-        val detailReal = runCatchingCancellable { getRoomDetail(normalizedInput).getOrNull()?.realRoomId }
-            .getOrNull()
-            ?.let { BilibiliJson.normalizeRoomId(it) }
-            .orEmpty()
-        if (detailReal.isNotEmpty()) {
-            putBoundedCache(realRoomIdCache, normalizedInput, detailReal)
-            return detailReal
-        }
-        return normalizedInput
-    }
-
-    internal fun parseSendDanmakuResponse(root: JsonObject, rawCookie: String): DanmakuSendResult {
-        val code = root.int("code", -1)
-        val rawMsg = root.str("message").ifBlank { root.str("msg") }.trim()
-        if (code == 0) {
-            val lower = rawMsg.lowercase(Locale.ROOT)
-            return when {
-                lower == "f" -> DanmakuSendResult.Rejected("弹幕包含平台敏感词，未发出")
-                lower == "k" -> DanmakuSendResult.Rejected("弹幕触发直播间屏蔽词，未发出")
-                lower == "fire" || lower == "max limit" ->
-                    DanmakuSendResult.Rejected("当前直播间弹幕受限，未发出")
-                lower == "msg repeat" -> DanmakuSendResult.RateLimited("请勿重复发送相同弹幕")
-                lower == "msg in 1s" -> DanmakuSendResult.RateLimited("发送太快，请稍后再试", 2_000L)
-                rawMsg.isNotEmpty() && !rawMsg.equals("ok", ignoreCase = true) ->
-                    DanmakuSendResult.Rejected(rawMsg)
-                else -> DanmakuSendResult.Success()
-            }
-        }
-        if (code == -101 || code == -111 || code == -403) {
-            authStore.notifyAuthAnomaly(Platform.BILIBILI, rawCookie, "bili_send_danmaku_$code")
-            return DanmakuSendResult.AuthExpired(
-                rawMsg.ifBlank { "B 站登录状态已失效，请重新登录" }
-            )
-        }
-        if (code == 10030 || code == 10031 || code == 1990000 ||
-            rawMsg.contains("频率") || rawMsg.contains("过快") || rawMsg.contains("频繁")
-        ) {
-            return DanmakuSendResult.RateLimited(
-                message = rawMsg.ifBlank { "发言频率过快，请稍后再试" },
-                retryAfterMs = 3_000L
-            )
-        }
-        return DanmakuSendResult.Rejected(
-            rawMsg.ifBlank { "发送弹幕失败 (code=$code)" }
-        )
-    }
-
     override suspend fun createQrLoginSession(): Result<QrLoginSession> =
         sessionMaintainer.createQrLoginSession()
 
@@ -1529,7 +1381,6 @@ class BilibiliExtractor(
         const val URL_MASTER_INFO = "https://api.live.bilibili.com/live_user/v1/Master/info"
         const val URL_ROOM_PLAY_INFO = "https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo"
         const val URL_GET_DANMU_INFO = "https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo"
-        const val URL_SEND_DANMAKU = "https://api.live.bilibili.com/msg/send"
         const val URL_SEARCH_TYPE = "https://api.bilibili.com/x/web-interface/search/type"
         const val URL_QR_GENERATE = "https://passport.bilibili.com/x/passport-login/web/qrcode/generate"
         const val URL_QR_POLL = "https://passport.bilibili.com/x/passport-login/web/qrcode/poll"

@@ -29,8 +29,6 @@ import io.github.kasuganobot.stream.core.model.BackupPreview
 import io.github.kasuganobot.stream.core.model.DanmakuConfig
 import io.github.kasuganobot.stream.core.model.DanmakuEvent
 import io.github.kasuganobot.stream.core.model.DanmakuMessage
-import io.github.kasuganobot.stream.core.model.DanmakuSendCapability
-import io.github.kasuganobot.stream.core.model.DanmakuSendResult
 import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.DirectRoomTarget
 import io.github.kasuganobot.stream.core.model.LiveCategory
@@ -54,7 +52,6 @@ import io.github.kasuganobot.stream.core.model.VideoAspectMode
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.network.runCatchingCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
-import io.github.kasuganobot.stream.core.platform.DanmakuSendCapableClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
 import io.github.kasuganobot.stream.core.platform.LivePlatformRegistry
 import io.github.kasuganobot.stream.core.platform.LiveStreamEmptyException
@@ -333,11 +330,6 @@ class RealStreamUiBridge(
     private var danmakuSessionJob: Job? = null
     @Volatile
     private var activeDanmakuClient: DanmakuClient? = null
-    @Volatile
-    private var activeLocalDanmakuSink: ((DanmakuMessage) -> Unit)? = null
-    private val selfDanmakuLock = Any()
-    private val recentSelfDanmakuEchoes = ArrayDeque<Pair<String, Long>>(8)
-    private val selfDanmakuIdGen = AtomicLong(-1L)
     private val persistedRecordingLock = Any()
     private val persistedRecordingIds = LinkedHashSet<String>()
 
@@ -1643,21 +1635,6 @@ class RealStreamUiBridge(
             val chatFlushSignal = Channel<Unit>(Channel.CONFLATED)
             var lastPopularityUpdateAtMs = 0L
 
-            activeLocalDanmakuSink = { localMsg ->
-                if (token == activeRoomSessionToken) {
-                    if (!_liveRoomState.value.isListening) {
-                        _danmakuBus.tryEmit(localMsg)
-                    }
-                    synchronized(chatLock) {
-                        if (chatDeque.size >= CHAT_HISTORY_CAPACITY) {
-                            chatDeque.removeFirst()
-                        }
-                        chatDeque.addLast(localMsg)
-                        chatFlushSignal.trySend(Unit)
-                    }
-                }
-            }
-
             // Coalesce chat list snapshots: 0ms flush after idle, 110ms window during bursts (<= 9 Hz UI updates, 0% CPU when quiet)
             launch {
                 var lastFlushAtMs = 0L
@@ -1705,7 +1682,6 @@ class RealStreamUiBridge(
                             }
                         }
                         is DanmakuEvent.Message -> {
-                            if (consumeMatchingSelfEcho(event.message.content)) return@collect
                             if (filter.blocks(event.message)) return@collect
                             // 0ms immediate delivery to 120Hz DanmakuStage Canvas
                             if (!_liveRoomState.value.isListening) {
@@ -1744,13 +1720,6 @@ class RealStreamUiBridge(
     private fun stopDanmakuSession() {
         danmakuSessionJob?.cancel()
         danmakuSessionJob = null
-        activeLocalDanmakuSink = null
-        if (_liveRoomState.value.room?.platform == Platform.DOUYU) {
-            douyuExtractor.danmakuSender.close()
-        }
-        synchronized(selfDanmakuLock) {
-            recentSelfDanmakuEchoes.clear()
-        }
         val oldClient = activeDanmakuClient
         activeDanmakuClient = null
         if (oldClient != null) {
@@ -1760,110 +1729,6 @@ class RealStreamUiBridge(
                 } catch (_: Exception) {
                 }
             }
-        }
-    }
-
-    override fun danmakuSendCapability(platform: Platform): DanmakuSendCapability =
-        registry.danmakuSendCapability(platform)
-
-    override suspend fun sendLiveDanmaku(content: String): DanmakuSendResult {
-        val room = _liveRoomState.value.room
-            ?: return DanmakuSendResult.Rejected("当前未进入直播间")
-        val trimmed = content.trim()
-        if (trimmed.isEmpty()) {
-            return DanmakuSendResult.Rejected("弹幕内容不能为空")
-        }
-        val capability = danmakuSendCapability(room.platform)
-        if (capability is DanmakuSendCapability.Unsupported) {
-            return DanmakuSendResult.Unsupported(capability.reason)
-        }
-        val maxLen = (capability as DanmakuSendCapability.Supported).maxLength
-        if (trimmed.length > maxLen) {
-            return DanmakuSendResult.Rejected("弹幕最多 $maxLen 个字符")
-        }
-        val currentCookie = prefsRepo.getCookie(room.platform)
-        if (currentCookie.isBlank()) {
-            return DanmakuSendResult.AuthRequired("请先登录 ${room.platform.displayName} 账号后再发送弹幕")
-        }
-
-        val activeSender = activeDanmakuClient as? DanmakuSendCapableClient
-        val result = if (activeSender != null && room.platform == Platform.HUYA) {
-            val wsRes = activeSender.sendDanmakuMessage(trimmed)
-            if (wsRes is DanmakuSendResult.NetworkError && wsRes.canFallbackHttp) {
-                registry.sendDanmaku(room, trimmed)
-            } else {
-                wsRes
-            }
-        } else {
-            registry.sendDanmaku(room, trimmed)
-        }
-
-        val outcome = when (result) {
-            is DanmakuSendResult.Success -> {
-                emitOptimisticSelfDanmaku(room, trimmed)
-                AppLog.i("Danmaku", "Sent danmaku on ${room.platform.id}#${room.realRoomId} (len=${trimmed.length})")
-                return result
-            }
-            is DanmakuSendResult.DeliveryUncertain -> "delivery_uncertain"
-            is DanmakuSendResult.RateLimited -> "rate_limited"
-            is DanmakuSendResult.AuthRequired -> "auth_required"
-            is DanmakuSendResult.AuthExpired -> "auth_expired"
-            is DanmakuSendResult.NetworkError -> "network_error"
-            is DanmakuSendResult.Unsupported -> "unsupported"
-            is DanmakuSendResult.Rejected -> "rejected"
-        }
-        AppLog.w("Danmaku", "Send on ${room.platform.id}: $outcome")
-        return result
-    }
-
-    private fun emitOptimisticSelfDanmaku(room: LiveRoom, content: String) {
-        val now = monotonicNowMs()
-        synchronized(selfDanmakuLock) {
-            while (recentSelfDanmakuEchoes.size >= 8) {
-                recentSelfDanmakuEchoes.removeFirst()
-            }
-            recentSelfDanmakuEchoes.addLast(content to now)
-        }
-        val accountName = platformAuthHealth.value[room.platform]?.accountName?.trim().orEmpty()
-            .ifEmpty { "我" }
-        val localMsg = DanmakuMessage(
-            id = selfDanmakuIdGen.getAndDecrement(),
-            platform = room.platform,
-            userName = accountName,
-            content = content,
-            colorRgb = 0xFFFFFF,
-            timestampMs = System.currentTimeMillis(),
-            isSelf = true
-        )
-        val sink = activeLocalDanmakuSink
-        if (sink != null) {
-            sink(localMsg)
-        } else {
-            if (!_liveRoomState.value.isListening) {
-                _danmakuBus.tryEmit(localMsg)
-            }
-            _liveChatMessages.update { prev ->
-                (prev + localMsg).takeLast(CHAT_HISTORY_CAPACITY)
-            }
-        }
-    }
-
-    private fun consumeMatchingSelfEcho(incomingContent: String): Boolean {
-        val trimmed = incomingContent.trim()
-        if (trimmed.isEmpty()) return false
-        val now = monotonicNowMs()
-        synchronized(selfDanmakuLock) {
-            val iterator = recentSelfDanmakuEchoes.iterator()
-            while (iterator.hasNext()) {
-                val (text, sentAtMs) = iterator.next()
-                if (now - sentAtMs > SELF_ECHO_DEDUPE_WINDOW_MS) {
-                    iterator.remove()
-                } else if (text == trimmed) {
-                    iterator.remove()
-                    return true
-                }
-            }
-            return false
         }
     }
 
@@ -2492,7 +2357,6 @@ class RealStreamUiBridge(
         private const val ROOM_DETAIL_FAILURE_ERROR_CODE = -1002
         private const val CHAT_HISTORY_CAPACITY = 200
         private const val CHAT_BATCH_WINDOW_MS = 110L
-        private const val SELF_ECHO_DEDUPE_WINDOW_MS = 8_000L
         private const val POPULARITY_THROTTLE_MS = 2_000L
         private const val ROOM_RECHECK_MS = 5_000L
         private const val LTPO_STEP_DOWN_DEBOUNCE_MS = 3_500L
