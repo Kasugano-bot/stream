@@ -16,7 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -38,6 +38,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
@@ -85,7 +86,9 @@ internal fun PlaybackDetailsOverlay(
             val data = sample
             var expanded by remember(data?.generation) { mutableStateOf(false) }
             LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { expanded = false }
-            val scroll = rememberScrollState()
+            // Changing address visibility can add dozens of lines above the viewport.
+            // Keep live samples stable, but always reveal the start of a newly expanded URL.
+            val scroll = remember(data?.generation, expanded) { ScrollState(0) }
             Column {
                 Row(
                     Modifier.fillMaxWidth().padding(start = 12.dp, end = 3.dp),
@@ -118,7 +121,17 @@ internal fun PlaybackDetailsOverlay(
                 }
                 HorizontalDivider(color = Color.White.copy(alpha = 0.14f))
                 Column(
-                    Modifier.weight(1f, fill = false).verticalScroll(scroll)
+                    Modifier.weight(1f, fill = false).drawWithContent {
+                        drawContent()
+                        val range = scroll.maxValue
+                        if (range in 1 until Int.MAX_VALUE) {
+                            val height = size.height
+                            val thumb = (height * height / (height + range)).coerceAtLeast(10.dp.toPx()).coerceAtMost(height)
+                            val y = (height - thumb) * scroll.value / range
+                            val x = size.width - 3.dp.toPx()
+                            drawLine(Ice, Offset(x, y), Offset(x, y + thumb), 1.5.dp.toPx(), StrokeCap.Round)
+                        }
+                    }.verticalScroll(scroll)
                         .padding(horizontal = 12.dp, vertical = 7.dp),
                     verticalArrangement = Arrangement.spacedBy(if (compact) 1.dp else 3.dp)
                 ) {
@@ -131,10 +144,11 @@ internal fun PlaybackDetailsOverlay(
                         PlaybackDetailRows(data, state, expanded, compact)
                     }
                 }
-                if (scroll.canScrollForward) {
+                if (scroll.maxValue in 1 until Int.MAX_VALUE) {
                     HorizontalDivider(color = Color.White.copy(alpha = 0.14f))
                     Text(
-                        "上滑查看更多", color = Hint, fontSize = 10.sp, lineHeight = 13.sp,
+                        if (scroll.canScrollForward) "上滑查看更多" else "下滑返回顶部",
+                        color = Hint, fontSize = 10.sp, lineHeight = 13.sp,
                         modifier = Modifier.align(Alignment.CenterHorizontally).padding(vertical = 1.dp)
                     )
                 }
@@ -174,21 +188,10 @@ private fun PlaybackDetailRows(
     DetailLine(if (endpoint.viaProxy) "代理 IP" else "连接 IP", peerLabel(endpoint), font, color = Ice)
     DetailLine(
         "IP 属地",
-        if (endpoint.viaProxy) "经代理连接，源站地址未知" else data.location.ifBlank { "未知" },
+        if (endpoint.viaProxy) "经代理连接，源站地址未知" else
+            listOf(data.location.ifBlank { "未知" }, data.network).filter { it.isNotBlank() }.joinToString(" · "),
         font
     )
-    if (data.network.isNotBlank()) DetailLine("IP 运营商", data.network, font)
-    val transport = listOfNotNull(
-        if (data.isHls) "HLS" else "FLV",
-        endpoint.protocol.takeIf { it.isNotBlank() }?.uppercase(Locale.ROOT),
-        endpoint.tls.takeIf { it.isNotBlank() },
-        endpoint.responseCode?.toString(),
-        endpoint.headerTimeMs?.let { "响应 ${it}ms" }
-    ).joinToString(" · ")
-    val quality = state.stream?.currentQuality?.name.orEmpty()
-    DetailLine("传输协议", transport, font)
-    DetailLine("画质 / 线路", listOf(quality, data.line.name).filter { it.isNotBlank() }.joinToString(" · "), font)
-    DetailLine("码率 / 流量", "$bitrate · ${UiFormatters.formatByteSize(data.totalBytes)}", font)
     if (!state.isListening) {
         val codec = data.videoCodec.ifBlank { "待识别" }
         val (fallbackWidth, fallbackHeight) = state.videoSize
@@ -207,6 +210,17 @@ private fun PlaybackDetailRows(
         } else ""
         DetailLine("实际渲染", rendered + frames, font)
     }
+    val transport = listOfNotNull(
+        if (data.isHls) "HLS" else "FLV",
+        endpoint.protocol.takeIf { it.isNotBlank() }?.uppercase(Locale.ROOT),
+        endpoint.tls.takeIf { it.isNotBlank() },
+        endpoint.responseCode?.toString(),
+        endpoint.headerTimeMs?.let { "响应 ${it}ms" }
+    ).joinToString(" · ")
+    val quality = state.stream?.currentQuality?.name.orEmpty()
+    DetailLine("传输协议", transport, font)
+    DetailLine("画质 / 线路", listOf(quality, data.line.name).filter { it.isNotBlank() }.joinToString(" · "), font)
+    DetailLine("码率 / 流量", "$bitrate · ${UiFormatters.formatByteSize(data.totalBytes)}", font)
     DetailLine("音频", listOfNotNull(
         data.audioCodec.ifEmpty { null }, data.sampleRate?.let { "$it Hz" }, data.channels?.let { "$it 声道" }
     ).joinToString(" · ").ifBlank { "—" }, font)
@@ -223,7 +237,7 @@ private fun decimal(number: Float): String = String.format(Locale.ROOT, "%.1f", 
 private fun DetailLine(label: String, value: String, font: Int, selectable: Boolean = false, color: Color = Color.White) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
         Text(label, Modifier.width(70.dp), color = Hint, fontSize = font.sp, lineHeight = (font + 4).sp)
-        val content = @Composable {
+        val content: @Composable () -> Unit = {
             Text(
                 value, color = color, fontSize = font.sp, lineHeight = (font + 4).sp,
                 fontFamily = FontFamily.Monospace

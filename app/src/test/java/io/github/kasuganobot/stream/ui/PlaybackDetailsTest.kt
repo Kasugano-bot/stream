@@ -39,6 +39,10 @@ class PlaybackDetailsTest {
     fun deliveryHintsUseDomainsAndPlatformLinesRatherThanUnrelatedText() {
         assertEquals("AWS IVS · 域名", cdnAttribution("https://us.live-video.net/a", Platform.KICK, "tx", ""))
         assertEquals("未知", cdnAttribution("https://notlive-video.net/a?x=alicdn.com", Platform.KICK, "tx", ""))
+        assertEquals(
+            "字节跳动 · 域名",
+            cdnAttribution("https://edge.bytefcdnrd.com/live.flv", Platform.HUYA, "TX", "电信")
+        )
         assertEquals("腾讯云 · 线路标识", cdnAttribution("https://video.huya.com/a", Platform.HUYA, "TX2", "电信"))
         assertEquals("Akamai · IP 推测", cdnAttribution("https://cdn.example.org", Platform.BILIBILI, "hw", "Akamai"))
     }

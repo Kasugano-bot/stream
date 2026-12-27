@@ -18,6 +18,8 @@ internal fun cdnAttribution(url: String, platform: Platform?, lineTag: String, n
         zone("myqcloud.com") || zone("qcloudcdn.com") || zone("tencent-cloud.net") -> "腾讯云"
         zone("alicdn.com") || zone("aliyuncs.com") || zone("alibabacloud.com") -> "阿里云"
         zone("volccdn.com") || zone("volces.com") -> "火山引擎"
+        zone("bytefcdnrd.com") || zone("bytefcdn.com") || zone("bytecdn.com") ||
+            zone("bytecdn.cn") || zone("bytecdn.net") || zone("bytedcdn.com") -> "字节跳动"
         zone("huaweicloud.com") || zone("huaweicloudcdn.com") -> "华为云"
         zone("wscdns.com") || zone("wswebcdn.com") -> "网宿"
         else -> null
