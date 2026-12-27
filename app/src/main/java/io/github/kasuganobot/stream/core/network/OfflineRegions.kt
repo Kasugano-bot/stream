@@ -9,10 +9,10 @@ import java.util.zip.InflaterInputStream
 
 internal data class IpRegion(val place: String, val network: String)
 
-/** Read the directory and just two compressed blocks. No hostname resolution or web service. */
+/** Read the directory and just one range block and two small dictionaries. No hostname resolution or web service. */
 internal object OfflineRegions {
-    private const val DIRECTORY_HEADER = 16
-    private const val RECORDS_PER_LABEL_BLOCK = 256
+    private const val DIRECTORY_HEADER = 20
+    private const val RECORDS_PER_LABEL_BLOCK = 512
 
     fun lookup(address: InetAddress, open: () -> InputStream): IpRegion? {
         if (address.isLoopbackAddress || address.isSiteLocalAddress || address.isLinkLocalAddress ||
@@ -32,27 +32,51 @@ internal object OfflineRegions {
     }
 
     private fun read(input: DataInputStream, key: ByteArray): IpRegion? {
-        require(input.readInt() == 0x50534931) // PSI1
+        require(input.readInt() == 0x50534932) // PSI2
         val v4Count = input.readInt()
         val v6Count = input.readInt()
-        val labelCount = input.readInt()
-        require(v4Count in 1..4096 && v6Count in 1..4096 && labelCount in 1..8192)
+        val places = input.readInt()
+        val networks = input.readInt()
+        require(v4Count in 1..4096 && v6Count in 1..4096 && places in 1..128 && networks in 1..128)
         val v6Offset = v4Count * 12
-        val labelOffset = v6Offset + v6Count * 24
-        val index = ByteArray(labelOffset + labelCount * 8)
+        val placeOffset = v6Offset + v6Count * 24
+        val networkOffset = placeOffset + places * 8
+        val index = ByteArray(networkOffset + networks * 8)
         input.readFully(index)
         val directory = ByteBuffer.wrap(index)
         var position = DIRECTORY_HEADER + index.size
-        fun block(at: Int): DataInputStream {
+        fun block(at: Int): ByteArray {
             val start = directory.getInt(at)
             val length = directory.getInt(at + 4)
-            require(start >= position && length in 1..262144 && start <= Int.MAX_VALUE - length)
+            require(start >= position && length in 5..262144 && start <= Int.MAX_VALUE - length)
             val distance = start - position
             require(input.skipBytes(distance) == distance)
-            val bytes = ByteArray(length)
+            val size = input.readInt()
+            require(size in 1..131072)
+            val bytes = ByteArray(length - 4)
             input.readFully(bytes)
             position = start + length
-            return DataInputStream(InflaterInputStream(bytes.inputStream()))
+            val raw = ByteArray(size)
+            DataInputStream(InflaterInputStream(bytes.inputStream())).use {
+                it.readFully(raw)
+                require(it.read() == -1)
+            }
+            return raw
+        }
+
+        // Decode only the requested UTF-8 string, including a possible empty network.
+        fun label(id: Int, offset: Int, count: Int): String {
+            val page = id / RECORDS_PER_LABEL_BLOCK
+            require(page < count)
+            val raw = block(offset + page * 8)
+            var remaining = id % RECORDS_PER_LABEL_BLOCK
+            var start = 0
+            for (i in raw.indices) {
+                if (raw[i] != '\n'.code.toByte()) continue
+                if (remaining-- == 0) return String(raw, start, i - start, Charsets.UTF_8)
+                start = i + 1
+            }
+            error("Missing region label")
         }
 
         val base = if (key.size == 4) 0 else v6Offset
@@ -63,34 +87,53 @@ internal object OfflineRegions {
             val mid = (low + high) ushr 1
             if (compare(index, base + mid * stride, key) <= 0) low = mid else high = mid
         }
-        val id = block(base + low * stride + key.size).use { ranges ->
-            val count = ranges.readUnsignedShort()
-            require(count in 1..4096)
-            val current = ByteArray(key.size)
-            var row = -1
-            for (i in 0 until count) {
-                val tag = ranges.readUnsignedByte()
-                val prefix = tag ushr 4
-                val length = (tag and 15) + 1
-                require(prefix + length <= key.size)
-                ranges.readFully(current, prefix, length)
-                current.fill(0, prefix + length)
-                if (compare(current, 0, key) <= 0) row = i
-            }
-            require(row >= 0 && ranges.skipBytes(row * 3) == row * 3)
-            (ranges.readUnsignedByte() shl 16) or ranges.readUnsignedShort()
-        }
-        val labelBlock = id / RECORDS_PER_LABEL_BLOCK
-        if (labelBlock >= labelCount) return null
-        val label = block(labelOffset + labelBlock * 8).use {
-            it.bufferedReader().lineSequence().elementAtOrNull(id % RECORDS_PER_LABEL_BLOCK)
-        } ?: return null
-        val fields = label.split('|')
-        if (fields.size != 4 || fields[0].isEmpty()) return null
-        val (iso, province, city, network) = fields
+        val entry = base + low * stride
+        val ranges = block(entry + key.size)
+        val data = ByteBuffer.wrap(ranges)
+        val count = data.short.toInt()
+        require(count in 1..4096)
+        val ids = ranges.size - count * 4
+        require(ids >= 2)
+        val row = findRow(ranges, count, index.copyOfRange(entry, entry + key.size), key)
+        val placeId = data.getShort(ids + row * 2).toInt() and 65535
+        val fields = label(placeId, placeOffset, places).split('|')
+        if (fields.size != 3 || fields[0].isEmpty()) return null
+        val (iso, province, city) = fields
+        val networkId = data.getShort(ids + (count + row) * 2).toInt() and 65535
+        val network = label(networkId, networkOffset, networks)
         val country = Locale.Builder().setRegion(iso).build().getDisplayCountry(Locale.SIMPLIFIED_CHINESE)
         val place = listOf(country, province, city).filter(String::isNotBlank).distinct().joinToString(" · ")
         return IpRegion(place, network)
+    }
+
+    private fun findRow(ranges: ByteArray, count: Int, current: ByteArray, key: ByteArray): Int {
+        require(compare(current, 0, key) <= 0)
+        val ids = ranges.size - count * 4
+        var cursor = 2
+        for (row in 1 until count) {
+            // The high nibble counts trailing zero bytes, the low nibble counts
+            // significant bytes minus one. Add from the right with unsigned carry.
+            val tag = ranges[cursor++].toInt() and 255
+            val length = (tag and 15) + 1
+            var dest = current.lastIndex - (tag ushr 4)
+            require(length <= dest + 1 && cursor + length <= ids && ranges[cursor] != 0.toByte())
+            var carry = 0
+            for (i in cursor + length - 1 downTo cursor) {
+                val sum = (current[dest].toInt() and 255) + (ranges[i].toInt() and 255) + carry
+                current[dest--] = sum.toByte()
+                carry = sum ushr 8
+            }
+            while (carry != 0) {
+                require(dest >= 0)
+                val sum = (current[dest].toInt() and 255) + carry
+                current[dest--] = sum.toByte()
+                carry = sum ushr 8
+            }
+            if (compare(current, 0, key) > 0) return row - 1
+            cursor += length
+        }
+        require(cursor == ids)
+        return count - 1
     }
 
     private fun compare(left: ByteArray, offset: Int, right: ByteArray): Int {

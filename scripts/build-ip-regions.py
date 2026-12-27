@@ -39,34 +39,48 @@ def ranges(source_dir, width, name, digest):
         raise ValueError(f"Invalid or unpinned source {name}")
 
 
-def range_blocks(entries, width, ids):
+def compress(raw):
+    if len(raw) > 128 * 1024:
+        raise ValueError("Block exceeds the reader's expansion limit")
+    return struct.pack(">I", len(raw)) + zlib.compress(raw, 9)
+
+
+def range_blocks(entries, ids):
     for start in range(0, len(entries), 4096):
         block = entries[start:start + 4096]
-        prev = bytes(width)
-        keys, indexes = bytearray(), bytearray()
-        for addr, label in block:
-            # Store just the changed middle bytes between a common prefix and trailing zeroes.
-            prefix = 0
-            while prefix < width - 1 and prev[prefix] == addr[prefix]:
-                prefix += 1
-            stop = max(prefix + 1, len(addr.rstrip(b"\x00")))
-            keys.append((prefix << 4) | (stop - prefix - 1))
-            keys.extend(addr[prefix:stop])
-            prev = addr
-            indexes.extend(ids[label].to_bytes(3, "big"))
-        raw = struct.pack(">H", len(block)) + keys + indexes
-        yield block[0][0], zlib.compress(raw, 9)
+        # The directory already holds the first address. Encode the remaining
+        # positive deltas without leading/trailing zero bytes (up to 128 bits).
+        prev = int.from_bytes(block[0][0], "big")
+        keys = bytearray(struct.pack(">H", len(block)))
+        for addr, _ in block[1:]:
+            current = int.from_bytes(addr, "big")
+            delta = current - prev
+            if delta <= 0:
+                raise ValueError("Range keys must be strictly ascending")
+            zeros = ((delta & -delta).bit_length() - 1) // 8
+            significant = delta >> (zeros * 8)
+            length = (significant.bit_length() + 7) // 8
+            keys.append((zeros << 4) | (length - 1))
+            keys.extend(significant.to_bytes(length, "big"))
+            prev = current
+        # Two fixed-width columns let the reader skip straight to either ID.
+        for column in (0, 1):
+            keys.extend(b"".join(ids[label][column] for _, label in block))
+        yield block[0][0], compress(keys)
 
 
-def pack(source_dir):
-    entries = [list(ranges(source_dir, *spec)) for spec in SOURCES]
-    labels = sorted({label for family in entries for _, label in family})
-    ids = {label: idx for idx, label in enumerate(labels)}
-    tables = [list(range_blocks(family, width, ids))
-              for family, (width, _, _) in zip(entries, SOURCES)]
-    tables.append([(b"", zlib.compress(b"\n".join(labels[i:i + 256]), 9))
-                   for i in range(0, len(labels), 256)])
-    header = struct.pack(">4sIII", b"PSI1", *(len(t) for t in tables))
+def pack(entries):
+    labels = {label: label.rsplit(b"|", 1) for family in entries for _, label in family}
+    dictionaries = [sorted({pair[i] for pair in labels.values()}) for i in (0, 1)]
+    if any(len(names) > 65536 for names in dictionaries):
+        raise ValueError("PSI2 supports at most 65536 distinct places and 65536 networks")
+    columns = [{name: i.to_bytes(2, "big") for i, name in enumerate(names)} for names in dictionaries]
+    ids = {label: (columns[0][place], columns[1][network]) for label, (place, network) in labels.items()}
+    tables = [list(range_blocks(family, ids)) for family in entries]
+    for names in dictionaries:
+        tables.append([(b"", compress(b"\n".join(names[i:i + 512]) + b"\n"))
+                       for i in range(0, len(names), 512)])
+    header = struct.pack(">4sIIII", b"PSI2", *(len(t) for t in tables))
     offset = len(header) + sum(len(k) + 8 for table in tables for k, _ in table)
     directory = bytearray()
     payload = bytearray()
@@ -80,7 +94,7 @@ def pack(source_dir):
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         sys.exit("usage: python3 scripts/build-ip-regions.py /path/to/ip2region/data")
-    buf = pack(Path(sys.argv[1]))
+    buf = pack([list(ranges(Path(sys.argv[1]), *spec)) for spec in SOURCES])
     ASSETS.mkdir(parents=True, exist_ok=True)
     (ASSETS / "regions.psip").write_bytes(buf)
     print(len(buf), "bytes", hashlib.sha256(buf).hexdigest())

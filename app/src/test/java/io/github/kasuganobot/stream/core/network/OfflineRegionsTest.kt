@@ -27,6 +27,32 @@ class OfflineRegionsTest {
     }
 
     @Test
+    fun compactIndexHandlesUnsignedIdsEmptyNamesAndPageTransitions() {
+        assertEquals("TOT Public Company Limited", lookup("1.0.128.0")?.network)
+        assertEquals("", lookup("1.0.0.255")?.network)
+        assertEquals(IpRegion("中国 · 北京市", "龙腾佳讯"), lookup("121.58.144.0"))
+        assertEquals("", lookup("2001:678:120::")?.network)
+        assertTrue(checkNotNull(lookup("2001:200:17a::")).place.contains("New York City"))
+        assertTrue(checkNotNull(lookup("2001:569:108:ffff:ffff:ffff:ffff:ffff")).place.contains("Edmonton"))
+        assertTrue(checkNotNull(lookup("2001:569:109::")).place.contains("London"))
+    }
+
+    @Test
+    fun rejectsOversizedDirectoriesAndTruncatedPayloads() {
+        val address = InetAddress.getByName("1.0.1.0")
+        val directory = java.nio.ByteBuffer.allocate(20)
+            .putInt(0x50534932).putInt(1).putInt(1).putInt(129).putInt(1).array()
+        assertNull(OfflineRegions.lookup(address) { directory.inputStream() })
+        val invalid = java.nio.ByteBuffer.allocate(76)
+            .putInt(0x50534932).putInt(1).putInt(1).putInt(1).putInt(1)
+            .putInt(0).putInt(72).putInt(128)
+        invalid.putInt(72, Int.MAX_VALUE)
+        assertNull(OfflineRegions.lookup(address) { invalid.array().inputStream() })
+        invalid.putInt(72, 128)
+        assertNull(OfflineRegions.lookup(address) { invalid.array().inputStream() })
+    }
+
+    @Test
     fun privateAndMappedAddressesAvoidGuessesAndCorruptDataDoesNotBreakPlayback() {
         for (ip in listOf("10.1.2.3", "192.168.1.1", "198.18.0.1", "fdff::1", "::1")) {
             val region = OfflineRegions.lookup(InetAddress.getByName(ip)) { error("Unexpected file access") }
