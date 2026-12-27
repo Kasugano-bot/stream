@@ -1143,6 +1143,33 @@ class DataPersistenceAndBackupTest {
 
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
+    fun onlySuccessfulReadAfterFailureWaitsForExportAndDoesNotUndoLocalWrites() = runTest {
+        val key = stringPreferencesKey("followed")
+        val mutex = kotlinx.coroutines.sync.Mutex(locked = true)
+        var attempts = 0
+        var saved = "old"
+        val observed = mutableListOf<String?>()
+        val store = object : DataStore<Preferences> {
+            override val data = flow {
+                if (++attempts == 1) throw IOException("storage busy")
+                emit(preferencesOf(key to saved))
+            }
+            override suspend fun updateData(transform: suspend (Preferences) -> Preferences): Preferences =
+                error("read only")
+        }
+        store.observePreferences(backgroundScope, mutex, preload = false) { observed.add(it[key]) }.await()
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertEquals(2, attempts)
+        assertTrue(observed.isEmpty())
+        saved = "current"
+        mutex.unlock()
+        runCurrent()
+        assertEquals(listOf("current"), observed)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
     fun startupReadErrorDoesNotHangPreferencesOrPreventSubsequentLoad() = runTest {
         var attempts = 0
         val store = object : DataStore<Preferences> {

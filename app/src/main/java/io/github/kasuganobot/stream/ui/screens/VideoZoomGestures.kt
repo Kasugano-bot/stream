@@ -107,7 +107,7 @@ internal fun Modifier.videoZoomGestures(
 }
 
 @Composable
-internal fun BoxScope.VideoZoomControls(state: VideoZoomState, controlsVisible: Boolean) {
+internal fun BoxScope.VideoZoomControls(state: VideoZoomState, controlsVisible: Boolean, inlineRestore: Boolean) {
     val active = state.inProgress
     val zoomed = state.zoomed
     var showAfterPinch by remember(state) { mutableStateOf(false) }
@@ -118,7 +118,7 @@ internal fun BoxScope.VideoZoomControls(state: VideoZoomState, controlsVisible: 
             showAfterPinch = false
         }
     }
-    if (!active && (!zoomed || !(controlsVisible || showAfterPinch))) return
+    if (inlineRestore || (!active && (!zoomed || !(controlsVisible || showAfterPinch)))) return
     val factor = String.format(Locale.ROOT, "%.2f×", state.transform.scale)
     if (active) {
         Surface(

@@ -122,6 +122,42 @@ class PureStreamUiTest {
     }
 
     @Test
+    fun failedQualityLookupDoesNotBlockTheActiveStreamOrMaskAPlayerError() {
+        val room = LiveRoom(Platform.HUYA, "3", title = "Test", streamerName = "Test", status = LiveStatus.LIVE)
+        val source = StreamQuality("source", "原画")
+        val line = StreamLine("main", "主线路")
+        val stream = PlayableStream(
+            room.platform, "3", "3", listOf(source), listOf(line), source, line, "https://example.test/main.flv"
+        )
+        val playing = LiveRoomUiState(
+            room = room, stream = stream, wantsPlayback = true, isPlaying = true, danmakuConnected = true
+        )
+        val switching = playing.copy(isResolvingStream = true)
+        assertEquals(playing, switching.afterResolveFailure("failed", null, null))
+        val broken = switching.afterResolveFailure("failed", null, "decoder error")
+        assertEquals("decoder error", broken.errorMessage)
+        assertFalse(broken.isResolveError)
+        val initial = LiveRoomUiState(room = room, isResolvingStream = true, danmakuConnected = true)
+            .afterResolveFailure("failed", 6_000L, null)
+        assertEquals("failed", initial.errorMessage)
+        assertTrue(initial.isResolveError)
+        assertFalse(initial.danmakuConnected)
+        assertFalse(initial.canRetryResolve(5_999L))
+        assertTrue(initial.canRetryResolve(6_000L))
+    }
+
+    @Test
+    fun offlinePreviewShowsProgressOnlyWhileCheckingRoomStatus() {
+        val offline = LiveRoom(Platform.HUYA, "3", title = "Test", streamerName = "Test", status = LiveStatus.OFFLINE)
+        val state = LiveRoomUiState(room = offline, isLoadingRoom = true)
+        assertTrue(state.checkingOfflineRoom)
+        assertTrue(state.showPlaybackProgress)
+        assertFalse(state.hasPlaybackRequest())
+        assertFalse(state.copy(isLoadingRoom = false).showPlaybackProgress)
+        assertFalse(state.copy(room = offline.copy(status = LiveStatus.LIVE)).showPlaybackProgress)
+    }
+
+    @Test
     fun resolveFailureCooldownHidesChatWithoutLockingOutCanResumeRoom() {
         val room = LiveRoom(Platform.BILIBILI, "3", title = "Test", streamerName = "Test", status = LiveStatus.LIVE)
         val failed = LiveRoomUiState(
@@ -543,6 +579,11 @@ class PureStreamUiTest {
     fun shortLandscapeRoomKeepsChatAfterRailAndCutoutInsets() {
         assertTrue(useSideBySideRoom(784f - 80f - 43f, 353f))
         assertTrue(useSideBySideRoom(560f, 360f))
+        assertTrue(useSideBySideRoom(680f - 80f - 43f, 353f))
+        assertTrue(useSideBySideRoom(559f, 360f))
+        assertTrue(useSideBySideRoom(480f, 320f))
+        assertFalse(useSideBySideRoom(480f, 560f))
+        assertFalse(useSideBySideRoom(360f, 480f))
         assertFalse(useSideBySideRoom(411f, 914f))
         assertFalse(useSideBySideRoom(600f, 800f))
         assertTrue(useSideBySideRoom(680f, 960f))

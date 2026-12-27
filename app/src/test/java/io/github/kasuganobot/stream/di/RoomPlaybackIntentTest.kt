@@ -78,6 +78,18 @@ class RoomPlaybackIntentTest {
     }
 
     @Test
+    fun backgroundRecoveryRequiresBothUserPreferenceAndLiveService() {
+        assertFalse(intent.mayPlayInBackground(backgroundPlay = true, hasPlaybackService = false))
+        assertFalse(intent.mayPlayInBackground(backgroundPlay = false, hasPlaybackService = true))
+        assertTrue(intent.mayPlayInBackground(backgroundPlay = true, hasPlaybackService = true))
+        intent.pauseForBackground(wantsPlayback = false, awaitingNetwork = true)
+        assertFalse(resolve(visible = false, backgroundPlay = true, hasService = false, selection = "late"))
+        assertTrue(actions.isEmpty())
+        foreground()
+        assertEquals(listOf("resume", "lookup late"), actions)
+    }
+
+    @Test
     fun backgroundPausingKeepsANetworkRetryWithoutRevivingAStoppedPlayer() {
         intent.pauseForBackground(wantsPlayback = false, awaitingNetwork = true)
         foreground()

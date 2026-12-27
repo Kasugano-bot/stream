@@ -31,8 +31,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.BoxWithConstraintsScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
@@ -87,6 +87,7 @@ import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.ZoomOutMap
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material.icons.filled.Tune
@@ -183,7 +184,8 @@ private const val CHAT_RING_BUFFER_CAPACITY = 300
 // Width here is after the navigation rail and side cutouts. In a short landscape
 // window, stacking a full-width 16:9 player would push chat off the bottom.
 internal fun useSideBySideRoom(widthDp: Float, heightDp: Float): Boolean =
-    widthDp >= 680f || (widthDp >= 560f && heightDp < 480f)
+    widthDp >= 680f || (widthDp >= 560f && heightDp < 480f) ||
+        (widthDp >= 480f && heightDp - widthDp * 9f / 16f < 152f)
 
 internal data class GestureGuardZonesPx(
     val topGuardPx: Float,
@@ -1007,14 +1009,14 @@ private fun PlayerViewportLayers(
     modifier: Modifier,
     video: (@Composable (Modifier) -> Unit)?,
     isFullscreen: Boolean,
-    controls: @Composable BoxScope.() -> Unit
+    controls: @Composable BoxWithConstraintsScope.() -> Unit
 ) {
     Box(modifier) {
         video?.invoke(Modifier.fillMaxSize())
         val safeControls = if (isFullscreen) {
             Modifier.windowInsetsPadding(WindowInsets.safeDrawing.union(WindowInsets.mandatorySystemGestures))
         } else Modifier
-        Box(Modifier.matchParentSize().then(safeControls), content = controls)
+        BoxWithConstraints(Modifier.matchParentSize().then(safeControls), content = controls)
     }
 }
 
@@ -1354,7 +1356,11 @@ private fun PlayerViewportWithGesturesAndChrome(
                 ) {
                     LoadingIndicator(modifier = Modifier.size(26.dp))
                     Text(
-                        text = if (liveState.isResolvingStream) "正在解析多线路直播流..." else "缓冲中...",
+                        text = when {
+                            liveState.checkingOfflineRoom -> "正在检查开播状态…"
+                            liveState.isResolvingStream -> "正在解析多线路直播流…"
+                            else -> "缓冲中…"
+                        },
                         style = MaterialTheme.typography.labelLarge,
                         color = Color.White
                     )
@@ -1635,9 +1641,11 @@ private fun PlayerViewportWithGesturesAndChrome(
         }
         // Remove touch targets synchronously, including during their normal exit animations.
         if (isTouchLocked) return@PlayerViewportLayers
-        if (!isExiting && !liveState.isListening && liveState.errorMessage == null) {
-            VideoZoomControls(zoom, controlsVisible)
-        }
+        val canRestoreZoom = !isExiting && !liveState.isListening && liveState.errorMessage == null
+        // In very short viewports the floating chip would overlap the telemetry row.
+        val inlineRestore = canRestoreZoom && zoom.zoomed && !zoom.inProgress && controlsVisible &&
+            maxHeight < (188f + 22f * density.fontScale).dp
+        if (canRestoreZoom) VideoZoomControls(zoom, controlsVisible, inlineRestore)
 
         // 7. Top Overlay Bar (hidden when touch-locked; unmounts BoundStreamTelemetryPill for 0.0 recomps/sec)
         AnimatedVisibility(
@@ -1808,6 +1816,7 @@ private fun PlayerViewportWithGesturesAndChrome(
                         interactionTick++
                         onTogglePlayStop()
                     },
+                    enabled = !liveState.checkingOfflineRoom,
                     modifier = Modifier.size(38.dp)
                 ) {
                     Icon(
@@ -1815,6 +1824,15 @@ private fun PlayerViewportWithGesturesAndChrome(
                         contentDescription = if (isPlaybackActive) "停止" else "播放",
                         tint = Color.White
                     )
+                }
+
+                if (inlineRestore) {
+                    IconButton(
+                        onClick = { zoom.reset(); interactionTick++ },
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(Icons.Filled.ZoomOutMap, contentDescription = "还原画面", tint = Color(0xFF75E6F7))
+                    }
                 }
 
                 IconButton(

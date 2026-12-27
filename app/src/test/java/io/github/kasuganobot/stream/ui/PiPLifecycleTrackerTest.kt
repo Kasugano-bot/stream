@@ -365,6 +365,13 @@ class PiPLifecycleTrackerTest {
         assertFalse(gate.onStop(isChangingConfigurations = true))
         assertTrue(gate.isForegroundActivated)
 
+        // Screen-off PiP bounces must not start audio or reconnect while the phone sleeps.
+        gate.reset()
+        assertFalse(gate.onStart(isInPiP = true, isInteractive = false, isKeyguardLocked = false))
+        assertTrue(gate.isActivationDeferred)
+        assertFalse(gate.onInteractiveSignal(isInPiP = true, isInteractive = false, isKeyguardLocked = true))
+        assertFalse(gate.onStop(isChangingConfigurations = false))
+
         // 4. PiP start activates cleanly even if keyguard flag lags
         gate.reset()
         assertTrue(gate.onStart(isInPiP = true, isInteractive = true, isKeyguardLocked = true))

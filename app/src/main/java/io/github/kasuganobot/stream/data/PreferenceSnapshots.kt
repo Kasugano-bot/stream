@@ -41,9 +41,16 @@ internal fun DataStore<Preferences>.observePreferences(
     }
     scope.launch(start = CoroutineStart.UNDISPATCHED) {
         var backoffMs = 1_000L
+        var recovering = false
         flow { emitAll(data) }
             .onEach { snapshot ->
-                if (!loaded.isCompleted) {
+                if (recovering) {
+                    // An export or a partial local write can hold the mutex during the
+                    // only successful notification after an I/O failure. Wait and read
+                    // the current store so that an intervening write cannot be undone.
+                    writeMutex.withLock { applySnapshot(data.first()) }
+                    recovering = false
+                } else if (!loaded.isCompleted) {
                     writeMutex.withLock {
                         applySnapshot(snapshot)
                         loaded.complete(Unit)
@@ -59,6 +66,7 @@ internal fun DataStore<Preferences>.observePreferences(
             }
             .retryWhen { cause, _ ->
                 if (cause !is IOException) return@retryWhen false
+                recovering = true
                 // First launch can still proceed with defaults. Never persist them here.
                 loaded.complete(Unit)
                 delay(backoffMs)

@@ -36,6 +36,9 @@ internal class RoomPlaybackIntent {
         }
     }
 
+    fun mayPlayInBackground(backgroundPlay: Boolean, hasPlaybackService: Boolean): Boolean =
+        backgroundPlay && hasPlaybackService
+
     fun canStart(
         hostVisible: Boolean,
         backgroundPlay: Boolean,
@@ -45,7 +48,7 @@ internal class RoomPlaybackIntent {
         if (!requested) return false
         // The first media service can only start while visible. A cold lookup completed
         // after Home must not start unowned background audio.
-        if (hostVisible || (backgroundPlay && hasPlaybackService)) {
+        if (hostVisible || mayPlayInBackground(backgroundPlay, hasPlaybackService)) {
             deferredLookup = null
             return true
         }

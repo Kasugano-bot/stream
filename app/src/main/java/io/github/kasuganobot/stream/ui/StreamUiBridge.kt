@@ -162,8 +162,28 @@ data class LiveRoomUiState(
     fun hasPlaybackRequest(wantsPlayback: Boolean = this.wantsPlayback): Boolean =
         isPlaying || isBuffering || isResolvingStream || (wantsPlayback && errorMessage == null)
 
+    val checkingOfflineRoom: Boolean
+        get() = isLoadingRoom && stream == null && room?.status == LiveStatus.OFFLINE
+
     val showPlaybackProgress: Boolean
-        get() = !isPlaying && (isResolvingStream || isBuffering) && errorMessage == null
+        get() = !isPlaying && (checkingOfflineRoom || isResolvingStream || isBuffering) && errorMessage == null
+
+    // Failed quality/line lookups must not cover a working stream or disable zoom controls.
+    internal fun afterResolveFailure(message: String, retryAtMs: Long?, playerError: String?): LiveRoomUiState {
+        if (playerError != null) {
+            return copy(isResolvingStream = false, errorMessage = playerError, isResolveError = false, resolveRetryAtMs = null)
+        }
+        if (stream != null && (isPlaying || isBuffering || wantsPlayback)) {
+            return copy(isResolvingStream = false, errorMessage = null, isResolveError = false, resolveRetryAtMs = null)
+        }
+        return copy(
+            isResolvingStream = false,
+            danmakuConnected = stream != null && danmakuConnected,
+            errorMessage = message,
+            resolveRetryAtMs = retryAtMs,
+            isResolveError = true
+        )
+    }
 
     val canEnterPiP: Boolean
         get() = canResumeRoom && stream != null && !isListening && (isPlaying || isBuffering)

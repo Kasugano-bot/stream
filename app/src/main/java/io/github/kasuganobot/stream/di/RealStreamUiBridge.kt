@@ -940,7 +940,12 @@ class RealStreamUiBridge(
             _isDanmakuActivelyAnimating.value = false
             (appContext as? PureStreamApp)?.trimImageMemoryCache(0L)
             feedCacheCoordinator.clearAll(cancelInFlight = true)
-            if (!preferences.value.backgroundPlay) {
+            // Foreground network failure or a rejected FGS start can leave the preference
+            // enabled without a service. Defer recovery until the activity is visible again.
+            if (!playbackIntent.mayPlayInBackground(
+                    preferences.value.backgroundPlay, playbackServiceController.ownsBackgroundPlayback()
+                )
+            ) {
                 playbackIntent.pauseForBackground(
                     wantsPlayback = playerController.wantsActivePlayback.value,
                     awaitingNetwork = playerController.isAwaitingNetworkRestore.value
@@ -1644,13 +1649,14 @@ class RealStreamUiBridge(
                         "请检查网络连接或稍后重试"
                     }
                     _liveRoomState.update {
-                        it.copy(
-                            isResolvingStream = false,
-                            danmakuConnected = if (hadNoActiveStream) false else it.danmakuConnected,
-                            errorMessage = "解析直播流失败：${err.message ?: fallbackHint}",
-                            resolveRetryAtMs = retryAt,
-                            isResolveError = true
+                        it.afterResolveFailure(
+                            "解析直播流失败：${err.message ?: fallbackHint}", retryAt, playerController.playerError.value
                         )
+                    }
+                    if (_liveRoomState.value.errorMessage == null && _isAppInForeground.value &&
+                        !_liveRoomState.value.isInPictureInPicture
+                    ) {
+                        Toast.makeText(appContext, "切换失败，保留原线路", Toast.LENGTH_SHORT).show()
                     }
                 }
             )

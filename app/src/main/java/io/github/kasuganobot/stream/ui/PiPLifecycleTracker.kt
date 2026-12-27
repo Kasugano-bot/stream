@@ -132,7 +132,7 @@ class ForegroundActivationGate {
         isInPiP: Boolean,
         isInteractive: Boolean,
         isKeyguardLocked: Boolean
-    ): Boolean = isInPiP || (isInteractive && !isKeyguardLocked)
+    ): Boolean = isInteractive && (isInPiP || !isKeyguardLocked)
 
     /**
      * Evaluates `Activity.onStart()`. Returns `true` only when the host is genuinely visible to

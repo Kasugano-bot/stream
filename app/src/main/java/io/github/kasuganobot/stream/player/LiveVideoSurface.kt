@@ -35,7 +35,7 @@ import kotlin.math.roundToInt
  *   polyphase scaling, native `Surface.setFrameRate`, and automatic video-decode suspension when
  *   the screen turns off.
  * - Uses an opaque [TextureView] for COVER and user zoom, where the picture overflows the
- *   container and require `RenderNode` bounds clipping via [Modifier.clipToBounds].
+ *   container and requires `RenderNode` bounds clipping via [Modifier.clipToBounds].
  * - Overlays an opaque black Compose shutter whenever `!isFirstFrameRendered || activeStream == null`
  *   and synchronously hides (`View.GONE`) surfaces on release/stop so zero uninitialized surface
  *   holes or exit ghost frames ever flash.
