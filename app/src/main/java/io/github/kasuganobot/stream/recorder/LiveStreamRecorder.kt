@@ -465,7 +465,6 @@ class LiveStreamRecorder private constructor(
         }
         session.flvTracks = muxer.tracks
         var currentStream = session.initialStream
-        var lastPlayerRoute: PlayableStream? = null
         var tapQueue = session.currentFlvTapQueue ?: FlvTapEventQueue().also { session.currentFlvTapQueue = it }
         var tapAttachment = session.initialFlvAttachment
         if (tapAttachment != null) {
@@ -486,10 +485,11 @@ class LiveStreamRecorder private constructor(
 
         fun adoptActivatedRoute() {
             val route = tapAttachment?.latestStream?.invoke() ?: return
-            if (route === lastPlayerRoute || isHlsStream(route) || route.currentQuality.isAudioOnly ||
+            if (isHlsStream(route) || route.currentQuality.isAudioOnly ||
                 !StreamPlayerController.isSameLiveRoom(route, session.room, session.initialStream)
             ) return
-            lastPlayerRoute = route
+            // A short resume may reuse exactly the same player request after the
+            // independent bridge had to fall back to a different CDN.
             currentStream = route
         }
 

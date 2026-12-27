@@ -773,6 +773,80 @@ class SharedStreamRecorderTest {
     }
 
     @Test
+    fun secondShortPauseRetriesThePlayersUnchangedRouteAfterAnIndependentFailover() {
+        val (room, original) = sampleFlvRoomAndStream()
+        val backup = StreamCandidateUrl(original.currentLine, original.url, StreamFormat.FLV)
+        val route = original.copy(
+            currentLine = StreamLine("b", "B"), url = "https://b.example.org/live.flv", candidateUrls = listOf(backup)
+        )
+        val playing = AtomicBoolean(true)
+        val config = makeAacSeqHeaderTag(0L, byteArrayOf(0x12, 0x10))
+        val provider = object : LiveStreamTapProvider {
+            val active = AtomicReference<FlvStreamTapListener>()
+            override fun isActivelyStreamingForTap(room: LiveRoom, stream: PlayableStream) = playing.get()
+            override fun attachFlvTap(
+                room: LiveRoom, stream: PlayableStream, listener: FlvStreamTapListener
+            ): FlvTapAttachment {
+                active.set(listener)
+                return FlvTapAttachment(
+                    SimpleSubscription {}, FlvTapBootstrap(1, makeFlvHeader(5), null, null, config, true, true)
+                ) { route }
+            }
+            override fun attachHlsTap(room: LiveRoom, stream: PlayableStream, listener: HlsStreamTapListener) = null
+        }
+        val requests = Collections.synchronizedList(ArrayList<String>())
+        val pipes = List(2) { PipedOutputStream() }
+        val inputs = pipes.map { PipedInputStream(it, 4_096) }
+        val index = AtomicInteger()
+        var output: File? = null
+        val recorder = LiveStreamRecorder(
+            callFactory = fakeCallFactory { req ->
+                requests.add(req.url.toString())
+                if (requests.size == 1) errorResponse(req, 503) else {
+                    val input = inputs[index.getAndIncrement()]
+                    Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                        .body(input.source().buffer().asResponseBody("video/x-flv".toMediaType(), -1)).build()
+                }
+            },
+            sinkFactory = createTempSinkFactory { output = it },
+            tapProvider = provider
+        )
+        fun frame(ts: Long, marker: Byte) = makeAvcNaluTag(ts, true, byteArrayOf(0x65, marker))
+        try {
+            recorder.startRecording(room, original)
+            val listener = checkNotNull(provider.active.get())
+            for (pass in 0..1) {
+                val ts = 10_000L + pass * 800
+                val before = recorder.activeBytesWritten
+                playing.set(true)
+                emitRawTagToListener(listener, 1, frame(ts, 1))
+                emitRawTagToListener(listener, 1, makeAacRawTag(ts + 20, (10 + pass).toByte()))
+                awaitCondition { recorder.activeBytesWritten > before + 30 }
+                assertTrue(recorder.activeBytesWritten > before + 30)
+                val sharedBytes = recorder.activeBytesWritten
+                playing.set(false)
+                awaitCondition(timeoutMs = 4_000) { index.get() > pass }
+                assertEquals(pass + 1, index.get())
+                val pipe = pipes[pass]
+                pipe.write(makeFlvHeader(5) + config + frame(ts + 400, 2) + makeAacRawTag(ts + 420, (20 + pass).toByte()))
+                pipe.flush()
+                awaitCondition { recorder.activeBytesWritten > sharedBytes + 30 }
+                assertTrue(recorder.activeBytesWritten > sharedBytes + 30)
+            }
+            assertNotNull(recorder.stopRecording())
+            assertEquals(listOf(route.url, original.url, route.url), requests)
+            val demux = FlvDemuxer()
+            demux.push(output!!.readBytes())
+            assertTrue(demux.skipHeader())
+            val audio = drainAllTags(demux).filter { !it.isSequenceHeader && it.type == FlvConstants.TAG_AUDIO }
+            assertEquals(listOf(10, 20, 11, 21), audio.map { it.raw[13].toInt() })
+        } finally {
+            pipes.forEach { quietlyClose(it) }
+            recorder.release()
+        }
+    }
+
+    @Test
     fun hlsSharedTapCoversFmp4MultiSlabLlHlsPartsAndTsPauseStandaloneResumeHandover() {
         // --- Part A: End-to-end CMAF fMP4 + >64KiB multi-slab + LL-HLS #EXT-X-PART via HlsStreamTapHub & TeeingHlsDataSource ---
         val fmp4RecorderHttpCalls = AtomicInteger(0)
