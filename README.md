@@ -67,6 +67,8 @@
   为 HTTP-FLV 配备独立 `HTTP/1.1` 长连接传输通道（规避 CDN HTTP/2 `GOAWAY` 回收断连）：虎牙采用 HTTPS WUP 权威签发 + `(ctype, t)` 强一致校验 + **24 小时 `wsTime` 延展**彻底告别 30 秒/5 分钟风控断流；斗鱼支持 `enc_time <= 10,000` 扫码登录高迭代签名、已登录 `Cookie` 直连免断流及匿名 285 秒 `SeamlessFlvRenewalDataSource` + `FlvTagSplicer` 提前静默续期；`FlvTagSplicer` 原生支持重连后 **FLV 时间戳归零 (`ts = 0`) 与跨 CDN 时钟偏移首关键帧即时重基拼接**，连续观看数小时零黑屏、零死锁。
 - **直播缓冲和画面卡住时自动恢复**
   默认在播放中途持续卡顿 2 秒时尝试恢复。HLS 播放列表刚到时最多再等 1 秒，已有媒体数据到达时最多等到 4.5 秒，减少弱网下的重复重连。普通 HLS 因中途缓冲重新连接时，会参考播放列表的刷新间隔为当前直播间多留余量。听播时只检测缓冲，暂停或退房时停止检测。
+- **后台播放与省电**
+  开启后台播放后，普通音视频直播在后台连续播放 5 秒会暂停视频解码，保留音频。回到前台或进入可见小窗时自动恢复画面。录像中、没有选中音轨或已手动听播时保持原行为。原线路仍可能传输视频数据。全屏时聊天只保留最近 200 条，重新打开面板时再刷新列表。
 - **FLV 与 HLS 直播录像**
   边看边录时，兼容的线路直接复用播放器收到的原始音视频，避免重复下载和重编码。FLV 从关键帧开始保存，HLS 支持 MPEG-TS、CMAF fMP4 和低延迟分片。暂停观看、来电或播放端切换视频编码时，可能需要临时独立连接。能接回兼容的播放流时再恢复共享。录像默认保存到 `Movies/PureStream`，部分设备会使用应用专属目录。若网络中断或媒体不兼容，应用会尽量保留已录片段并提示。
 - **录像声音**
@@ -208,15 +210,15 @@ adb shell am start -n io.github.kasuganobot.stream/.MainActivity \
   ```
 - **仅编译并校验安装包**
   ```bash
-  ./scripts/local-ci.sh build v1.4.9
+  ./scripts/local-ci.sh build v1.4.10
   ```
 - **发布至 GitHub Releases** 前，请配置正式签名，登录 GitHub CLI（`gh`），更新版本名、版本码和 `CHANGELOG.md`，并确保本机与远端 `main` 同步。以下两种模式按需选择一种。
   ```bash
   # 默认模式将打标签并上传 APK 和校验文件，保留为草稿
-  ./scripts/local-ci.sh release v1.4.9
+  ./scripts/local-ci.sh release v1.4.10
 
   # 仅在确认发布期间目标仓库只有一个写入方时使用此模式直接公开
-  ./scripts/local-ci.sh release v1.4.9 --publish --confirm-exclusive-writer
+  ./scripts/local-ci.sh release v1.4.10 --publish --confirm-exclusive-writer
   ```
 - **一键清理已合并入 `main` 的本地/远端遗留分支**（分支生命周期规范详见 [`docs/BRANCH_MANAGEMENT.md`](docs/BRANCH_MANAGEMENT.md)）：
   ```bash

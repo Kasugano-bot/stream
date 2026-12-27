@@ -59,6 +59,8 @@ python3 scripts/build-ip-regions.py /path/to/ip2region/data
 
 `HW` 和 `SW` 根据实际初始化的解码器判断，识别不了时记为 `VIDEO_UNKNOWN`。独立音频流为 `AUDIO_ONLY`，在原音视频流上停用视频轨为 `VIDEO_DISABLED`。这两种听播时间都分开统计，避免混入硬解数据。
 
+从 v1.4.10 起，`VIDEO_DISABLED` 也包括后台自动停用视频解码的时段。可用播放器日志中的 `Video decoding disabled=true background=true` 区分自动操作。测试时开启后台播放，使用带音轨的视频直播，先确认没有正在录制，再锁屏或让页面完全不可见。稳定播放 5 秒后核对音频是否继续，回到前台检查首帧和音画同步。画中画仍可见时保持视频播放。原线路可能继续传输视频，不能直接根据下载速度判断解码器是否停用。
+
 `WatchPower` 按未插电、持续放电、播放场景稳定且不重叠的时间段估算。每段至少 5 分钟。切换解码、暂停、亮灭屏、切网或长时间缺样会重新计时。日常读数允许同一场景下已恢复且合计不超过 2 秒的短缓冲，时长记为 `windowRebufferMs`。采样时仍在缓冲会重新计时。温度取自电池，热状态取自 [Android PowerManager](https://developer.android.com/reference/android/os/PowerManager)。这些值不能直接反映芯片结温或机身表面温度。
 
 - 优先用 [Android BatteryManager](https://developer.android.com/reference/android/os/BatteryManager) 的剩余能量差计算平均整机功耗（`source=energy`），其次用剩余电量差和首尾平均电压估算（`charge_voltage`）。计量器不可用、恒定或跳变且无可靠替代值时保留 `unavailable`。不会按电量百分比的单次变化推算功率。
