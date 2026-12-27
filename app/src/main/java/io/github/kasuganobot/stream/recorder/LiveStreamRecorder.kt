@@ -167,10 +167,12 @@ class LiveStreamRecorder private constructor(
     private val sessionLock = Any()
     private var startingRecording: Boolean = false
 
-    private val recentSessionsById =
-        object : LinkedHashMap<String, ActiveRecordingSession>(16, 0.75f, false) {
+    // Delayed, session-scoped stops only need the result. Never keep a room,
+    // signed URLs, stream renewer or recording jobs alive through this history.
+    private val completedRecordings =
+        object : LinkedHashMap<String, RecordedVideoItem>(16, 0.75f, false) {
             override fun removeEldestEntry(
-                eldest: MutableMap.MutableEntry<String, ActiveRecordingSession>?
+                eldest: MutableMap.MutableEntry<String, RecordedVideoItem>?
             ): Boolean = size > MAX_RECENT_SESSIONS
         }
 
@@ -178,13 +180,10 @@ class LiveStreamRecorder private constructor(
     private var activeSession: ActiveRecordingSession? = null
 
     @Volatile
-    private var lastStoppingSession: ActiveRecordingSession? = null
-
-    @Volatile
     private var lastCompletedSessionId: String? = null
 
     val isRecording: Boolean
-        get() = activeSession != null
+        get() = synchronized(sessionLock) { activeSession != null }
 
     /** Unique ID of the currently active recording session, or `null` when idle. */
     val activeSessionId: String?
@@ -209,7 +208,6 @@ class LiveStreamRecorder private constructor(
         synchronized(sessionLock) {
             if (activeSession != null || startingRecording) return
             startingRecording = true
-            lastStoppingSession = null
         }
 
         val startedAtMs = System.currentTimeMillis()
@@ -287,7 +285,6 @@ class LiveStreamRecorder private constructor(
 
             synchronized(sessionLock) {
                 activeSession = session
-                recentSessionsById[session.sessionId] = session
                 _state.value = RecordingState.Recording(
                     fileName = initialFileName,
                     startedAtMs = startedAtMs,
@@ -370,11 +367,7 @@ class LiveStreamRecorder private constructor(
      */
     @JvmOverloads
     fun prepareStop(reason: RecordingStopReason = RecordingStopReason.USER_STOP): String? {
-        val session = synchronized(sessionLock) {
-            val current = activeSession ?: return null
-            lastStoppingSession = current
-            current
-        }
+        val session = synchronized(sessionLock) { activeSession } ?: return null
         session.requestStop(reason)
         return session.sessionId
     }
@@ -390,37 +383,16 @@ class LiveStreamRecorder private constructor(
      */
     @JvmOverloads
     fun stopRecording(expectedSessionId: String? = null): RecordedVideoItem? {
-        if (expectedSessionId != null) {
-            val target = synchronized(sessionLock) {
-                activeSession?.takeIf { it.sessionId == expectedSessionId }
-                    ?: recentSessionsById[expectedSessionId]
-                    ?: lastStoppingSession?.takeIf { it.sessionId == expectedSessionId }
-            } ?: return null
-            target.requestStop()
-            target.doneLatch.await(4, TimeUnit.SECONDS)
-            synchronized(sessionLock) {
-                if (lastStoppingSession === target) {
-                    lastStoppingSession = null
-                }
-            }
-            return target.savedItem
-        }
-
         val session = synchronized(sessionLock) {
-            activeSession ?: lastStoppingSession
-        }
-        if (session == null) {
-            return (_state.value as? RecordingState.Saved)?.item
+            val current = activeSession
+            if (expectedSessionId != null && current?.sessionId != expectedSessionId) {
+                return completedRecordings[expectedSessionId]
+            }
+            current ?: return (_state.value as? RecordingState.Saved)?.item
         }
         session.requestStop()
         session.doneLatch.await(4, TimeUnit.SECONDS)
-        synchronized(sessionLock) {
-            if (lastStoppingSession === session) {
-                lastStoppingSession = null
-            }
-        }
         return session.savedItem
-            ?: (_state.value as? RecordingState.Saved)?.item?.takeIf { it.id == session.sessionId }
     }
 
     /**
@@ -437,7 +409,6 @@ class LiveStreamRecorder private constructor(
             if (expectedSessionId != null && lastCompletedSessionId != expectedSessionId) {
                 return
             }
-            lastStoppingSession = null
             lastCompletedSessionId = null
             _state.value = RecordingState.Idle
         }
@@ -5113,6 +5084,7 @@ class LiveStreamRecorder private constructor(
 
     private fun finalizeSession(session: ActiveRecordingSession) {
         if (!session.finalized.compareAndSet(false, true)) return
+        var terminal: RecordingState = RecordingState.Failed("录像收尾异常")
         try {
             session.tickerJob?.cancel()
             quietly { session.activeTapSubscription?.close() }
@@ -5174,16 +5146,7 @@ class LiveStreamRecorder private constructor(
                 } catch (error: Exception) {
                     AppLog.e(LOG_TAG, "Recording saved but completion notification failed", error)
                 }
-                synchronized(sessionLock) {
-                    if (activeSession === session) {
-                        lastCompletedSessionId = session.sessionId
-                        _state.value = RecordingState.Saved(
-                            item = item,
-                            isPartial = isPartial,
-                            warning = warningMsg
-                        )
-                    }
-                }
+                terminal = RecordingState.Saved(item = item, isPartial = isPartial, warning = warningMsg)
                 AppLog.i(
                     LOG_TAG,
                     "Recording saved: session=${session.sessionId} file=${sink.fileName} bytes=$totalBytes mediaBytes=$committedMedia durationSec=$durationSec partial=$isPartial"
@@ -5200,17 +5163,7 @@ class LiveStreamRecorder private constructor(
                     session.totalUnresolvedGapCount() > 0L -> "录制过程中分片丢失，未能写入有效视频数据"
                     else -> null
                 }
-                synchronized(sessionLock) {
-                    if (activeSession === session) {
-                        if (!reason.isNullOrBlank()) {
-                            lastCompletedSessionId = session.sessionId
-                            _state.value = RecordingState.Failed(reason)
-                        } else {
-                            lastCompletedSessionId = null
-                            _state.value = RecordingState.Idle
-                        }
-                    }
-                }
+                terminal = if (reason.isNullOrBlank()) RecordingState.Idle else RecordingState.Failed(reason)
                 if (!reason.isNullOrBlank()) {
                     AppLog.w(
                         LOG_TAG,
@@ -5219,8 +5172,6 @@ class LiveStreamRecorder private constructor(
                 }
             }
         } finally {
-            // Release heavy I/O references while retaining lightweight sessionId / savedItem / doneLatch
-            // in recentSessionsById so delayed stopRecording(expectedSessionId) can safely resolve.
             session.sink = null
             session.countingStream = null
             session.mp4Timeline = null
@@ -5229,9 +5180,14 @@ class LiveStreamRecorder private constructor(
             session.activeTapSubscription = null
             session.initialFlvAttachment = null
             session.initialHlsAttachment = null
+            // Publish after retiring the session so an immediate restart from a
+            // Saved/Failed observer sees a free recorder and cannot be overwritten.
             synchronized(sessionLock) {
                 if (activeSession === session) {
+                    session.savedItem?.let { completedRecordings[session.sessionId] = it }
+                    lastCompletedSessionId = session.sessionId.takeUnless { terminal == RecordingState.Idle }
                     activeSession = null
+                    _state.value = terminal
                 }
             }
             session.doneLatch.countDown()

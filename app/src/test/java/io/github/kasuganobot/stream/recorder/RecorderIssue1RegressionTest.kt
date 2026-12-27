@@ -33,7 +33,10 @@ import io.github.kasuganobot.stream.player.FlvConstants
 import io.github.kasuganobot.stream.player.HlsStreamTapHub
 import io.github.kasuganobot.stream.player.ResolvedUrlProvider
 import io.github.kasuganobot.stream.player.TeeingHlsDataSource
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.filterIsInstance
+import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
@@ -126,6 +129,41 @@ class RecorderIssue1RegressionTest {
     // =========================================================================
     // P1-1: Write / publish failures & init-only recordings must NEVER report Saved
     // =========================================================================
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun savedObserverCanRestartImmediatelyAndHistoryRetainsOnlyLastEightResults() = runTest {
+        val (room, stream) = sampleHlsRoomAndStream("https://cdn.example.com/index.m3u8")
+        val playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\na.ts\n#EXT-X-ENDLIST"
+        val recorder = LiveStreamRecorder(
+            callFactory = fakeCallFactory { req ->
+                if (req.url.encodedPath == "/index.m3u8") textResponse(req, playlist)
+                else binaryResponse(req, "A".toByteArray())
+            },
+            sinkFactory = createTempSinkFactory {}
+        )
+        val items = Collections.synchronizedList(mutableListOf<RecordedVideoItem>())
+        val finished = CountDownLatch(1)
+        val observer = backgroundScope.launch(Dispatchers.Unconfined) {
+            recorder.state.filterIsInstance<RecordingState.Saved>().take(9).collect { saved ->
+                items += saved.item
+                if (items.size < 9) recorder.startRecording(room, stream) else finished.countDown()
+            }
+        }
+        try {
+            recorder.startRecording(room, stream)
+            assertTrue("Each Saved callback must be able to start a new session", finished.await(8, TimeUnit.SECONDS))
+            observer.join()
+            assertFalse(recorder.isRecording)
+            assertEquals(9, items.map { it.id }.distinct().size)
+            recorder.resetState()
+            assertNull(recorder.stopRecording(items.first().id))
+            items.drop(1).forEach { assertEquals(it, recorder.stopRecording(it.id)) }
+        } finally {
+            observer.cancel()
+            recorder.release()
+        }
+    }
 
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
