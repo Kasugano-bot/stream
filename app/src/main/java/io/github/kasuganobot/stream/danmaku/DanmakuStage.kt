@@ -31,7 +31,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import io.github.kasuganobot.stream.core.model.DanmakuConfig
 import io.github.kasuganobot.stream.core.model.DanmakuMessage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withTimeoutOrNull
@@ -211,10 +213,7 @@ fun DanmakuStage(
                     // Only stationary TOP/BOTTOM bullets are visible: sleep instead of spinning 120Hz VSYNC
                     activeStateEmitter.emit(false, latestOnActiveStateChanged)
                     val sleepStartNanos = if (lastFrameNanos != 0L) lastFrameNanos else System.nanoTime()
-                    val waitMs = allocator.stationaryWaitMs(sleepStartNanos / NANOS_PER_MILLI)
-                    val woken = withTimeoutOrNull(waitMs) {
-                        wakeSignal.receive()
-                    }
+                    val woken = waitForStationaryChange(allocator, wakeSignal, sleepStartNanos) { frameTick++ }
                     val nowNanos = System.nanoTime()
                     val dtSec = (nowNanos - sleepStartNanos).coerceAtLeast(0L) /
                         NANOS_PER_SECOND_FLOAT
@@ -225,7 +224,7 @@ fun DanmakuStage(
                         maxSpawnsPerFrame = MAX_SPAWNS_PER_FRAME,
                         measurer = measureBullet
                     )
-                    lastStepChanged = visualChanged || (woken != null && allocator.queuedCount > 0)
+                    lastStepChanged = visualChanged || (woken && allocator.queuedCount > 0)
                     if (visualChanged) {
                         frameTick += 1
                     }
@@ -305,6 +304,25 @@ fun DanmakuStage(
                 }
             }
         }
+    }
+}
+
+/** Preserve time already shown if the effect restarts for buffering or resizing. */
+internal suspend fun waitForStationaryChange(
+    allocator: DanmakuLaneAllocator<*>,
+    signal: ReceiveChannel<Unit>,
+    startNanos: Long,
+    nanoTime: () -> Long = System::nanoTime,
+    invalidate: () -> Unit
+): Boolean {
+    val waitMs = allocator.stationaryWaitMs(startNanos / NANOS_PER_MILLI)
+    return try {
+        withTimeoutOrNull(waitMs) { signal.receive() } != null
+    } catch (cancel: CancellationException) {
+        val now = nanoTime()
+        val dt = (now - startNanos).coerceAtLeast(0L) / NANOS_PER_SECOND_FLOAT
+        if (allocator.finishStationaryWait(dt, now / NANOS_PER_MILLI)) invalidate()
+        throw cancel
     }
 }
 

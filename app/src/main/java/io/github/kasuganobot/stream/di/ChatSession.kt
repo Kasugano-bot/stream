@@ -49,7 +49,13 @@ internal class ChatHistory {
 
     suspend fun observePanel() {
         snapshots.subscriptionCount.map { it > 0 }.distinctUntilChanged().collect { visible ->
-            if (visible) publish()
+            if (visible) {
+                publish()
+            } else if (snapshots.subscriptionCount.value == 0) {
+                // A hidden panel must not retain or briefly redisplay an older window.
+                snapshots.value = emptyList()
+                dirty = recent.isNotEmpty()
+            }
         }
     }
 
@@ -70,8 +76,9 @@ internal class ChatHistory {
     fun removeBlocked(blocks: (DanmakuMessage) -> Boolean) {
         if (recent.removeAll(blocks) || snapshots.value.any(blocks)) {
             // Never flash a now-blocked name from an older snapshot on re-entry.
-            dirty = false
-            snapshots.value = recent.toList()
+            dirty = true
+            if (snapshots.subscriptionCount.value == 0) snapshots.value = emptyList()
+            else publish()
         }
     }
 

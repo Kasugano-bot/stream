@@ -643,6 +643,9 @@ class DanmakuLaneAllocator<TPayload>(
         )
     }
 
+    internal fun finishStationaryWait(dtSec: Float, nowMs: Long): Boolean =
+        !hasScrollingBullets && hasWork && stepFrameInternal(dtSec, nowMs, 0, null, null)
+
     private fun stepFrameInternal(
         dtSec: Float,
         nowMs: Long,

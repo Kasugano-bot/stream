@@ -4,6 +4,13 @@ import io.github.kasuganobot.stream.core.model.DanmakuConfig
 import io.github.kasuganobot.stream.core.model.DanmakuMessage
 import io.github.kasuganobot.stream.core.model.DanmakuType
 import io.github.kasuganobot.stream.core.model.Platform
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -98,6 +105,32 @@ class DanmakuLaneAllocatorTest {
         allocator.stepFrame(0f, 910L, measurer = fakeMeasurer)
         assertEquals(2, probes)
         assertEquals(0, allocator.queuedCount)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun resizeAndBufferingKeepOnlyTheUnplayedPartOfAFixedComment() = runTest {
+        for (pauseMs in listOf(0L, 5_000L)) {
+            val config = DanmakuConfig(areaFraction = 0.1f)
+            val allocator = DanmakuLaneAllocator<String>()
+            allocator.updateEnvironment(360f, 200f, 360f, 16f, config)
+            val start = testScheduler.currentTime
+            allocator.enqueue(msg(1, "top", DanmakuType.TOP), start)
+            allocator.stepFrame(0f, start, measurer = fakeMeasurer)
+            val observer = launch(start = CoroutineStart.UNDISPATCHED) {
+                waitForStationaryChange(
+                    allocator, Channel(Channel.CONFLATED), start * 1_000_000L,
+                    nanoTime = { testScheduler.currentTime * 1_000_000L }
+                ) { error("Still visible") }
+            }
+            advanceTimeBy(3_500)
+            observer.cancelAndJoin()
+            advanceTimeBy(pauseMs)
+            allocator.updateEnvironment(400f, 240f, 400f, 16f, config)
+            assertEquals(500L, allocator.stationaryWaitMs(testScheduler.currentTime))
+            assertTrue(allocator.stepFrame(0.5f, testScheduler.currentTime + 500, measurer = fakeMeasurer))
+            assertTrue(allocator.activeBullets.isEmpty())
+        }
     }
 
     @Test
