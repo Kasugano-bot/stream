@@ -551,6 +551,12 @@ class LiveStreamRecorder private constructor(
                     val event = active.events.tryReceive().getOrNull() ?: break
                     consumeStandalone(active, event)
                 }
+                if (active.skippedSharedMedia && active.preroll != null) {
+                    // A reset broke continuity and neither source supplied a new
+                    // reference picture. This also matters for Stop before handoff.
+                    muxer.onOverflowDrop()
+                    session.recordUnrecoverableGap("续录交接期间缺少可用关键帧，部分内容未能录入")
+                }
             }
             if (handover && !session.stopRequested.get()) {
                 AppLog.i(LOG_TAG, "Closed standalone FLV bridge and resumed shared tap: session=${session.sessionId}")
@@ -558,14 +564,7 @@ class LiveStreamRecorder private constructor(
         }
 
         fun stopStandaloneBridgeAndReplayPendingTapControl(originalContinues: Boolean = false) {
-            val bridge = standaloneBridge
             stopStandaloneBridge(handover = true, drain = !originalContinues)
-            if (bridge?.skippedSharedMedia == true && bridge.preroll != null) {
-                // The new source never took over and a break was already observed.
-                // Don't output a P-frame that depends on a skipped shared picture.
-                muxer.onOverflowDrop()
-                session.recordUnrecoverableGap("续录交接期间缺少可用画面，已从下一关键帧继续")
-            }
             pendingTapBootstrap?.let { muxer.onBootstrap(it) }
             pendingTapHeader?.let { muxer.onFlvHeader(it.sourceGeneration, it.headerBytes) }
             pendingTapScriptTag?.let { applyTapEventToMuxer(it) }
@@ -896,7 +895,6 @@ class LiveStreamRecorder private constructor(
                     event.type == FlvConstants.TAG_AUDIO && event.isSequenceHeader -> audio = event
                     event.type == FlvConstants.TAG_VIDEO && event.isKeyframe -> return true
                 }
-                else -> Unit
             }
             return false
         }

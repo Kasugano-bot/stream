@@ -3454,6 +3454,45 @@ class StreamPlayerControllerTest {
     }
 
     @Test
+    fun sleepDeadlineDuringPendingRenewalBlocksPreparationUntilManualPlay() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+        var suspended = 0L
+        val controller = StreamPlayerController(
+            ContextWrapper(null), dummyCallFactory, dispatcher, dispatcher,
+            exoPlayerFactory = { player.proxy }, mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime + suspended }
+        )
+        val renewed = CompletableDeferred<PlayableStream>()
+        var attempts = 0
+        try {
+            controller.playStream(sampleStream(), onRenewStream = { attempts++; renewed.await() })
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            controller.setHostForegroundState(false)
+            controller.setSleepTimer(1)
+            controller.pause()
+            advanceTimeBy(5_000)
+            controller.play()
+            runCurrent()
+            assertEquals(1, attempts)
+            suspended = 60_000L
+            renewed.complete(sampleStream())
+            runCurrent()
+            assertEquals(1, player.prepareCount)
+            assertFalse(controller.wantsActivePlayback.value)
+            assertFalse(player.playWhenReady)
+            assertNull(controller.sleepTimer.value)
+            controller.setPlaybackFromMediaControl(true)
+            runCurrent()
+            assertTrue(player.playWhenReady)
+            assertEquals(2, player.prepareCount)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
     fun explicitMediaPlayAfterSleepingPastAnOldDeadlineStartsANewPlaybackIntent() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         for (remote in listOf(false, true)) {

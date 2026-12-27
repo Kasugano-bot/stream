@@ -972,7 +972,7 @@ class SharedStreamRecorderTest {
 
     @Test
     fun originalGopSurvivesSpeculativeHttpWhileAReopenedSourceStillRequiresAKeyframe() {
-        for (scenario in listOf("pending-http", "config-only", "reset-and-failure")) {
+        for (scenario in listOf("pending-http", "config-only", "reset-and-failure", "reset-and-stop")) {
             val playing = AtomicBoolean(true)
             val blocked = CountDownLatch(1)
             val finish = CountDownLatch(1)
@@ -1034,12 +1034,12 @@ class SharedStreamRecorderTest {
                 playing.set(false)
                 assertTrue(blocked.await(4, TimeUnit.SECONDS))
                 playing.set(true)
-                val reset = scenario == "reset-and-failure"
+                val reset = scenario.startsWith("reset-")
                 if (reset) provider.tap.onSourceReset(bootstrap)
                 emit(makeAacRawTag(1_040, 2))
                 emit(makeAvcNaluTag(1_060, false, byteArrayOf(0x41, 2)))
                 sync()
-                if (reset) {
+                if (scenario == "reset-and-failure") {
                     finish.countDown()
                     assertTrue(ended.await(2, TimeUnit.SECONDS))
                     emit(makeAvcNaluTag(1_080, false, byteArrayOf(0x41, 3)))
@@ -1048,12 +1048,16 @@ class SharedStreamRecorderTest {
                     sync()
                 }
                 val item = checkNotNull(recorder.stopRecording())
-                if (!reset) assertFalse(item.warning, item.isPartial)
+                assertEquals(scenario, reset, item.isPartial)
                 val reader = FlvDemuxer()
                 reader.push(output.readBytes())
                 assertTrue(reader.skipHeader())
                 val tags = drainAllTags(reader).filterNot { it.isSequenceHeader }
-                val expected = if (reset) listOf(1, 4) else listOf(1, 2)
+                val expected = when (scenario) {
+                    "reset-and-stop" -> listOf(1)
+                    "reset-and-failure" -> listOf(1, 4)
+                    else -> listOf(1, 2)
+                }
                 assertEquals(scenario, expected, tags.filter { it.type == 8 }.map { it.raw[13].toInt() })
                 assertEquals(scenario, expected, tags.filter { it.type == 9 }.map { it.raw[it.raw.size - 5].toInt() })
             } finally {
