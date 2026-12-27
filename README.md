@@ -40,6 +40,8 @@
 | 过滤弹幕和聊天 | 长按聊天消息即可按昵称或关键词屏蔽。也可从直播间弹幕设置或「我的」进入「弹幕屏蔽」。关键词按普通文本匹配，昵称按完整显示名匹配，可限定平台。同平台同昵称的用户会同时受影响。关闭屏蔽会保留规则。 |
 | 防止观看时误触 | 点画面右侧的锁形按钮即可收起操作栏。轻点画面或按返回键会短暂显示解锁图标，点它恢复操作。 |
 | 在画中画中停播或继续观看 | 轻点小窗，选择「停止播放」保留小窗。再次轻点，选择「开始播放」回到直播进度。关闭小窗会退出直播间。 |
+| 放大局部画面 | 双指向外滑动放大，最高 4 倍。放大后双指同向拖动，捏合缩小。点击「还原画面」恢复尺寸，按钮消失后轻点画面可再次显示。 |
+| 查看实时播放详情 | 点画面上的网速或「更多 → 详细信息」。在面板内上下滑动查看连接、编码、缓冲和丢帧数据。默认只显示地址的域名和端口，展开后的完整地址可能含临时凭证，请勿分享。 |
 | 锁屏听直播 | 在直播间「更多」打开「只听声音」和「后台播放」。听播时不弹出小窗，点「恢复画面」可切回视频。Twitch 和 Kick 提供「独立音频」时只拉音频流，「原线路」会停止视频解码，网络仍传输原始音视频。录制中使用原线路，可继续录下画面。 |
 | 反馈卡顿、耗电或锁屏中断 | 正常退房后，在「我的 → 运行日志」点「复制播放摘要」。若应用意外退出，先重开。摘要保留设备型号、版本、平台与时间，省略房间号和请求地址。完整日志另用「导出为文件」。详见[实测方法和字段说明](docs/PLAYBACK_DIAGNOSTICS.md)。 |
 | 从旧设备导入 | 在「我的」点「恢复备份」并选择 JSON 文件，先预览数据数量。默认「合并」会保留本机的主题和播放设置，并合并置顶、同名分组及屏蔽规则。历史记录超出上限时优先保留本机最近的记录。选择「覆盖」后，文件中包含的列表会替换本机对应数据，空列表也会生效。 |
@@ -170,7 +172,7 @@ keyAlias=your_key_alias
 keyPassword=your_key_password
 ```
 
-（未提供外部签名文件时，`release` 构建类型会自动回退使用本机 Debug 签名以便本地测试 R8 产物。）
+未配置签名文件时，本地测试构建可使用 Debug 签名验证 R8。指定签名文件时建议使用绝对路径，脚本会拒绝不存在或有歧义的路径。公开发布前请确认使用与已发布版本相同的正式证书。
 
 ### 4. 安装与 Deep-Link 命令行直达调试
 
@@ -197,22 +199,22 @@ adb shell am start -n io.github.kasuganobot.stream/.MainActivity \
 
 项目使用本机 CI 完成单元测试、国内五平台实网探测、R8 编译、V3 签名和 GitHub Release 上传。正式发布前还会校验签名及 16 KB 页对齐。
 
-- **日常本机完整 CI 验证（单元测试 + Release 编译签名 + SHA-256 与签名校验）**：
+- **完整 CI** 会运行 `lintRelease`、单元测试和 Release 编译，并校验包名、版本、签名、16 KB 页对齐和 SHA-256。产物保存在 `dist/` 下。
   ```bash
-  ./scripts/local-ci.sh
+  ./scripts/local-ci.sh ci
   ```
-  编译与校验通过后，本机产物将自动归档至 `dist/PureStream-v<版本号>-universal-release.apk` 及其 `.sha256` 校验文件。
-- **仅本机快速编译 Release 安装包**：
+- **仅编译并校验安装包**
   ```bash
-  ./scripts/local-ci.sh build v1.3.2
+  ./scripts/local-ci.sh build v1.4.8
   ```
-- **本机一键编译并发布至 GitHub Releases (`v*`)**：
-  1. 确保项目根目录已配置正式签名文件 `keystore.properties`（已被 `.gitignore` 忽略，确保跨版本覆盖安装签名一致），且本机 `gh` (GitHub CLI) 已登录。
-  2. 执行本机发版命令：
-     ```bash
-     ./scripts/local-ci.sh release v1.3.2
-     ```
-  3. 脚本将在本机执行全量单元测试与正式签名编译，校验 APK 魔数与签名方案，自动提取 `CHANGELOG.md` 对应版本说明，推送 Git 标签并直接将本机编译的 `PureStream-v1.3.2-universal-release.apk` 与 `.sha256` 摘要文件上传至 GitHub Release（若标签名含 `-` 如 `v1.1.0-rc.1`，自动标记为 `Pre-release`），并在发版收尾自动清理所有已合并入 `main` 的历史分支。
+- **发布至 GitHub Releases** 前，请配置正式签名，登录 GitHub CLI（`gh`），更新版本名、版本码和 `CHANGELOG.md`，并确保本机与远端 `main` 同步。以下两种模式按需选择一种。
+  ```bash
+  # 默认模式将打标签并上传 APK 和校验文件，保留为草稿
+  ./scripts/local-ci.sh release v1.4.8
+
+  # 仅在确认发布期间目标仓库只有一个写入方时使用此模式直接公开
+  ./scripts/local-ci.sh release v1.4.8 --publish --confirm-exclusive-writer
+  ```
 - **一键清理已合并入 `main` 的本地/远端遗留分支**（分支生命周期规范详见 [`docs/BRANCH_MANAGEMENT.md`](docs/BRANCH_MANAGEMENT.md)）：
   ```bash
   ./scripts/local-ci.sh prune-branches
@@ -284,3 +286,5 @@ adb shell am start -n io.github.kasuganobot.stream/.MainActivity \
 ## 开源许可
 
 本项目基于 [MIT License](LICENSE) 开源发布。
+
+安装包内的 IP 属地索引由 [ip2region 的 IPv4 和 IPv6 数据](https://github.com/lionsoul2014/ip2region/tree/6a53f6acfca7c3a5bdaa953cd1745fc7dc6b920f/data) 转换而来，随包保留[原作者与 MIT 许可声明](app/src/main/assets/ip2region-LICENSE.txt)。离线索引的生成方式见[播放实测与反馈](docs/PLAYBACK_DIAGNOSTICS.md)。
