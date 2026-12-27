@@ -9,6 +9,7 @@ internal class RoomPlaybackIntent {
     var requested = false
         private set
     private var resumePausedPlayer = false
+    val willResumeOnForeground: Boolean get() = requested && resumePausedPlayer
     private var deferredLookup: (() -> Unit)? = null
 
     fun request() {

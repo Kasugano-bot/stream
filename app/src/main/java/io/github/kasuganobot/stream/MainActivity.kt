@@ -313,9 +313,12 @@ class MainActivity : ComponentActivity() {
 
     private fun dispatchPiPAction(action: PiPLifecycleAction) {
         when (action) {
-            PiPLifecycleAction.ENTERED_PIP -> bridge.onPictureInPictureEntered()
+            PiPLifecycleAction.ENTERED_PIP -> bridge.onPictureInPictureEntered(isDeviceInteractive())
             PiPLifecycleAction.PIP_UI_EXITED_PENDING -> bridge.onPictureInPictureUiExitedPending()
-            PiPLifecycleAction.PIP_EXPANDED -> bridge.onPictureInPictureExpanded()
+            PiPLifecycleAction.PIP_EXPANDED -> {
+                if (isDeviceInteractive()) bridge.onPictureInPictureExpanded()
+                else bridge.onPictureInPictureUiExitedPending()
+            }
             PiPLifecycleAction.PIP_DISMISSED -> {
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                 WindowCompat.getInsetsController(window, window.decorView)

@@ -173,11 +173,16 @@ data class LiveRoomUiState(
         get() = !isPlaying && (checkingOfflineRoom || isResolvingStream || isBuffering) && errorMessage == null
 
     // Failed quality/line lookups must not cover a working stream or disable zoom controls.
-    internal fun afterResolveFailure(message: String, retryAtMs: Long?, playerError: String?): LiveRoomUiState {
+    internal fun afterResolveFailure(
+        message: String,
+        retryAtMs: Long?,
+        playerError: String?,
+        willResumeOnForeground: Boolean = false
+    ): LiveRoomUiState {
         if (playerError != null) {
             return copy(isResolvingStream = false, errorMessage = playerError, isResolveError = false, resolveRetryAtMs = null)
         }
-        if (stream != null && (isPlaying || isBuffering || wantsPlayback)) {
+        if (stream != null && (isPlaying || isBuffering || wantsPlayback || willResumeOnForeground)) {
             return copy(isResolvingStream = false, errorMessage = null, isResolveError = false, resolveRetryAtMs = null)
         }
         return copy(

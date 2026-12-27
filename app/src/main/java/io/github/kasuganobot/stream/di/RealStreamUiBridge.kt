@@ -809,9 +809,12 @@ class RealStreamUiBridge(
         }
     }
 
-    fun onPictureInPictureEntered() {
-        playerController.monitor?.visibility(Visibility.PIP)
+    fun onPictureInPictureEntered(interactive: Boolean) {
         _liveRoomState.update { it.copy(isInPictureInPicture = true) }
+        // A screen-off activity recreation only restores the window mode. onStart or
+        // the deferred interactive signal will consume the pending resume, if any.
+        if (!interactive) return
+        playerController.monitor?.visibility(Visibility.PIP)
         playerController.setHostForegroundState(inForegroundOrPiP = true)
         resumeAfterBackground()
         _isDanmakuActivelyAnimating.value = false
@@ -1655,7 +1658,8 @@ class RealStreamUiBridge(
                     }
                     _liveRoomState.update {
                         it.afterResolveFailure(
-                            "解析直播流失败：${err.message ?: fallbackHint}", retryAt, playerController.playerError.value
+                            "解析直播流失败：${err.message ?: fallbackHint}", retryAt, playerController.playerError.value,
+                            willResumeOnForeground = playbackIntent.willResumeOnForeground
                         )
                     }
                     if (_liveRoomState.value.errorMessage == null && _isAppInForeground.value &&

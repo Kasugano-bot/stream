@@ -40,7 +40,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -185,7 +184,11 @@ private const val CHAT_RING_BUFFER_CAPACITY = 300
 // window, stacking a full-width 16:9 player would push chat off the bottom.
 internal fun useSideBySideRoom(widthDp: Float, heightDp: Float): Boolean =
     widthDp >= 680f || (widthDp >= 560f && heightDp < 480f) ||
-        (widthDp >= 480f && heightDp - widthDp * 9f / 16f < 152f)
+        (widthDp >= 440f && heightDp - widthDp * 9f / 16f < 152f)
+
+// Reserve the channel row and part of the conversation even in short, narrow split-screen windows.
+internal fun singlePanePlayerHeightDp(widthDp: Float, heightDp: Float): Float =
+    minOf(widthDp * 9f / 16f, (heightDp - 164f).coerceAtLeast(144f))
 
 internal data class GestureGuardZonesPx(
     val topGuardPx: Float,
@@ -756,7 +759,8 @@ fun LiveRoomScreen(
                 )
             }
         } else {
-            // Phone / Compact Portrait Layout: 16:9 Top Video + Streamer Bar + Leaf BoundLiveChatPanel
+            // Compact portrait layout, with room for the channel row and chat.
+            val playerHeight = singlePanePlayerHeightDp(maxWidth.value, maxHeight.value).dp
             Column(
                 modifier = Modifier.fillMaxSize()
                     .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
@@ -802,7 +806,7 @@ fun LiveRoomScreen(
                         onToggleFullscreen = { updateFullscreenMode(true) },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .aspectRatio(16f / 9f)
+                            .height(playerHeight)
                     )
                 }
 

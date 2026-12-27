@@ -46,6 +46,7 @@ import io.github.kasuganobot.stream.ui.screens.executeAllPlatformSearch
 import io.github.kasuganobot.stream.ui.screens.LoginHeaderBadgeTone
 import io.github.kasuganobot.stream.ui.screens.PlatformWebLoginHelper
 import io.github.kasuganobot.stream.ui.screens.PlayerGestureGuard
+import io.github.kasuganobot.stream.ui.screens.singlePanePlayerHeightDp
 import io.github.kasuganobot.stream.ui.screens.useSideBySideRoom
 import io.github.kasuganobot.stream.ui.screens.QrCodeGenerator
 import io.github.kasuganobot.stream.ui.screens.ViewportDoubleTapAction
@@ -134,6 +135,21 @@ class PureStreamUiTest {
         )
         val switching = playing.copy(isResolvingStream = true)
         assertEquals(playing, switching.afterResolveFailure("failed", null, null))
+        val intent = io.github.kasuganobot.stream.di.RoomPlaybackIntent().apply { request() }
+        intent.pauseForBackground(wantsPlayback = true)
+        val hidden = switching.copy(wantsPlayback = false, isPlaying = false)
+        val continued = hidden.afterResolveFailure("late", null, null, intent.willResumeOnForeground)
+        assertNull(continued.errorMessage)
+        assertFalse(continued.isResolvingStream)
+        assertFalse(continued.isResolveError)
+        var resumes = 0
+        intent.onForeground { resumes++ }
+        assertEquals(1, resumes)
+        assertFalse(intent.willResumeOnForeground)
+        assertEquals(playing, continued.copy(wantsPlayback = true, isPlaying = true))
+        intent.pauseForBackground(wantsPlayback = true)
+        intent.stop()
+        assertFalse(intent.willResumeOnForeground)
         val broken = switching.afterResolveFailure("failed", null, "decoder error")
         assertEquals("decoder error", broken.errorMessage)
         assertFalse(broken.isResolveError)
@@ -582,6 +598,10 @@ class PureStreamUiTest {
         assertTrue(useSideBySideRoom(680f - 80f - 43f, 353f))
         assertTrue(useSideBySideRoom(559f, 360f))
         assertTrue(useSideBySideRoom(480f, 320f))
+        assertTrue(useSideBySideRoom(479f, 320f))
+        assertFalse(useSideBySideRoom(410f, 320f))
+        assertEquals(156f, singlePanePlayerHeightDp(410f, 320f))
+        assertEquals(180f, singlePanePlayerHeightDp(320f, 690f))
         assertFalse(useSideBySideRoom(480f, 560f))
         assertFalse(useSideBySideRoom(360f, 480f))
         assertFalse(useSideBySideRoom(411f, 914f))
