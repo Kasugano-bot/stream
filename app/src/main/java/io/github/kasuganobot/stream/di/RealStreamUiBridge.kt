@@ -29,8 +29,6 @@ import io.github.kasuganobot.stream.core.model.BackupPreview
 import io.github.kasuganobot.stream.core.model.DanmakuConfig
 import io.github.kasuganobot.stream.core.model.DanmakuEvent
 import io.github.kasuganobot.stream.core.model.DanmakuMessage
-import io.github.kasuganobot.stream.core.model.DanmakuSendCapability
-import io.github.kasuganobot.stream.core.model.DanmakuSendResult
 import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.DirectRoomTarget
 import io.github.kasuganobot.stream.core.model.LiveCategory
@@ -54,7 +52,6 @@ import io.github.kasuganobot.stream.core.model.VideoAspectMode
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.network.runCatchingCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
-import io.github.kasuganobot.stream.core.platform.DanmakuSendCapableClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
 import io.github.kasuganobot.stream.core.platform.LivePlatformRegistry
 import io.github.kasuganobot.stream.core.platform.LiveStreamEmptyException
@@ -128,6 +125,22 @@ internal fun retainPlaybackOnDestroy(
     changingConfiguration: Boolean, finishing: Boolean, inPiP: Boolean, serviceOwnsPlayback: Boolean
 ): Boolean = changingConfiguration || (!finishing && !inPiP && serviceOwnsPlayback)
 
+// Use the same timestamp conventions as initial playback. Some CDNs put an
+// issue time immediately before the real expiry, so try remaining fields too.
+internal fun lineExpiryEpochSec(
+    platform: Platform,
+    url: String,
+    previous: Long?,
+    nowSec: Long = System.currentTimeMillis() / 1000L
+): Long? {
+    val resolved = when (platform) {
+        Platform.DOUYIN -> DouyinExtractor.resolveFutureStreamExpireEpochSec(url, nowSec)
+        Platform.KUAISHOU -> KuaishouExtractor.resolveFutureStreamExpiryEpochSec(url, nowSec)
+        else -> return previous
+    }
+    return resolved ?: LiveTextUtils.parseCdnExpiryEpochSec(url, nowSec)
+}
+
 internal fun playbackRefreshPolicy(
     highRefresh: Boolean, idle: Boolean, movingChat: Boolean, inPiP: Boolean, fps: Float, quality: String? = null
 ): DisplayRefreshPolicy {
@@ -186,6 +199,7 @@ class RealStreamUiBridge(
         )
     )
 
+    private val accountChanges = Platform.entries.associateWith { PlatformAccountChanges() }
     internal val sessionCoordinator = PlatformSessionCoordinator(
         authStore = prefsRepo,
         registry = registry,
@@ -303,15 +317,15 @@ class RealStreamUiBridge(
 
     private val roomSessionTokenSeq = AtomicLong(0L)
     @Volatile
-    private var activeRoomSessionToken: Long = 0L
+    internal var activeRoomSessionToken: Long = 0L
+        private set
 
     private val _isAppInForeground = MutableStateFlow(true)
     @Volatile
     private var danmakuSuspendedForPiP = false
     @Volatile
     private var danmakuSuspendedForBackground = false
-    @Volatile
-    private var autoPausedForBackground = false
+    private val playbackIntent = RoomPlaybackIntent()
 
     private val fallbackNanoOrigin = System.nanoTime()
 
@@ -322,8 +336,6 @@ class RealStreamUiBridge(
     )
 
     private val didRunStartupUpdateCheck = AtomicBoolean(false)
-    @Volatile
-    private var silentStartupUpdateCheckActive: Boolean = false
     private val didCompleteColdStartAuthInspect = AtomicBoolean(false)
 
     private var roomSessionJob: Job? = null
@@ -332,11 +344,6 @@ class RealStreamUiBridge(
     private var danmakuSessionJob: Job? = null
     @Volatile
     private var activeDanmakuClient: DanmakuClient? = null
-    @Volatile
-    private var activeLocalDanmakuSink: ((DanmakuMessage) -> Unit)? = null
-    private val selfDanmakuLock = Any()
-    private val recentSelfDanmakuEchoes = ArrayDeque<Pair<String, Long>>(8)
-    private val selfDanmakuIdGen = AtomicLong(-1L)
     private val persistedRecordingLock = Any()
     private val persistedRecordingIds = LinkedHashSet<String>()
 
@@ -422,6 +429,10 @@ class RealStreamUiBridge(
         // Sync initial decode mode & stall auto-refresh setting from persisted user preferences
         playerController.setDecodeMode(prefsRepo.preferencesFlow.value.decodeMode)
         playerController.setAutoRefreshOnStall(prefsRepo.preferencesFlow.value.autoRefreshOnStall)
+        playerController.onSleepTimerExpired = ::cancelPlaybackIntent
+        playerController.onMediaPlaybackRequest = { playing ->
+            if (playing) playbackIntent.request() else cancelPlaybackIntent()
+        }
 
         appScope.launch {
             prefsRepo.preferencesFlow
@@ -611,13 +622,6 @@ class RealStreamUiBridge(
         // Mirror GitHub Release updater state into UI contract
         appScope.launch {
             updater.state.collect { st ->
-                if (silentStartupUpdateCheckActive &&
-                    st !is UpdateDownloadState.Available &&
-                    st !is UpdateDownloadState.Downloading &&
-                    st !is UpdateDownloadState.ReadyToInstall
-                ) {
-                    return@collect
-                }
                 _updateState.value = when (st) {
                     is UpdateDownloadState.Idle -> UiUpdateState.Idle
                     is UpdateDownloadState.Checking -> UiUpdateState.Checking
@@ -768,33 +772,13 @@ class RealStreamUiBridge(
             return
         }
 
-        // Silent check: reuse shared updater instance without surfacing transient 404/rate-limit errors at startup
-        silentStartupUpdateCheckActive = true
-        val available = try {
-            withContext(Dispatchers.IO) {
-                try {
-                    updater.checkForUpdate(owner = owner, repo = repo, githubToken = token)
-                        .getOrNull()
-                        ?.takeIf { it.hasUpdate }
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (_: Throwable) {
-                    null
-                }
-            }
-        } finally {
-            silentStartupUpdateCheckActive = false
-        }
-
-        if (available != null) {
-            if (_updateState.value is UiUpdateState.Idle) {
-                _updateState.value = UiUpdateState.Available(available)
-            }
-        } else if (_updateState.value is UiUpdateState.Idle &&
-            updater.state.value !is UpdateDownloadState.Downloading &&
-            updater.state.value !is UpdateDownloadState.ReadyToInstall
-        ) {
-            updater.resetState()
+        // A slow startup check must never overwrite a manual check, download or install.
+        // Share OkHttp connections, but isolate the one-shot check's progress and errors.
+        val available = GithubReleaseUpdater(appContext, NetworkClientFactory.apiClient)
+            .checkForUpdate(owner = owner, repo = repo, githubToken = token)
+            .getOrNull()?.takeIf { it.hasUpdate } ?: return
+        if (updater.state.value == UpdateDownloadState.Idle) {
+            _updateState.compareAndSet(UiUpdateState.Idle, UiUpdateState.Available(available))
         }
     }
 
@@ -802,9 +786,10 @@ class RealStreamUiBridge(
         playerController.monitor?.visibility(Visibility.PIP)
         _liveRoomState.update { it.copy(isInPictureInPicture = true) }
         playerController.setHostForegroundState(inForegroundOrPiP = true)
+        resumeAfterBackground()
         _isDanmakuActivelyAnimating.value = false
         (appContext as? PureStreamApp)?.trimImageMemoryCache(0L)
-        feedCacheCoordinator.clearAll()
+        feedCacheCoordinator.clearAll(cancelInFlight = true)
         if (_liveRoomState.value.room != null && (activeDanmakuClient != null || danmakuSessionJob != null)) {
             danmakuSuspendedForPiP = true
             AppLog.i("Danmaku", "Entered PiP mode: hiding & suspending danmaku session")
@@ -824,12 +809,7 @@ class RealStreamUiBridge(
         playerController.onHostForegrounded()
         val state = _liveRoomState.value
         val room = state.room
-        if (autoPausedForBackground) {
-            autoPausedForBackground = false
-            if (room != null && (!state.isLoadingRoom || state.stream != null) && state.canResumeRoom) {
-                playerController.play()
-            }
-        }
+        resumeAfterBackground()
         if (room != null &&
             state.canResumeRoom &&
             state.resolveRetryAtMs == null &&
@@ -865,18 +845,22 @@ class RealStreamUiBridge(
         }
     }
 
+    private fun resumeAfterBackground() {
+        playbackIntent.onForeground {
+            val state = _liveRoomState.value
+            if (state.canResumeRoom && (!state.isLoadingRoom || state.stream != null)) {
+                playerController.play()
+            }
+        }
+    }
+
     override fun onAppForegrounded() {
         playerController.monitor?.visibility(if (_liveRoomState.value.isInPictureInPicture) Visibility.PIP else Visibility.APP)
         _isAppInForeground.value = true
         playerController.onHostForegrounded()
         val state = _liveRoomState.value
         val room = state.room
-        if (autoPausedForBackground) {
-            autoPausedForBackground = false
-            if (room != null && (!state.isLoadingRoom || state.stream != null) && state.canResumeRoom) {
-                playerController.play()
-            }
-        }
+        resumeAfterBackground()
         if (state.isInPictureInPicture) {
             if (room != null &&
                 !state.isLoadingRoom &&
@@ -931,16 +915,12 @@ class RealStreamUiBridge(
             _isAppInForeground.value = false
             foregroundAuthRecheckJob?.cancel()
             foregroundAuthRecheckJob = null
-            feedCacheCoordinator.cancelNonCriticalInFlightRefreshes()
+            _isDanmakuActivelyAnimating.value = false
             (appContext as? PureStreamApp)?.trimImageMemoryCache(0L)
-            feedCacheCoordinator.clearAll()
+            feedCacheCoordinator.clearAll(cancelInFlight = true)
             if (!preferences.value.backgroundPlay) {
-                if (playerController.wantsActivePlayback.value) {
-                    autoPausedForBackground = true
-                }
+                playbackIntent.pauseForBackground(playerController.wantsActivePlayback.value)
                 playerController.pause()
-            } else {
-                autoPausedForBackground = false
             }
             if (!playerController.wantsActivePlayback.value &&
                 !playerController.isAudioFocusInterrupted.value &&
@@ -1158,11 +1138,11 @@ class RealStreamUiBridge(
         val token = nextRoomSessionToken()
         danmakuSuspendedForPiP = false
         danmakuSuspendedForBackground = false
-        autoPausedForBackground = false
+        playbackIntent.request()
         AppLog.i("LiveRoom", "Opening live room: platform=${platform.id} roomId=$cleanId sessionToken=$token")
         // Proactively reclaim explore/category cover textures and cached feed pages on entering live playback
         (appContext as? PureStreamApp)?.trimImageMemoryCache(1L * 1024L * 1024L)
-        feedCacheCoordinator.clearAll()
+        feedCacheCoordinator.clearAll(cancelInFlight = true)
 
         // Stop any previous room playback, recording, and danmaku cleanly
         roomSessionJob?.cancel()
@@ -1295,6 +1275,27 @@ class RealStreamUiBridge(
 
             if (token != activeRoomSessionToken) return@launch
 
+            val targetChanged = canFastStart &&
+                streamTargetRoomId(resolvedRoom) != streamTargetRoomId(initialRoom)
+            if (targetChanged) {
+                // A confirmed room may differ from a cached alias. Never renew, resume
+                // or append a recording from that obsolete preliminary source.
+                streamResolveJob?.cancel()
+                streamResolveJob = null
+                playbackIntent.discardSource()
+                stopDanmakuSession()
+                stopActiveRecordingAsync(RecordingStopReason.STREAM_UNAVAILABLE)
+                playerController.discardStream()
+                lastVideoQualityId = null
+                _liveChatMessages.value = emptyList()
+                _liveRoomState.update {
+                    it.copy(
+                        stream = null, livePopularity = 0L, hasSelectedAudio = false,
+                        isResolvingStream = playbackIntent.requested, errorMessage = null,
+                        isResolveError = false, resolveRetryAtMs = null
+                    )
+                }
+            }
             _liveRoomState.update { prev ->
                 prev.copy(
                     room = resolvedRoom,
@@ -1323,8 +1324,7 @@ class RealStreamUiBridge(
                 return@launch
             }
 
-            val needsSessionStartOrRestart = !canFastStart ||
-                streamTargetRoomId(resolvedRoom) != streamTargetRoomId(initialRoom)
+            val needsSessionStartOrRestart = !canFastStart || targetChanged
 
             if (needsSessionStartOrRestart) {
                 if (_liveRoomState.value.isInPictureInPicture) {
@@ -1334,7 +1334,10 @@ class RealStreamUiBridge(
                 } else {
                     danmakuSuspendedForBackground = true
                 }
+            }
 
+            // A stop followed by Play can cancel a fast lookup before metadata finishes.
+            if (needsSessionStartOrRestart || (streamResolveJob == null && _liveRoomState.value.stream == null)) {
                 resolveAndPlayStream(
                     room = resolvedRoom,
                     preferredQualityId = null,
@@ -1357,6 +1360,8 @@ class RealStreamUiBridge(
     }
 
     private fun markUnavailable(room: LiveRoom, status: LiveStatus, message: String? = null) {
+        playbackIntent.stop()
+        streamResolveJob?.cancel()
         streamResolveJob = null
         stopDanmakuSession()
         stopActiveRecordingAsync(RecordingStopReason.STREAM_UNAVAILABLE)
@@ -1441,8 +1446,16 @@ class RealStreamUiBridge(
         token: Long = activeRoomSessionToken,
         requestingAudio: Boolean = false
     ) {
-        if (token != activeRoomSessionToken || !_liveRoomState.value.canResumeRoom) return
+        if (token != activeRoomSessionToken || !_liveRoomState.value.canResumeRoom || !playbackIntent.requested) return
         streamResolveJob?.cancel()
+        val retry = {
+            resolveAndPlayStream(room, preferredQualityId, preferredLineId, applyRankPreference, token, requestingAudio)
+        }
+        fun canStart() = playbackIntent.canStart(
+            hostVisible = playerController.isHostInForeground.value,
+            backgroundPlay = preferences.value.backgroundPlay,
+            retry = retry
+        )
         _liveRoomState.update {
             it.copy(
                 isResolvingStream = true,
@@ -1453,6 +1466,7 @@ class RealStreamUiBridge(
             )
         }
 
+        if (!canStart()) return
         streamResolveJob = appScope.launch {
             if (token != activeRoomSessionToken) return@launch
             val extractor = registry.get(room.platform)
@@ -1510,7 +1524,7 @@ class RealStreamUiBridge(
                 }
             }
 
-            if (token != activeRoomSessionToken || _liveRoomState.value.room == null) return@launch
+            if (!isActive || token != activeRoomSessionToken || !_liveRoomState.value.canResumeRoom) return@launch
 
             if (requestingAudio) {
                 val state = _liveRoomState.value
@@ -1544,7 +1558,8 @@ class RealStreamUiBridge(
             }
             streamResult.fold(
                 onSuccess = { playable ->
-                    if (token != activeRoomSessionToken || _liveRoomState.value.room == null) return@fold
+                    // Check again after the network round trip, before publishing or starting the stream.
+                    if (!canStart()) return@fold
                     _liveRoomState.update {
                         it.copy(
                             stream = playable,
@@ -1642,21 +1657,6 @@ class RealStreamUiBridge(
             val chatFlushSignal = Channel<Unit>(Channel.CONFLATED)
             var lastPopularityUpdateAtMs = 0L
 
-            activeLocalDanmakuSink = { localMsg ->
-                if (token == activeRoomSessionToken) {
-                    if (!_liveRoomState.value.isListening) {
-                        _danmakuBus.tryEmit(localMsg)
-                    }
-                    synchronized(chatLock) {
-                        if (chatDeque.size >= CHAT_HISTORY_CAPACITY) {
-                            chatDeque.removeFirst()
-                        }
-                        chatDeque.addLast(localMsg)
-                        chatFlushSignal.trySend(Unit)
-                    }
-                }
-            }
-
             // Coalesce chat list snapshots: 0ms flush after idle, 110ms window during bursts (<= 9 Hz UI updates, 0% CPU when quiet)
             launch {
                 var lastFlushAtMs = 0L
@@ -1681,9 +1681,10 @@ class RealStreamUiBridge(
                 }
             }
 
-            launch {
+            // Subscribe before connect(), including clients that signal readiness synchronously.
+            launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
                 client.events.collect { event ->
-                    if (token != activeRoomSessionToken) return@collect
+                    if (token != activeRoomSessionToken || activeDanmakuClient !== client) return@collect
                     when (event) {
                         is DanmakuEvent.Connected -> {
                             AppLog.i("Danmaku", "Connected: ${room.platform.id}#${room.realRoomId}")
@@ -1704,7 +1705,6 @@ class RealStreamUiBridge(
                             }
                         }
                         is DanmakuEvent.Message -> {
-                            if (consumeMatchingSelfEcho(event.message.content)) return@collect
                             if (filter.blocks(event.message)) return@collect
                             // 0ms immediate delivery to 120Hz DanmakuStage Canvas
                             if (!_liveRoomState.value.isListening) {
@@ -1743,15 +1743,11 @@ class RealStreamUiBridge(
     private fun stopDanmakuSession() {
         danmakuSessionJob?.cancel()
         danmakuSessionJob = null
-        activeLocalDanmakuSink = null
-        if (_liveRoomState.value.room?.platform == Platform.DOUYU) {
-            douyuExtractor.danmakuSender.close()
-        }
-        synchronized(selfDanmakuLock) {
-            recentSelfDanmakuEchoes.clear()
-        }
         val oldClient = activeDanmakuClient
         activeDanmakuClient = null
+        if (_liveRoomState.value.danmakuConnected) {
+            _liveRoomState.update { it.copy(danmakuConnected = false) }
+        }
         if (oldClient != null) {
             appScope.launch(Dispatchers.IO) {
                 try {
@@ -1759,101 +1755,6 @@ class RealStreamUiBridge(
                 } catch (_: Exception) {
                 }
             }
-        }
-    }
-
-    override fun danmakuSendCapability(platform: Platform): DanmakuSendCapability =
-        registry.danmakuSendCapability(platform)
-
-    override suspend fun sendLiveDanmaku(content: String): DanmakuSendResult {
-        val room = _liveRoomState.value.room
-            ?: return DanmakuSendResult.Rejected("当前未进入直播间")
-        val trimmed = content.trim()
-        if (trimmed.isEmpty()) {
-            return DanmakuSendResult.Rejected("弹幕内容不能为空")
-        }
-        val capability = danmakuSendCapability(room.platform)
-        if (capability is DanmakuSendCapability.Unsupported) {
-            return DanmakuSendResult.Unsupported(capability.reason)
-        }
-        val maxLen = (capability as DanmakuSendCapability.Supported).maxLength
-        if (trimmed.length > maxLen) {
-            return DanmakuSendResult.Rejected("弹幕最多 $maxLen 个字符")
-        }
-        val currentCookie = prefsRepo.getCookie(room.platform)
-        if (currentCookie.isBlank()) {
-            return DanmakuSendResult.AuthRequired("请先登录 ${room.platform.displayName} 账号后再发送弹幕")
-        }
-
-        val activeSender = activeDanmakuClient as? DanmakuSendCapableClient
-        val result = if (activeSender != null && room.platform == Platform.HUYA) {
-            val wsRes = activeSender.sendDanmakuMessage(trimmed)
-            if (wsRes is DanmakuSendResult.NetworkError && wsRes.canFallbackHttp) {
-                registry.sendDanmaku(room, trimmed)
-            } else {
-                wsRes
-            }
-        } else {
-            registry.sendDanmaku(room, trimmed)
-        }
-
-        if (result is DanmakuSendResult.Success) {
-            emitOptimisticSelfDanmaku(room, trimmed)
-            AppLog.i("Danmaku", "Sent danmaku on ${room.platform.id}#${room.realRoomId} (len=${trimmed.length})")
-        } else {
-            AppLog.w("Danmaku", "Send danmaku failed on ${room.platform.id}: $result")
-        }
-        return result
-    }
-
-    private fun emitOptimisticSelfDanmaku(room: LiveRoom, content: String) {
-        val now = monotonicNowMs()
-        synchronized(selfDanmakuLock) {
-            while (recentSelfDanmakuEchoes.size >= 8) {
-                recentSelfDanmakuEchoes.removeFirst()
-            }
-            recentSelfDanmakuEchoes.addLast(content to now)
-        }
-        val accountName = platformAuthHealth.value[room.platform]?.accountName?.trim().orEmpty()
-            .ifEmpty { "我" }
-        val localMsg = DanmakuMessage(
-            id = selfDanmakuIdGen.getAndDecrement(),
-            platform = room.platform,
-            userName = accountName,
-            content = content,
-            colorRgb = 0xFFFFFF,
-            timestampMs = System.currentTimeMillis(),
-            isSelf = true
-        )
-        val sink = activeLocalDanmakuSink
-        if (sink != null) {
-            sink(localMsg)
-        } else {
-            if (!_liveRoomState.value.isListening) {
-                _danmakuBus.tryEmit(localMsg)
-            }
-            _liveChatMessages.update { prev ->
-                (prev + localMsg).takeLast(CHAT_HISTORY_CAPACITY)
-            }
-        }
-    }
-
-    private fun consumeMatchingSelfEcho(incomingContent: String): Boolean {
-        val trimmed = incomingContent.trim()
-        if (trimmed.isEmpty()) return false
-        val now = monotonicNowMs()
-        synchronized(selfDanmakuLock) {
-            val iterator = recentSelfDanmakuEchoes.iterator()
-            while (iterator.hasNext()) {
-                val (text, sentAtMs) = iterator.next()
-                if (now - sentAtMs > SELF_ECHO_DEDUPE_WINDOW_MS) {
-                    iterator.remove()
-                } else if (text == trimmed) {
-                    iterator.remove()
-                    return true
-                }
-            }
-            return false
         }
     }
 
@@ -1874,7 +1775,7 @@ class RealStreamUiBridge(
         val closeToken = nextRoomSessionToken()
         danmakuSuspendedForPiP = false
         danmakuSuspendedForBackground = false
-        autoPausedForBackground = false
+        playbackIntent.stop()
         roomSessionJob?.cancel()
         roomSessionJob = null
         streamResolveJob?.cancel()
@@ -1996,31 +1897,37 @@ class RealStreamUiBridge(
         }
     }
 
+    private fun cancelPlaybackIntent() {
+        playbackIntent.stop()
+        streamResolveJob?.cancel()
+        streamResolveJob = null
+        _liveRoomState.update {
+            it.copy(
+                isResolvingStream = false,
+                isPlaying = false,
+                isBuffering = false,
+                stallRecoveryNotice = null
+            )
+        }
+    }
+
     override fun togglePlayStop() {
         val state = _liveRoomState.value
-        val active = state.isPlaying ||
-            state.isBuffering ||
-            state.isResolvingStream ||
-            playerController.wantsActivePlayback.value
+        val failed = state.errorMessage != null || playerController.playerError.value != null
+        val active = state.hasPlaybackRequest(!failed && playerController.wantsActivePlayback.value)
         if (active) {
-            autoPausedForBackground = false
-            streamResolveJob?.cancel()
-            streamResolveJob = null
+            cancelPlaybackIntent()
             playerController.stopPlayback("user_stop_button")
-            _liveRoomState.update {
-                it.copy(
-                    isResolvingStream = false,
-                    isPlaying = false,
-                    isBuffering = false,
-                    stallRecoveryNotice = null
-                )
-            }
-        } else if (state.errorMessage != null || playerController.playerError.value != null) {
+        } else if (failed) {
             if (state.canResumeRoom) {
                 reloadStream()
             }
         } else if (playerController.currentStream.value != null) {
+            playbackIntent.request()
             playerController.play()
+        } else if (state.isLoadingRoom && state.canResumeRoom) {
+            playbackIntent.request()
+            _liveRoomState.update { it.copy(isResolvingStream = true) }
         } else if (state.canResumeRoom) {
             reloadStream()
         }
@@ -2043,6 +1950,7 @@ class RealStreamUiBridge(
             return
         }
         if (!upgradeToPreferredQuality && !state.canRetryResolve(monotonicNowMs())) return
+        if (!upgradeToPreferredQuality) playbackIntent.request()
         val currentStream = state.stream
         resolveAndPlayStream(
             room = currentRoom,
@@ -2053,8 +1961,9 @@ class RealStreamUiBridge(
         )
     }
 
-    private fun hotUpgradeActiveRoomForPlatform(platform: Platform) {
+    private fun hotUpgradeActiveRoomForPlatform(platform: Platform, change: PlatformAccountChanges.Change) {
         appScope.launch {
+            change.ensureCurrent()
             val token = activeRoomSessionToken
             val currentRoom = _liveRoomState.value.room ?: return@launch
             if (currentRoom.platform != platform ||
@@ -2064,7 +1973,7 @@ class RealStreamUiBridge(
                 return@launch
             }
             AppLog.i("Auth", "In-place hot upgrade for ${platform.id}#${currentRoom.realRoomId} after login")
-            reloadStreamInternal(upgradeToPreferredQuality = true)
+            if (playbackIntent.requested) reloadStreamInternal(upgradeToPreferredQuality = true)
             if (_liveRoomState.value.isInPictureInPicture) {
                 danmakuSuspendedForPiP = true
                 stopDanmakuSession()
@@ -2102,6 +2011,7 @@ class RealStreamUiBridge(
         val token = activeRoomSessionToken
         val currentRoom = _liveRoomState.value.room ?: return
         val currentStream = _liveRoomState.value.stream
+        playbackIntent.request()
         resolveAndPlayStream(
             room = currentRoom,
             preferredQualityId = quality.id,
@@ -2115,19 +2025,22 @@ class RealStreamUiBridge(
         val token = activeRoomSessionToken
         val currentRoom = _liveRoomState.value.room ?: return
         val currentStream = _liveRoomState.value.stream
+        playbackIntent.request()
         // Fast path: if candidateUrls already has a signed URL for this line at the current quality, switch directly or re-resolve
         // (Douyu & Huya CDN tokens are short-lived / single-use per connection, so always mint fresh signatures via resolvePlayableStream)
         val candidate = currentStream?.candidateUrls?.firstOrNull { it.line.id == line.id }
         if (currentStream != null &&
             candidate != null &&
             currentRoom.platform != Platform.DOUYU &&
-            currentRoom.platform != Platform.HUYA
+            currentRoom.platform != Platform.HUYA &&
+            (playerController.isHostInForeground.value || preferences.value.backgroundPlay)
         ) {
+            streamResolveJob?.cancel()
+            streamResolveJob = null
             val reorderedCandidates = listOf(candidate) + currentStream.candidateUrls.filterNot { it.line.id == line.id }
-            val updatedExpiresAt = when (currentRoom.platform) {
-                Platform.DOUYIN, Platform.KUAISHOU -> LiveTextUtils.parseCdnExpiryEpochSec(candidate.url)
-                else -> currentStream.expiresAtEpochSec
-            }
+            val updatedExpiresAt = lineExpiryEpochSec(
+                currentRoom.platform, candidate.url, currentStream.expiresAtEpochSec
+            )
             val updatedStream = currentStream.copy(
                 currentLine = line,
                 url = candidate.url,
@@ -2140,6 +2053,7 @@ class RealStreamUiBridge(
             _liveRoomState.update {
                 it.copy(
                     stream = updatedStream,
+                    isResolvingStream = false,
                     errorMessage = null,
                     resolveRetryAtMs = null,
                     isResolveError = false
@@ -2282,9 +2196,18 @@ class RealStreamUiBridge(
             clearPlatformCookie(platform)
             return
         }
+        saveLogin(platform, cleaned, accountChanges.getValue(platform).begin())
+    }
+
+    private suspend fun saveLogin(
+        platform: Platform,
+        cleaned: String,
+        change: PlatformAccountChanges.Change,
+        qrSummary: String? = null
+    ) {
         appScope.async {
             prefsRepo.awaitLoaded()
-            sessionCoordinator.resetPlatformCooldowns(platform)
+            change.ensureCurrent()
             val enrichedCookie = withContext(Dispatchers.IO) {
                 try {
                     registry.get(platform).enrichSavedCookie(cleaned).trim().ifEmpty { cleaned }
@@ -2295,23 +2218,65 @@ class RealStreamUiBridge(
                     cleaned
                 }
             }
-            prefsRepo.setCookie(platform, enrichedCookie)
-            feedCacheCoordinator.invalidatePlatform(platform)
+            change.write {
+                prefsRepo.setCookie(platform, enrichedCookie)
+                sessionCoordinator.resetPlatformCooldowns(platform)
+                feedCacheCoordinator.invalidatePlatform(platform)
+            }
             val health = sessionCoordinator.verifyPlatformSession(platform = platform, force = true)
-            if (!health.hasExpiredAlert && health.status != PlatformAuthStatus.NOT_LOGGED_IN) {
-                hotUpgradeActiveRoomForPlatform(platform)
+            change.ensureCurrent()
+            val needsQrHealth = health.status == PlatformAuthStatus.UNVERIFIED ||
+                (!qrSummary.isNullOrEmpty() && health.accountName.isBlank())
+            if (qrSummary != null && needsQrHealth) {
+                change.write {
+                    saveConfirmedQrHealth(platform, enrichedCookie, qrSummary)
+                }
+            }
+            if (qrSummary != null || (!health.hasExpiredAlert && health.status != PlatformAuthStatus.NOT_LOGGED_IN)) {
+                hotUpgradeActiveRoomForPlatform(platform, change)
             }
         }.await()
+        change.ensureCurrent()
+    }
+
+    private suspend fun saveConfirmedQrHealth(platform: Platform, expectedCookie: String, summary: String) {
+        // Bind the summary to the confirmed account even if a restore or renewal changed the store.
+        val now = System.currentTimeMillis()
+        try {
+            prefsRepo.updateAuthHealth(platform, expectedCookie = expectedCookie) { prev ->
+                val named = prev.copy(platform = platform, accountName = prev.accountName.ifBlank { summary })
+                if (prev.status == PlatformAuthStatus.UNVERIFIED) {
+                    // Honor the confirmed scan if the first account check hit a transient network error.
+                    named.copy(
+                        status = PlatformAuthStatus.VALID,
+                        statusMessage = "",
+                        lastCheckedAtEpochMs = now,
+                        lastVerifiedValidAtEpochMs = now
+                    )
+                } else named
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            AppLog.w("Auth", "Failed to persist confirmed QR health for ${platform.id}: ${t.message}", t)
+        }
     }
 
     override suspend fun clearPlatformCookie(platform: Platform) {
-        sessionCoordinator.resetPlatformCooldowns(platform)
-        feedCacheCoordinator.invalidatePlatform(platform)
-        registry.clearMemoryCaches(platform)
-        prefsRepo.clearCookie(platform)
-        if (_liveRoomState.value.room?.platform == platform) {
-            hotUpgradeActiveRoomForPlatform(platform)
-        }
+        if (!platform.supportsAccountLogin) return
+        val change = accountChanges.getValue(platform).begin()
+        appScope.async {
+            change.write {
+                prefsRepo.clearCookie(platform)
+                sessionCoordinator.resetPlatformCooldowns(platform)
+                feedCacheCoordinator.invalidatePlatform(platform)
+                registry.clearMemoryCaches(platform)
+            }
+            if (_liveRoomState.value.room?.platform == platform) {
+                hotUpgradeActiveRoomForPlatform(platform, change)
+            }
+        }.await()
+        change.ensureCurrent()
     }
 
     override suspend fun verifyPlatformSession(
@@ -2343,78 +2308,27 @@ class RealStreamUiBridge(
     override suspend fun pollQrLoginSession(
         platform: Platform,
         session: QrLoginSession
-    ): Result<QrPollStatus> = withContext(Dispatchers.IO) {
+    ): Result<QrPollStatus> {
         val qrCapable = registry.get(platform) as? QrLoginCapable
-            ?: return@withContext Result.failure(UnsupportedOperationException("${platform.displayName}暂不支持扫码登录"))
-        val res = qrCapable.pollQrLoginSession(session)
-        res.getOrNull()?.let { status ->
-            if (status is QrPollStatus.Success && status.cookie.isNotBlank()) {
-                appScope.async(Dispatchers.IO) {
-                    prefsRepo.awaitLoaded()
-                    sessionCoordinator.resetPlatformCooldowns(platform)
-                    val rawTrimmed = status.cookie.trim()
-                    val enrichedCookie = try {
-                        registry.get(platform).enrichSavedCookie(rawTrimmed).trim().ifEmpty { rawTrimmed }
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (t: Throwable) {
-                        AppLog.w("Auth", "QR enrichSavedCookie fallback for ${platform.id}: ${t.message}")
-                        rawTrimmed
-                    }
-                    prefsRepo.setCookie(platform, enrichedCookie)
-                    feedCacheCoordinator.invalidatePlatform(platform)
-                    val verified = sessionCoordinator.verifyPlatformSession(platform = platform, force = true)
-                    val qrSummary = status.userSummary.trim()
-                    if (qrSummary.isNotEmpty() && verified.accountName.isBlank()) {
-                        val latestCookie = prefsRepo.getCookie(platform)
-                        try {
-                            prefsRepo.updateAuthHealth(platform, expectedCookie = latestCookie) { prev ->
-                                prev.copy(
-                                    platform = platform,
-                                    status = if (prev.status == PlatformAuthStatus.UNVERIFIED) {
-                                        PlatformAuthStatus.VALID
-                                    } else {
-                                        prev.status
-                                    },
-                                    accountName = qrSummary
-                                )
-                            }
-                        } catch (ce: CancellationException) {
-                            throw ce
-                        } catch (t: Throwable) {
-                            AppLog.w("Auth", "Failed to persist QR summary health for ${platform.id}: ${t.message}", t)
-                        }
-                    } else if (verified.status == PlatformAuthStatus.UNVERIFIED) {
-                        // Transient network hiccup right after confirmed QR scan: honor confirmed QR session
-                        val now = System.currentTimeMillis()
-                        val latestCookie = prefsRepo.getCookie(platform)
-                        try {
-                            prefsRepo.updateAuthHealth(platform, expectedCookie = latestCookie) { prev ->
-                                prev.copy(
-                                    platform = platform,
-                                    status = PlatformAuthStatus.VALID,
-                                    accountName = qrSummary.ifBlank { prev.accountName },
-                                    statusMessage = "",
-                                    lastCheckedAtEpochMs = now,
-                                    lastVerifiedValidAtEpochMs = now
-                                )
-                            }
-                        } catch (ce: CancellationException) {
-                            throw ce
-                        } catch (t: Throwable) {
-                            AppLog.w("Auth", "Failed to persist confirmed QR health for ${platform.id}: ${t.message}", t)
-                        }
-                    }
-                    hotUpgradeActiveRoomForPlatform(platform)
-                }.await()
-            }
+            ?: return Result.failure(UnsupportedOperationException("${platform.displayName}暂不支持扫码登录"))
+        val changes = accountChanges.getValue(platform)
+        val observedVersion = changes.version
+        val result = withContext(Dispatchers.IO) { qrCapable.pollQrLoginSession(session) }
+        val confirmed = result.getOrNull() as? QrPollStatus.Success ?: return result
+        val cookie = confirmed.cookie.trim()
+        if (cookie.isEmpty()) return Result.success(QrPollStatus.Error("未获取到登录信息，请重新扫码"))
+        try {
+            saveLogin(platform, cookie, changes.confirmQr(observedVersion), confirmed.userSummary.trim())
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            return Result.success(QrPollStatus.Error("保存登录信息失败，请稍后重试"))
         }
-        res
+        return result
     }
 
-    override suspend fun exportBackupJson(): Result<String> = withContext(Dispatchers.IO) {
-        runCatchingCancellable { backupManager.exportBackupJson() }
-    }
+    override suspend fun exportBackup(uri: Uri): Result<Unit> =
+        backupManager.exportToUri(appContext, uri)
 
     override suspend fun previewBackup(uri: Uri): Result<BackupPreview> =
         backupManager.previewFromUri(appContext, uri)
@@ -2424,7 +2338,6 @@ class RealStreamUiBridge(
         appScope.async(Dispatchers.IO) { backupManager.restore(preview, merge) }.await()
 
     override fun checkForUpdate(githubToken: String) {
-        silentStartupUpdateCheckActive = false
         appScope.launch {
             var effectivePrefs: AppPreferences? = null
             val reconciled = executeBridgePreferenceMutation(
@@ -2469,14 +2382,8 @@ class RealStreamUiBridge(
     }
 
     override fun installUpdate(apkFilePath: String) {
-        val apkFile = File(apkFilePath)
-        if (!apkFile.exists()) return
-        val intent = updater.installApk(apkFile)
-        val launcher = onLaunchIntent
-        if (launcher != null) {
-            launcher(intent)
-        } else {
-            appContext.startActivity(intent)
+        updater.launchInstaller(File(apkFilePath)) { intent ->
+            onLaunchIntent?.invoke(intent) ?: appContext.startActivity(intent)
         }
     }
 
@@ -2485,7 +2392,6 @@ class RealStreamUiBridge(
         private const val ROOM_DETAIL_FAILURE_ERROR_CODE = -1002
         private const val CHAT_HISTORY_CAPACITY = 200
         private const val CHAT_BATCH_WINDOW_MS = 110L
-        private const val SELF_ECHO_DEDUPE_WINDOW_MS = 8_000L
         private const val POPULARITY_THROTTLE_MS = 2_000L
         private const val ROOM_RECHECK_MS = 5_000L
         private const val LTPO_STEP_DOWN_DEBOUNCE_MS = 3_500L

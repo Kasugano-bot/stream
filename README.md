@@ -38,6 +38,8 @@
 | --- | --- |
 | 把不同平台的主播放在一起 | 进入「关注」，点右上角文件夹新建分组，搜索并勾选主播。长按主播卡片也可调整归组。每位主播可加入多个分组。分组可与直播状态筛选一起用，删除分组会保留关注。 |
 | 过滤弹幕和聊天 | 长按聊天消息即可按昵称或关键词屏蔽。也可从直播间弹幕设置或「我的」进入「弹幕屏蔽」。关键词按普通文本匹配，昵称按完整显示名匹配，可限定平台。同平台同昵称的用户会同时受影响。关闭屏蔽会保留规则。 |
+| 防止观看时误触 | 点画面右侧的锁形按钮即可收起操作栏。轻点画面或按返回键会短暂显示解锁图标，点它恢复操作。 |
+| 在画中画中停播或继续观看 | 轻点小窗，选择「停止播放」保留小窗。再次轻点，选择「开始播放」回到直播进度。关闭小窗会退出直播间。 |
 | 锁屏听直播 | 在直播间「更多」打开「只听声音」和「后台播放」。听播时不弹出小窗，点「恢复画面」可切回视频。Twitch 和 Kick 提供「独立音频」时只拉音频流，「原线路」会停止视频解码，网络仍传输原始音视频。录制中使用原线路，可继续录下画面。 |
 | 反馈卡顿、耗电或锁屏中断 | 正常退房后，在「我的 → 运行日志」点「复制播放摘要」。若应用意外退出，先重开。摘要保留设备型号、版本、平台与时间，省略房间号和请求地址。完整日志另用「导出为文件」。详见[实测方法和字段说明](docs/PLAYBACK_DIAGNOSTICS.md)。 |
 | 从旧设备导入 | 在「我的」点「恢复备份」并选择 JSON 文件，先预览数据数量。默认「合并」会保留本机的主题和播放设置，并合并置顶、同名分组及屏蔽规则。历史记录超出上限时优先保留本机最近的记录。选择「覆盖」后，文件中包含的列表会替换本机对应数据，空列表也会生效。 |
@@ -54,8 +56,8 @@
   提供七平台交错「精选聚合」流（内置 6 秒单平台网络超时隔离）、全品类分区浏览、全网跨平台并发搜索、`Semaphore(6)` 有界并发关注状态刷新（置顶优先 -> 直播中 -> 轮播 -> 未开播），以及粘贴 App 分享口令短链或快捷指令一键直达直播间（如 `https://www.twitch.tv/shroud`、`https://kick.com/xqc`、`https://v.douyin.com/...`、`https://v.kuaishou.com/...`、`https://live.bilibili.com/6`、`twitch shroud`、`kick xqc`、`抖音 954422906607`、`快手 jiutianhu`、`虎牙 lpl`、`douyu:9999`）。Twitch 与 Kick 全程 **100% 免登录**直享不封顶物理最高原画（含 `usher/v2` `av1,h265,h264` 多编码原画与 AWS IVS `chunked` 无损原画）、全网搜索与实时彩色弹幕，应用内自动隐藏冗余登录入口保持界面纯净。
 - **硬件解码默认优先 + 软件解码兼容回退 + HWC 零拷贝合成**
   自定义 Media3 `AdaptiveDecodeCodecSelector` 默认优先调度芯片硬件加速解码器，默认通过 `SurfaceView` HWC 硬件叠加层零拷贝直出（仅在 `COVER` 铺满裁剪模式下按需回退 `TextureView`），并在显式停止或退房时即时隐藏清屏杜绝残影；遇到特殊编码流或设备硬解异常时自动无感回退至现代 Codec2 软件解码器（`c2.android.avc/hevc.decoder`），支持直播间内一键切换软/硬解并实时显示当前激活解码器名称。
-- **120fps 满帧无碰撞精灵弹幕（支持登录发弹幕与区域/透明度实时调节）**
-  基于 `withFrameNanos` + 4 MiB 字节上限预烘焙 `ImageBitmap` 精灵缓存（`DanmakuSpriteCache`）+ 纯 Kotlin 对象池（`DanmakuLaneAllocator`）执行单次 Quad Blit 渲染，内置数学追尾防碰撞分配算法（`canFitScrollLane`）、横屏角速度宽度补偿与对比度描边；支持 B 站、虎牙、斗鱼、快手已登录账号原生实时发送弹幕（乐观上屏与回显自动去重），支持 **显示区域（`1/4` / 半屏 / `3/4` / 全屏）**、**不透明度（`10%–100%`）**、字号、速度、同屏上限实时调节；画面无弹幕或停止播放时自动进入 **0% CPU 空闲挂起** 状态。
+- **120fps 满帧无碰撞精灵弹幕（支持区域和透明度实时调节）**
+  基于 `withFrameNanos` + 4 MiB 字节上限预烘焙 `ImageBitmap` 精灵缓存（`DanmakuSpriteCache`）+ 纯 Kotlin 对象池（`DanmakuLaneAllocator`）执行单次 Quad Blit 渲染，内置数学追尾防碰撞分配算法（`canFitScrollLane`）、横屏角速度宽度补偿与对比度描边；支持 **显示区域（`1/4` / 半屏 / `3/4` / 全屏）**、**不透明度（`10%–100%`）**、字号、速度、同屏上限实时调节；画面无弹幕或停止播放时自动进入 **0% CPU 空闲挂起** 状态。
 - **多码率画质 & 多 CDN 主干线路优选切换（横竖屏自适应全滚动面板）**
   支持原画（含登录态高码率 2K/4K 与虎牙剥离 `-imgplus` 的 20M–30M 真原画）、蓝光、超清、流畅多档画质与十余条 CDN 节点顺滑上下滚动点选；自动按实时健康权重（如虎牙 `iWebPriorityRate`）与一级骨干 CDN 置顶优选，拉黑/降权高抖动 P2P 与自建限速节点（B 站 `mcdn`、虎牙 `HY`/`HYZJ`、斗鱼 `scdn*`），并在单节点故障时跨候选线路无缝热切换。
 - **全平台防风控不断流协议栈 & FLV 时间戳重基无缝续流**
@@ -112,13 +114,13 @@ flowchart LR
 
 ### 2026 七大平台协议能力矩阵
 
-| 平台 | 直播流签名与防断流机制 | CDN 选路策略 | 弹幕接收与已登录发言协议 | 账号模式 |
+| 平台 | 直播流签名与防断流机制 | CDN 选路策略 | 弹幕接收协议 | 账号模式 |
 | :--- | :--- | :--- | :--- | :--- |
-| **哔哩哔哩** | `finger/spi` `buvid3/4` 自举 + 动态 64 位混淆表 WBI 签名 + `w_webid` JWT `buvid` 对齐（零 `-352` 风控，按 `deliveredQn` 解锁 4K/原画PRO） | Tier-1 `d1--cn-gotcha*` / `cn-gotcha*` 置顶，P2P `mcdn`/`.szbdyd.com`/裸 IP 降权垫底 | `wss://<host>/sub` 16B 大端 Brotli/Zlib 解包；支持 WBI `msg/send` 实名发弹幕 | 扫码 / `:login` WebView / Cookie |
-| **虎牙直播** | 纯 Kotlin TUP3 WUP RPC (`liveui.getCdnTokenInfoEx`, `24h wsTime`) + 匿名 WUP 回退；剥离 `-imgplus` 解锁 20M–30M 原画 | 强制升级 `https://`，按 `iWebPriorityRate` 与骨干 CDN 优选，剔除 `HY/HYZJ` 限速节点 | `wss://cdnws.api.huya.com` 64 位 `lChannelId` Tars 解码；支持 TUP3 `sendMessage` 发弹幕 | UDB 扫码 / `:login` WebView / Cookie |
-| **斗鱼直播** | 零 JS `getEncryption` 白盒密钥迭代 MD5 链（`<= 10,000` 轮）+ H5 Cookie 白名单净化 + 匿名 **285s 后台预连 & FLV 关键帧无缝拼接** | 默认优选骨干云 CDN，自动重签驱逐 `scdn*` P2P 节点；`*.edgesrv.com` 双栈兼容 RSA TLS | `danmuproxy.douyu.com:8601..8603` 原生 TCP 小端 STT 帧；支持按需 `wsproxy` STT 发弹幕 | 扫码 / `:login` WebView / Cookie |
+| **哔哩哔哩** | `finger/spi` `buvid3/4` 自举 + 动态 64 位混淆表 WBI 签名 + `w_webid` JWT `buvid` 对齐（零 `-352` 风控，按 `deliveredQn` 解锁 4K/原画PRO） | Tier-1 `d1--cn-gotcha*` / `cn-gotcha*` 置顶，P2P `mcdn`/`.szbdyd.com`/裸 IP 降权垫底 | `wss://<host>/sub` 16B 大端 Brotli/Zlib 解包 | 扫码 / `:login` WebView / Cookie |
+| **虎牙直播** | 纯 Kotlin TUP3 WUP RPC (`liveui.getCdnTokenInfoEx`, `24h wsTime`) + 匿名 WUP 回退；剥离 `-imgplus` 解锁 20M–30M 原画 | 强制升级 `https://`，按 `iWebPriorityRate` 与骨干 CDN 优选，剔除 `HY/HYZJ` 限速节点 | `wss://cdnws.api.huya.com` 64 位 `lChannelId` Tars 解码 | UDB 扫码 / `:login` WebView / Cookie |
+| **斗鱼直播** | 零 JS `getEncryption` 白盒密钥迭代 MD5 链（`<= 10,000` 轮）+ H5 Cookie 白名单净化 + 匿名 **285s 后台预连 & FLV 关键帧无缝拼接** | 默认优选骨干云 CDN，自动重签驱逐 `scdn*` P2P 节点；`*.edgesrv.com` 双栈兼容 RSA TLS | `danmuproxy.douyu.com:8601..8603` 原生 TCP 小端 STT 帧 | 扫码 / `:login` WebView / Cookie |
 | **抖音直播** | 零 JS 国密 SM3 + 降序乘法 RC4 **`ABogusV2` (`dhzx`)** + `ttwid` 自举；`web/enter` 主通道 + **零 Cookie H5 `reflow/info` 穿透登录墙** | AVC 优选主/备 HTTP-FLV 低延迟直连 + HLS 备线；HEVC 自动路由 HLS `.m3u8` | `wss://webcast5-ws-web-*.douyin.com` **40 行纯算法 `signature`** + `PushFrame` GZIP Protobuf | `login.douyin.com` 扫码 / `:login` WebView / Cookie |
-| **快手直播** | 公开目录零 Cookie 免损耗 + 单次访问 30 分钟访客 `did` 复用 + 1.2s SSR 节流；平衡括号 `__INITIAL_STATE__` 解析 | 最高 8Mbps H.264 多 CDN FLV + 修复 `sidc` 尾参的网宿 HLS 备线 | 已登录 WebSocket Protobuf（含 `AES-128-CBC`）+ 访客移动增量 Feed；支持 `sendComment` 发弹幕 | `id.kuaishou.com` 扫码 / `:login` WebView / Cookie |
+| **快手直播** | 公开目录零 Cookie 免损耗 + 单次访问 30 分钟访客 `did` 复用 + 1.2s SSR 节流；平衡括号 `__INITIAL_STATE__` 解析 | 最高 8Mbps H.264 多 CDN FLV + 修复 `sidc` 尾参的网宿 HLS 备线 | 已登录 WebSocket Protobuf（含 `AES-128-CBC`）+ 访客移动增量 Feed | `id.kuaishou.com` 扫码 / `:login` WebView / Cookie |
 | **Twitch** | 双公开 `Client-Id` Raw GraphQL 容错 + `popout` 免前贴片播放令牌 + `usher/v2` `av1,h265,h264` 多编码不封顶原画 | 同分辨率帧率下优选 `HEVC > AVC > AV1` 硬解低发热档位，原生支持 `audio_only` 独立音频流 | `wss://irc-ws.chat.twitch.tv` 匿名 `justinfan` IRCv3 标签彩色实时弹幕 | 100% 免登录直享最高原画 |
 | **Kick** | 双通道目录发现 + `search.kick.com` 聚合搜索 + `/api/v2/channels` AWS IVS `chunked` 无损 Source 原画 | 3s 房间快照单飞复用，同分辨率帧率优选 `HEVC > AVC > AV1` 硬解档位与独立音频流 | 2026 `realtime/connection` 动态协商 Pusher WebSocket 彩色弹幕（支持 `4001` 密钥轮换自愈） | 100% 免登录直享无损原画 |
 
@@ -243,11 +245,11 @@ adb shell am start -n io.github.kasuganobot.stream/.MainActivity \
 │       ├── main/java/io/github/kasuganobot/stream/
 │       │   ├── core/                # 统一模型、解析契约、RFC 8216 HLS 解析、共享 JSON/文本基座、零依赖 Protobuf 与智能 TLS 客户端
 │       │   ├── platform/
-│       │   │   ├── bilibili/        # B 站 WBI / w_webid 签名器、骨干选路、扫码、Brotli 弹幕与 msg/send 发弹幕
-│       │   │   ├── huya/            # 虎牙零依赖 JCE/Tars 引擎、HTTPS WUP 防断流重签、UDB 扫码、双指令弹幕与 TUP3 发弹幕
-│       │   │   ├── douyu/           # 斗鱼零 JS 白盒密钥 MD5 链、Cookie 净化、扫码、原生 TCP STT 弹幕与按需 wsproxy 发弹幕
+│       │   │   ├── bilibili/        # B 站 WBI / w_webid 签名器、骨干选路、扫码、Brotli 弹幕
+│       │   │   ├── huya/            # 虎牙零依赖 JCE/Tars 引擎、HTTPS WUP 防断流重签、UDB 扫码、双指令弹幕
+│       │   │   ├── douyu/           # 斗鱼零 JS 白盒密钥 MD5 链、Cookie 净化、扫码、原生 TCP STT 弹幕
 │       │   │   ├── douyin/          # 抖音零 JS SM3 ABogusV2、H5 reflow 双通道、40 行签名 Protobuf 弹幕与官方扫码
-│       │   │   ├── kuaishou/        # 快手平衡括号 SSR、防频控访客会话、AES/HTTP 双引擎弹幕、长轮询扫码与发弹幕
+│       │   │   ├── kuaishou/        # 快手平衡括号 SSR、防频控访客会话、AES/HTTP 双引擎弹幕、长轮询扫码
 │       │   │   ├── twitch/          # Twitch 免登录双 Client-Id GraphQL、usher/v2 多编码 HLS 原画与 IRCv3 弹幕
 │       │   │   └── kick/            # Kick 双通道发现、AWS IVS chunked 无损原画与动态协商 Pusher 弹幕
 │       │   ├── player/              # Media3 精简渲染控制器、软硬解选择器、285s 无缝续期数据源与 FLV 拼接器

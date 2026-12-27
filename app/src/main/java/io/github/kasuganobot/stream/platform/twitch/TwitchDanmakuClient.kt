@@ -4,6 +4,7 @@ import io.github.kasuganobot.stream.core.model.DanmakuEvent
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
+import io.github.kasuganobot.stream.platform.DanmakuConnectionEvents
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -57,6 +58,7 @@ class TwitchDanmakuClient(
 
     private val running = AtomicBoolean(false)
     private val lock = Any()
+    private val connection = DanmakuConnectionEvents(lock, _events)
 
     private var scope: CoroutineScope? = null
     private var ircLoopJob: Job? = null
@@ -84,13 +86,13 @@ class TwitchDanmakuClient(
     }
 
     override fun disconnect() {
-        val wasRunning: Boolean
         val oldIrcJob: Job?
         val oldPopJob: Job?
         val oldScope: CoroutineScope?
         val wsToClose: WebSocket?
         synchronized(lock) {
-            wasRunning = running.getAndSet(false)
+            running.set(false)
+            connection.stop()
             oldIrcJob = ircLoopJob
             oldPopJob = popularityJob
             oldScope = scope
@@ -108,9 +110,6 @@ class TwitchDanmakuClient(
         oldIrcJob?.cancel()
         oldPopJob?.cancel()
         oldScope?.cancel()
-        if (wasRunning) {
-            _events.tryEmit(DanmakuEvent.Disconnected)
-        }
     }
 
     private fun resolveChannelLogin(): String {
@@ -246,12 +245,12 @@ class TwitchDanmakuClient(
                         }
                         is TwitchIrcCodec.TwitchIrcAction.SessionJoined -> {
                             if (joinedOnce.compareAndSet(false, true)) {
-                                _events.tryEmit(DanmakuEvent.Connected)
+                                connection.connected(this)
                             }
                         }
                         is TwitchIrcCodec.TwitchIrcAction.ChatDanmaku -> {
                             if (joinedOnce.compareAndSet(false, true)) {
-                                _events.tryEmit(DanmakuEvent.Connected)
+                                connection.connected(this)
                             }
                             _events.tryEmit(DanmakuEvent.Message(action.message))
                         }
@@ -318,12 +317,13 @@ class TwitchDanmakuClient(
         }
 
         val ws: WebSocket? = synchronized(lock) {
-            if (!running.get() || scope == null) {
+            if (!isActive || !running.get() || scope == null) {
                 null
             } else {
                 val prev = activeWebSocket
                 activeWebSocket = null
                 activeListener = listener
+                connection.begin(listener)
                 prev?.cancel()
                 val created = httpClient.newWebSocket(request, listener)
                 if (running.get() && activeListener === listener) {
@@ -344,6 +344,7 @@ class TwitchDanmakuClient(
             val failure = closedDeferred.await()
             !running.get() && failure == null
         } finally {
+            connection.end(listener)
             keepaliveJob.cancel()
             synchronized(lock) {
                 if (activeWebSocket === ws) {

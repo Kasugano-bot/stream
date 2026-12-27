@@ -4,7 +4,10 @@ import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -36,6 +39,40 @@ class RollingFileLoggerAndSanitizerTest {
 
     @get:Rule
     val tempFolder = TemporaryFolder()
+
+    @Test
+    fun diskFailureKeepsMemoryLogsAndResumesOnlyAfterBackoff() {
+        for (async in listOf(true, false)) {
+            val failure = CountDownLatch(1)
+            val clock = AtomicLong(0)
+            RollingFileLogger(tempFolder.newFolder(), asyncDiskWrites = async, monotonicNanos = {
+                failure.countDown()
+                clock.get()
+            }).use { logger ->
+                // A directory in place of the file reliably fails open, even as root.
+                assertTrue(logger.currentFile.mkdir())
+                logger.log(LogLevel.INFO, "Test", "memory-only")
+                assertTrue(failure.await(3, TimeUnit.SECONDS))
+                logger.flush()
+                assertEquals("memory-only", logger.entries.value.single().message)
+                assertEquals(0L, logger.diskSizeBytes())
+                assertTrue(logger.currentFile.delete())
+
+                clock.set(4_999_999_999L)
+                logger.logSync(LogLevel.WARN, "Test", "during-backoff")
+                assertFalse(logger.currentFile.exists())
+                assertEquals("during-backoff", logger.entries.value.last().message)
+
+                clock.set(5_000_000_000L)
+                logger.log(LogLevel.INFO, "Test", "recovered")
+                logger.flush()
+                val persisted = logger.currentFile.readText()
+                assertTrue(persisted.contains("recovered"))
+                assertFalse(persisted.contains("during-backoff"))
+                assertEquals(logger.currentFile.length(), logger.totalSizeBytes.value)
+            }
+        }
+    }
 
     @Test
     fun `device identifiers IPs search terms and CDN signing aliases never enter a shared report`() {

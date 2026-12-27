@@ -24,7 +24,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -124,10 +123,9 @@ import io.github.kasuganobot.stream.ui.components.PlatformAsyncImage
 import io.github.kasuganobot.stream.ui.components.PlatformBrandPill
 import io.github.kasuganobot.stream.ui.components.UiFormatters
 import io.github.kasuganobot.stream.ui.theme.adaptiveBrandColor
+import io.github.kasuganobot.stream.ui.components.sheetSystemPadding
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -253,21 +251,9 @@ fun ProfileSettingsScreen(
     ) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
-            bridge.exportBackupJson().fold(
-                onSuccess = { json ->
-                    val ok = withContext(Dispatchers.IO) {
-                        runCatching {
-                            context.contentResolver.openOutputStream(uri)?.use { out ->
-                                out.write(json.toByteArray(Charsets.UTF_8))
-                                out.flush()
-                            } != null
-                        }.getOrDefault(false)
-                    }
-                    Toast.makeText(
-                        context,
-                        if (ok) "配置与关注列表备份导出成功！" else "写入备份文件失败",
-                        Toast.LENGTH_SHORT
-                    ).show()
+            bridge.exportBackup(uri).fold(
+                onSuccess = {
+                    Toast.makeText(context, "配置与关注列表备份导出成功！", Toast.LENGTH_SHORT).show()
                 },
                 onFailure = { err ->
                     Toast.makeText(context, "导出备份失败: ${err.message}", Toast.LENGTH_SHORT).show()
@@ -616,7 +602,14 @@ fun ProfileSettingsScreen(
                             IconButton(
                                 onClick = {
                                     scope.launch {
-                                        bridge.clearPlatformCookie(platform)
+                                        try {
+                                            bridge.clearPlatformCookie(platform)
+                                        } catch (ce: CancellationException) {
+                                            throw ce
+                                        } catch (_: Exception) {
+                                            Toast.makeText(context, "退出登录失败，请稍后重试", Toast.LENGTH_SHORT).show()
+                                            return@launch
+                                        }
                                         Toast.makeText(
                                             context,
                                             if (isExpiredOrInvalid) {
@@ -1274,7 +1267,7 @@ fun RecordingsSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .navigationBarsPadding()
+                .sheetSystemPadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -1534,7 +1527,7 @@ fun HistorySheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .navigationBarsPadding()
+                .sheetSystemPadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -1678,7 +1671,7 @@ fun UpdateSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .navigationBarsPadding()
+                .sheetSystemPadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)

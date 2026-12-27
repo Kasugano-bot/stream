@@ -27,6 +27,8 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import io.github.kasuganobot.stream.core.model.DanmakuConfig
 import io.github.kasuganobot.stream.core.model.DanmakuMessage
 import kotlinx.coroutines.channels.Channel
@@ -84,6 +86,14 @@ fun DanmakuStage(
                 spriteCache.getOrBake(text = text, fillColorRgb = fillColorRgb)
             }
         }
+
+    // The host may stop delivering frames before Compose sees a visibility change.
+    // Clear old bullets and reset the emitter synchronously so the first new bullet
+    // can request high refresh again when the app returns.
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
+        purgeInactiveDanmakuStage(spriteCache, allocator, activeStateEmitter, latestOnActiveStateChanged)
+        frameTick += 1
+    }
 
     // Release 100% of sprite RAM on dispose, and trim sprite cache immediately on OS memory pressure
     DisposableEffect(context, spriteCache) {

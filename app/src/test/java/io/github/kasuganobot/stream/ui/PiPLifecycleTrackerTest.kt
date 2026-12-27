@@ -1,12 +1,32 @@
 package io.github.kasuganobot.stream.ui
 
 import androidx.lifecycle.Lifecycle
+import io.github.kasuganobot.stream.core.model.LiveRoom
+import io.github.kasuganobot.stream.core.model.LiveStatus
+import io.github.kasuganobot.stream.core.model.Platform
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PiPLifecycleTrackerTest {
+    @Test
+    fun stopKeepsPlayAvailableInPipWithoutEnablingAutoEntry() {
+        val room = LiveRoom(Platform.HUYA, "1", title = "Test", streamerName = "Test")
+        val stopped = LiveRoomUiState(room = room, isInPictureInPicture = true)
+        assertFalse(stopped.canEnterPiP)
+        assertEquals(PiPPlaybackAction.PLAY, stopped.pipPlaybackAction(false))
+        assertEquals(PiPPlaybackAction.STOP, stopped.copy(isPlaying = true).pipPlaybackAction(false))
+        assertEquals(PiPPlaybackAction.STOP, stopped.copy(isBuffering = true).pipPlaybackAction(false))
+        assertEquals(PiPPlaybackAction.STOP, stopped.copy(isResolvingStream = true).pipPlaybackAction(false))
+        assertEquals(PiPPlaybackAction.STOP, stopped.pipPlaybackAction(true))
+        assertEquals(PiPPlaybackAction.PLAY, stopped.copy(errorMessage = "error").pipPlaybackAction(true))
+        assertEquals(null, stopped.copy(room = null).pipPlaybackAction(false))
+        assertEquals(null, stopped.copy(room = room.copy(status = LiveStatus.OFFLINE)).pipPlaybackAction(true))
+        assertEquals(null, stopped.copy(videoTrackDisabled = true).pipPlaybackAction(true))
+        assertEquals(null, stopped.copy(isLoadingRoom = true).pipPlaybackAction(false))
+    }
+
 
     @Test
     fun aospStandardPiPCloseResolvesToDismissedAfterOnStop() {

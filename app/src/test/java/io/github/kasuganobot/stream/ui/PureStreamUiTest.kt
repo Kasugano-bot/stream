@@ -3,8 +3,6 @@ package io.github.kasuganobot.stream.ui
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
-import io.github.kasuganobot.stream.core.model.DanmakuSendCapability
-import io.github.kasuganobot.stream.core.model.DanmakuSendResult
 import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.DirectRoomTarget
 import io.github.kasuganobot.stream.core.model.LiveCategory
@@ -48,6 +46,7 @@ import io.github.kasuganobot.stream.ui.screens.executeAllPlatformSearch
 import io.github.kasuganobot.stream.ui.screens.LoginHeaderBadgeTone
 import io.github.kasuganobot.stream.ui.screens.PlatformWebLoginHelper
 import io.github.kasuganobot.stream.ui.screens.PlayerGestureGuard
+import io.github.kasuganobot.stream.ui.screens.useSideBySideRoom
 import io.github.kasuganobot.stream.ui.screens.QrCodeGenerator
 import io.github.kasuganobot.stream.ui.screens.ViewportDoubleTapAction
 import io.github.kasuganobot.stream.ui.screens.formatAccountLoginSubtitle
@@ -57,7 +56,6 @@ import io.github.kasuganobot.stream.ui.screens.formatPlatformAuthPrimaryLine
 import io.github.kasuganobot.stream.ui.screens.formatRecordingSavedToast
 import io.github.kasuganobot.stream.ui.screens.formatRelativeCheckTime
 import io.github.kasuganobot.stream.ui.screens.matchesRouteRoomId
-import io.github.kasuganobot.stream.ui.screens.resolveDanmakuSendOutcome
 import io.github.kasuganobot.stream.ui.screens.resolveExploreTopBadgeLabel
 import io.github.kasuganobot.stream.ui.screens.resolveLoginSheetHeaderBadge
 import io.github.kasuganobot.stream.ui.screens.resolveSearchLoginPromptPlatform
@@ -430,6 +428,10 @@ class PureStreamUiTest {
             stream = stream, isPlaying = true, hasSelectedAudio = true
         )
         assertTrue(state.canEnterPiP)
+        assertTrue(state.copy(isPlaying = false, isBuffering = true).canEnterPiP)
+        assertFalse(state.copy(stream = null).canEnterPiP)
+        assertFalse(state.copy(roomDetailFailed = true).canEnterPiP)
+        assertFalse(state.copy(isPlaying = false).canEnterPiP)
         assertTrue(state.canToggleListening)
         assertEquals(audio, state.dedicatedAudio)
         val separate = stream.copy(platform = Platform.KICK, qualities = listOf(source, low), audioOnlyQuality = audio)
@@ -535,6 +537,15 @@ class PureStreamUiTest {
             assertEquals(PlatformAuthStatus.NOT_LOGGED_IN, verified[Platform.TWITCH]?.status)
             assertEquals(PlatformAuthStatus.NOT_LOGGED_IN, verified[Platform.KICK]?.status)
         }
+    }
+
+    @Test
+    fun shortLandscapeRoomKeepsChatAfterRailAndCutoutInsets() {
+        assertTrue(useSideBySideRoom(784f - 80f - 43f, 353f))
+        assertTrue(useSideBySideRoom(560f, 360f))
+        assertFalse(useSideBySideRoom(411f, 914f))
+        assertFalse(useSideBySideRoom(600f, 800f))
+        assertTrue(useSideBySideRoom(680f, 960f))
     }
 
     @Test
@@ -2253,7 +2264,7 @@ class PureStreamUiTest {
     }
 
     @Test
-    fun partialRecordingFeedbackAndDanmakuDeliveryUncertainOutcomePreserveUserSafety() {
+    fun recordingFeedbackDistinguishesCompleteAndPartialRecordings() {
         val completeItem = RecordedVideoItem(
             id = "rec_1",
             platform = Platform.BILIBILI,
@@ -2295,38 +2306,6 @@ class PureStreamUiTest {
             "录制过程出现异常，已保留部分录像：partial_nowarn.flv (10.0 MB)",
             formatRecordingSavedToast(RecordingState.Saved(partialWithoutWarning))
         )
-
-        // DeliveryUncertain preserves draft, does NOT notify success, and shows prominent notice
-        val cap = DanmakuSendCapability.Supported(maxLength = 40, cooldownMs = 2_000L)
-        val uncertainOutcome = resolveDanmakuSendOutcome(
-            currentDraft = "666666",
-            capability = cap,
-            result = DanmakuSendResult.DeliveryUncertain("弹幕已发出但连接中断，送达状态未知，请勿重复发送")
-        )
-        assertEquals("666666", uncertainOutcome.nextDraft)
-        assertFalse(uncertainOutcome.shouldNotifySentSuccess)
-        assertFalse(uncertainOutcome.shouldRequestRelogin)
-        assertTrue(uncertainOutcome.isDeliveryUncertain)
-        assertEquals("弹幕已发出但连接中断，送达状态未知，请勿重复发送", uncertainOutcome.errorNotice)
-
-        val successOutcome = resolveDanmakuSendOutcome(
-            currentDraft = "hello",
-            capability = cap,
-            result = DanmakuSendResult.Success("msg_1")
-        )
-        assertEquals("", successOutcome.nextDraft)
-        assertTrue(successOutcome.shouldNotifySentSuccess)
-        assertNull(successOutcome.errorNotice)
-        assertEquals(2, successOutcome.nextCooldownSec)
-
-        val expiredOutcome = resolveDanmakuSendOutcome(
-            currentDraft = "hello",
-            capability = cap,
-            result = DanmakuSendResult.AuthExpired()
-        )
-        assertEquals("hello", expiredOutcome.nextDraft)
-        assertFalse(expiredOutcome.shouldNotifySentSuccess)
-        assertTrue(expiredOutcome.shouldRequestRelogin)
     }
 
     @Test

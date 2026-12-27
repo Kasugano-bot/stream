@@ -14,6 +14,7 @@
 | 经常换房时的整体耗电 | 未插电时照常使用，至少两场，总计超过 5 分钟。 | `WatchMixed`、`windowMs`、`runs`、`usedUah`、`deviceMw` |
 | 看一小时后还稳不稳 | 在同一个直播间连续观看 65 分钟以上。尽量减少手动暂停和切画质。 | `playMs`、`longestPlayMs`、`rebuffer`、`rebufferMs`、`refresh`、`dropped`、`gaps` |
 | Twitch 和 Kick 线路 | 在常用网络下各找一个正在直播的频道，看几分钟。如遇故障，可一并说明是开播慢、卡住还是完全连不上。 | `firstFrameMs`、`listMs`、`segMs`、`slowSeg`、`api{…}`、`cdn{…}` |
+| 画中画停止后能否重新播放 | 轻点小窗，选择「停止播放」，确认小窗仍在。再选「开始播放」，检查画面和声音是否恢复。最后关闭小窗，确认播放结束。 | 同一 `run` 的 `WatchEvent`、`view=PIP`、`state` 和 `endReason` |
 | 锁屏后听播中断 | 在直播间「更多」打开「只听声音」和「后台播放」。保留日常省电设置，锁屏听 10 分钟以上，解锁后再退房。若听到中断，记下大致时间。 | `offListenMs`、`offAudioAdvanced`、`offAudioFlat`、`offPauseMs`、`offBufferMs`、`offSuppressedMs`、`WatchExit` |
 
 不用特意进行跑分或关掉系统省电功能。记录来自实际播放，网络统计也只读取已有请求。没有观看某个平台时，不会额外连接该平台做诊断。

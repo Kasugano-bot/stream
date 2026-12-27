@@ -67,11 +67,11 @@ class LiveSessionForwardingPlayer(
     }
 
     override fun play() {
-        playerController.play()
+        playerController.setPlaybackFromMediaControl(true)
     }
 
     override fun pause() {
-        playerController.pause()
+        playerController.setPlaybackFromMediaControl(false)
     }
 
     override fun setPlayWhenReady(playWhenReady: Boolean) {
@@ -517,8 +517,8 @@ class LivePlaybackService : Service() {
         val controller = LivePlaybackServiceController.activeController
         controller?.playerController?.monitor?.service("serviceStarted")
         when (intent?.action) {
-            ACTION_PLAY -> controller?.playerController?.play()
-            ACTION_PAUSE -> controller?.playerController?.pause()
+            ACTION_PLAY -> controller?.playerController?.setPlaybackFromMediaControl(true)
+            ACTION_PAUSE -> controller?.playerController?.setPlaybackFromMediaControl(false)
             ACTION_STOP_CLOSE_ROOM -> controller?.closeRoomFromMediaControl()
         }
 

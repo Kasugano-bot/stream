@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -89,9 +88,11 @@ import io.github.kasuganobot.stream.ui.StreamUiBridge
 import io.github.kasuganobot.stream.ui.webview.WebViewLoginActivity
 import io.github.kasuganobot.stream.ui.components.ExpressiveMorphChip
 import io.github.kasuganobot.stream.ui.components.PlatformBrandPill
+import io.github.kasuganobot.stream.ui.components.sheetSystemPadding
 import java.util.Base64
 import java.util.Locale
 import java.util.TreeMap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -502,6 +503,29 @@ fun PlatformLoginSheet(
     val context = LocalContext.current
     val configuration = LocalConfiguration.current
     val scope = rememberCoroutineScope()
+    var saving by remember(platform) { mutableStateOf(false) }
+    fun finishLogin(message: String) {
+        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+        onLoginSaved()
+        onDismiss()
+    }
+    fun saveCookie(cookie: String, successMessage: String) {
+        if (saving) return
+        saving = true
+        scope.launch {
+            try {
+                bridge.savePlatformCookie(platform, cookie.trim())
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                Toast.makeText(context, "保存登录信息失败，请稍后重试", Toast.LENGTH_SHORT).show()
+                return@launch
+            } finally {
+                saving = false
+            }
+            finishLogin(successMessage)
+        }
+    }
     val bridgeAuthHealthMap by bridge.platformAuthHealth.collectAsState()
     val effectiveAuthHealth = authHealth ?: bridgeAuthHealthMap[platform]
     val headerBadge = remember(existingCookie, effectiveAuthHealth) {
@@ -537,7 +561,7 @@ fun PlatformLoginSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .navigationBarsPadding()
+                .sheetSystemPadding()
                 .imePadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = if (isCompactHeight) 12.dp else 20.dp),
@@ -590,20 +614,20 @@ fun PlatformLoginSheet(
                         selected = selectedTab == LoginTabMode.QR_SCAN,
                         label = "扫码登录",
                         leadingIcon = Icons.Filled.QrCode2,
-                        onClick = { selectedTab = LoginTabMode.QR_SCAN }
+                        onClick = { if (!saving) selectedTab = LoginTabMode.QR_SCAN }
                     )
                 }
                 ExpressiveMorphChip(
                     selected = selectedTab == LoginTabMode.WEBVIEW,
                     label = "网页登录",
                     leadingIcon = Icons.Filled.Language,
-                    onClick = { selectedTab = LoginTabMode.WEBVIEW }
+                    onClick = { if (!saving) selectedTab = LoginTabMode.WEBVIEW }
                 )
                 ExpressiveMorphChip(
                     selected = selectedTab == LoginTabMode.MANUAL_COOKIE,
                     label = "Cookie 导入",
                     leadingIcon = Icons.Filled.Cookie,
-                    onClick = { selectedTab = LoginTabMode.MANUAL_COOKIE }
+                    onClick = { if (!saving) selectedTab = LoginTabMode.MANUAL_COOKIE }
                 )
             }
 
@@ -613,32 +637,17 @@ fun PlatformLoginSheet(
                         platform = platform,
                         bridge = bridge,
                         onSwitchToWebLogin = { selectedTab = LoginTabMode.WEBVIEW },
-                        onLoginSuccess = { cookie ->
-                            scope.launch {
-                                val currentSaved = bridge.platformCookies.value[platform].orEmpty().trim()
-                                if (currentSaved.isEmpty() ||
-                                    (currentSaved == existingCookie.trim() && cookie.trim() != existingCookie.trim())
-                                ) {
-                                    bridge.savePlatformCookie(platform, cookie)
-                                }
-                                Toast.makeText(context, "${platform.displayName}扫码登录成功！", Toast.LENGTH_SHORT).show()
-                                onLoginSaved()
-                                onDismiss()
-                            }
-                        }
+                        // The bridge persists the confirmed account before reporting success.
+                        onLoginSuccess = { finishLogin("${platform.displayName}扫码登录成功！") }
                     )
                 }
 
                 LoginTabMode.WEBVIEW -> {
                     WebViewCookieLoginSection(
                         platform = platform,
+                        saving = saving,
                         onCookieExtracted = { cookie ->
-                            scope.launch {
-                                bridge.savePlatformCookie(platform, cookie)
-                                Toast.makeText(context, "已提取并保存${platform.displayName}登录 Cookie", Toast.LENGTH_SHORT).show()
-                                onLoginSaved()
-                                onDismiss()
-                            }
+                            saveCookie(cookie, "已提取并保存${platform.displayName}登录 Cookie")
                         }
                     )
                 }
@@ -647,13 +656,9 @@ fun PlatformLoginSheet(
                     ManualCookieLoginSection(
                         platform = platform,
                         initialCookie = existingCookie,
+                        saving = saving,
                         onSaveCookie = { cookie ->
-                            scope.launch {
-                                bridge.savePlatformCookie(platform, cookie.trim())
-                                Toast.makeText(context, "已保存${platform.displayName} Cookie", Toast.LENGTH_SHORT).show()
-                                onLoginSaved()
-                                onDismiss()
-                            }
+                            saveCookie(cookie, "已保存${platform.displayName} Cookie")
                         }
                     )
                 }
@@ -667,7 +672,7 @@ private fun QrCodeLoginSection(
     platform: Platform,
     bridge: StreamUiBridge,
     onSwitchToWebLogin: () -> Unit,
-    onLoginSuccess: (String) -> Unit
+    onLoginSuccess: () -> Unit
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
     val appClientName = remember(platform) { PlatformWebLoginHelper.appClientNameFor(platform) }
@@ -759,7 +764,7 @@ private fun QrCodeLoginSection(
                         }
                         is QrPollStatus.Success -> {
                             statusText = "登录成功！${poll.userSummary}"
-                            onLoginSuccess(poll.cookie)
+                            onLoginSuccess()
                             return@LaunchedEffect
                         }
                         is QrPollStatus.Expired -> {
@@ -901,7 +906,7 @@ private fun QrCodeLoginSection(
         }
 
         Text(
-            text = "登录后可解锁原画 / 4K 高码率画质以及实名弹幕流（避免昵称打码）",
+            text = "登录后，部分直播间可观看原画或 4K 画质，并查看完整的弹幕昵称。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center
@@ -921,6 +926,7 @@ private fun QrCodeLoginSection(
 @Composable
 private fun WebViewCookieLoginSection(
     platform: Platform,
+    saving: Boolean,
     onCookieExtracted: (String) -> Unit
 ) {
     val context = LocalContext.current
@@ -994,6 +1000,7 @@ private fun WebViewCookieLoginSection(
                         launchStatusText = null
                         loginLauncher.launch(WebViewLoginActivity.createIntent(context, platform))
                     },
+                    enabled = !saving,
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
@@ -1003,7 +1010,7 @@ private fun WebViewCookieLoginSection(
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(Modifier.width(8.dp))
-                    Text("打开官方安全登录页", fontWeight = FontWeight.Bold)
+                    Text(if (saving) "正在保存登录信息…" else "打开官方安全登录页", fontWeight = FontWeight.Bold)
                 }
             }
         }
@@ -1014,6 +1021,7 @@ private fun WebViewCookieLoginSection(
 private fun ManualCookieLoginSection(
     platform: Platform,
     initialCookie: String,
+    saving: Boolean,
     onSaveCookie: (String) -> Unit
 ) {
     var cookieInput by remember(platform) { mutableStateOf(initialCookie) }
@@ -1042,6 +1050,7 @@ private fun ManualCookieLoginSection(
         OutlinedTextField(
             value = cookieInput,
             onValueChange = { cookieInput = it },
+            readOnly = saving,
             label = { Text("${platform.displayName} Cookie") },
             minLines = 4,
             maxLines = 7,
@@ -1051,13 +1060,13 @@ private fun ManualCookieLoginSection(
 
         Button(
             onClick = { onSaveCookie(cookieInput) },
-            enabled = cookieInput.isNotBlank(),
+            enabled = !saving && cookieInput.isNotBlank(),
             shape = RoundedCornerShape(16.dp),
             modifier = Modifier
                 .fillMaxWidth()
                 .height(48.dp)
         ) {
-            Text("保存 Cookie")
+            Text(if (saving) "正在保存登录信息…" else "保存 Cookie")
         }
     }
 }

@@ -363,7 +363,7 @@ class PreviewStreamUiBridge(
         session: QrLoginSession
     ): Result<QrPollStatus> = Result.success(QrPollStatus.WaitingScan)
 
-    override suspend fun exportBackupJson(): Result<String> = Result.success("{}")
+    override suspend fun exportBackup(uri: Uri): Result<Unit> = Result.success(Unit)
 
     override suspend fun previewBackup(uri: Uri): Result<BackupPreview> =
         Result.failure(UnsupportedOperationException("预览环境无法读取本机文件"))

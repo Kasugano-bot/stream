@@ -28,11 +28,11 @@ flowchart TD
     end
 
     subgraph Platforms["2026 七大直播平台协议层 (platform/)"]
-        Bili["bilibili/\nWBI + w_webid 令牌绑定\n16B Brotli WS + msg/send 发弹幕"]
-        Huya["huya/\n纯 Kotlin Tars/TUP3 编解码\nHTTPS WUP 重签 + UDB 扫码 + 发弹幕"]
-        Douyu["douyu/\n零 JS 白盒密钥 MD5 链 + Cookie 净化\nRaw-TCP STT 弹幕 + wsproxy 发弹幕"]
+        Bili["bilibili/\nWBI + w_webid 令牌绑定\n16B Brotli/Zlib WS 弹幕"]
+        Huya["huya/\n纯 Kotlin Tars/TUP3 编解码\nHTTPS WUP 重签 + UDB 扫码 + Tars 弹幕"]
+        Douyu["douyu/\n零 JS 白盒密钥 MD5 链 + Cookie 净化\nRaw-TCP STT 弹幕"]
         Douyin["douyin/\n零 JS 国密 SM3 ABogusV2 + H5 reflow\n40行签名 Protobuf WS + P-256 扫码"]
-        Kuaishou["kuaishou/\n平衡括号 SSR + 防频控访客会话\nAES/HTTP 双引擎弹幕 + 发弹幕"]
+        Kuaishou["kuaishou/\n平衡括号 SSR + 防频控访客会话\nAES/HTTP 双引擎弹幕"]
         Twitch["twitch/\n免登录双 Client-Id GraphQL\nusher/v2 多编码 HLS + IRCv3 弹幕"]
         Kick["kick/\n双通道发现 + AWS IVS 无损原画\n动态协商 Pusher WS 弹幕"]
     end
@@ -83,7 +83,7 @@ flowchart TD
 
 | 包路径 | 核心职责 |
 | :--- | :--- |
-| `core.model` / `core.platform` / `core.proto` / `core.network` / `core.json` / `core.text` / `core.media` | 平台无关领域模型与七平台短链口令解析器 (`LiveModels`)、统一提取器与弹幕收发接口、共享 RFC 8216 HLS 解析器 (`HlsPlaylistParser`)、共享宽松 JSON 与文本/颜色/过期解析基座 (`FlexJson`、`LiveTextUtils`、`PlatformCookieUtils`)、`ProtoWireCodec` 零依赖二进制 Protobuf 编解码器、`LivePlatformRegistry` 并发编排器、可取消预分配限长读流与双栈 TLS 路由 (`OkHttpCoroutines`、`NetworkClientFactory`)。 |
+| `core.model` / `core.platform` / `core.proto` / `core.network` / `core.json` / `core.text` / `core.media` | 平台无关领域模型与七平台短链口令解析器 (`LiveModels`)、统一提取器与弹幕接收接口、共享 RFC 8216 HLS 解析器 (`HlsPlaylistParser`)、共享宽松 JSON 与文本/颜色/过期解析基座 (`FlexJson`、`LiveTextUtils`、`PlatformCookieUtils`)、`ProtoWireCodec` 零依赖二进制 Protobuf 编解码器、`LivePlatformRegistry` 并发编排器、可取消预分配限长读流与双栈 TLS 路由 (`OkHttpCoroutines`、`NetworkClientFactory`)。 |
 | `platform.bilibili` | B 站 `buvid3/4` 自举、动态 WBI 签名、`w_webid` JWT `buvid` 对齐、骨干 CDN 优选、Web 扫码登录、16 字节大端 Brotli/Zlib WebSocket 弹幕客户端。 |
 | `platform.huya` | 零依赖纯 Kotlin JCE/Tars 全类型编解码器、TUP3 WUP `getCdnTokenInfoEx` 24h 权威流令牌签发、UDB 官方扫码登录、64 位 `lChannelId` Tars WebSocket 弹幕。 |
 | `platform.douyu` | 零 JS 2026 白盒密钥迭代 MD5 签名链、H5 Cookie 严格卫生隔离、单请求多码率解析与 `scdn*` P2P 驱逐、原生 TCP `danmuproxy` 小端 STT 弹幕引擎。 |
@@ -101,7 +101,7 @@ flowchart TD
 
 ## 2. 统一直播抽象契约：`LivePlatformExtractor` 与 `DanmakuClient`
 
-为彻底隔离各直播平台异构的 REST/RPC 接口与二进制弹幕协议，UI 层、播放器层和录像层仅与 `core.platform` 中的四个核心接口交互：
+`LivePlatformExtractor` 负责查询房间、解析播放地址和创建弹幕客户端。`DanmakuClient` 将连接状态、热度和收到的消息交给上层。七个平台的弹幕均为只读，保留聊天列表、屏幕弹幕和屏蔽规则。登录仍可用于获取平台允许的画质和观看信息。
 
 ```kotlin
 interface LivePlatformExtractor {
@@ -118,8 +118,6 @@ interface LivePlatformExtractor {
         preferredLineId: String? = null
     ): Result<PlayableStream>
     fun createDanmakuClient(room: LiveRoom): DanmakuClient
-    val danmakuSendCapability: DanmakuSendCapability
-    suspend fun sendDanmaku(room: LiveRoom, content: String): DanmakuSendResult
     suspend fun enrichSavedCookie(rawCookie: String): String = rawCookie.trim()
     suspend fun inspectAndRenewSession(rawCookie: String, allowRenewal: Boolean = true): PlatformSessionCheckResult
     fun clearMemoryCaches() {}
@@ -129,10 +127,6 @@ interface DanmakuClient {
     val events: Flow<DanmakuEvent> // Connected | Disconnected | Popularity | Message | Error
     fun connect()
     fun disconnect()
-}
-
-interface DanmakuSendCapableClient : DanmakuClient {
-    suspend fun sendDanmakuMessage(content: String): DanmakuSendResult
 }
 ```
 
@@ -351,6 +345,7 @@ sequenceDiagram
 - `LiveRoomUiState.isListening` 由独立音频档位或本地停用视频轨决定。Twitch 与 Kick 正在播放且没有录像时优先使用平台提供的独立音频。Kick 的音频地址保存在 `PlayableStream.audioOnlyQuality`，不参与视频清晰度排序。解析时缺少该档位可在已有音轨上停用视频。返回画面时优先选回同一房间上次使用的视频档位，并保留暂停状态。退房后清除本次听播状态。
 - 混合流通过 Media3 的 `setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)` 停用视频轨，同时卸载画面和滚动弹幕，保留前台聊天。原始音视频仍在传输，可以复用原流录像。独立音频状态下禁用视频录像。
 - 听播期间暂停画面冻结检测，保留缓冲检测。自动小窗和手动入口共用 `canEnterPiP`。离开应用是否保持播放由原有后台播放设置决定。
+- 在画中画里轻点小窗，播放或缓冲时可选「停止播放」。停止后保留小窗和当前房间，按钮切换为「开始播放」。`MainActivity` 通过 `PiPPlaybackAction` 传递明确的操作，收到指令时核对画中画状态、房间会话和当前可执行操作，忽略重复点击和旧房间的延迟指令。
 - 系统回收后台 Activity 时，若后台播放已开启且播放服务仍负责播放，房间由进程内的 `RealStreamUiBridge` 保留。新页面接回原会话。用户退房、划掉任务、关闭小窗和系统媒体停止仍会关闭会话。进程退出后不会自动重启服务。
 - 同一 Media3 数据源重新打开 FLV 时重新创建 `FlvTagSplicer`，让新一轮读取获得完整文件头。录制端在同源重开时比对最近关键帧的时间戳、CRC32 与视频配置，按音频和视频各自的最后时间戳跳过已录部分。只保存校验值，不缓存整组视频帧。时间线重置时按新关键帧重新计算时间偏移。
 
@@ -376,7 +371,7 @@ sequenceDiagram
       }
   }
   ```
-  当直播间无人发言、用户暂停视频、进入画中画（PiP）或关闭弹幕开关时，`withFrameNanos` 循环立即退出并挂起在 `Channel.CONFLATED` 唤醒信号上，不消耗任何后台帧回调电量；新弹幕到达或配置变更瞬间在下一个 VSYNC 立即无感恢复 120fps 动画。
+  没有待渲染的弹幕时，动画循环等待 `Channel.CONFLATED` 唤醒信号。暂停视频时停止逐帧更新，进入画中画时卸载弹幕层。页面收到 `ON_STOP` 时清空轨道、精灵缓存和动画标记，回到前台后从新收到的消息开始显示。
 
 ### 5.3 追尾防碰撞运动学与实时区域裁剪 (`DanmakuKinematics` & `DanmakuLaneAllocator`)
 - **横屏角速度宽度补偿**：滚动持续时间按 `duration = (6.8 / speedFactor) * (widthDp / 360)^0.45`（上限 `1.85x`）自适应缩放，确保从竖屏小窗切换至横屏全屏或平板宽屏时，弹幕保持自然舒适的视觉角速度而非暴增两倍速。

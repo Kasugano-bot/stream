@@ -230,6 +230,15 @@ class StreamPlayerController internal constructor(
 
     private val _sleepTimerRemainingSec = MutableStateFlow<Long?>(null)
     val sleepTimerRemainingSec: StateFlow<Long?> = _sleepTimerRemainingSec.asStateFlow()
+    /** Runs on the controller's main dispatcher after a natural expiry, even if already paused. */
+    internal var onSleepTimerExpired: (() -> Unit)? = null
+    internal var onMediaPlaybackRequest: ((Boolean) -> Unit)? = null
+
+    internal fun setPlaybackFromMediaControl(playing: Boolean) {
+        if (released || _currentStream.value == null) return
+        onMediaPlaybackRequest?.invoke(playing)
+        if (playing) play() else pause()
+    }
 
     private val _autoRefreshOnStall = MutableStateFlow(true)
     val autoRefreshOnStall: StateFlow<Boolean> = _autoRefreshOnStall.asStateFlow()
@@ -793,11 +802,12 @@ class StreamPlayerController internal constructor(
     fun setHostForegroundState(inForegroundOrPiP: Boolean) {
         if (inForegroundOrPiP) {
             onHostForegrounded()
-        } else {
+        } else if (_isHostInForeground.value) {
             _isHostInForeground.value = false
-            if (released) return
+            if (released || listening) return
             stallWatchdogJob?.cancel()
             stallWatchdogJob = null
+            syncStallWatchdogState()
         }
     }
 
@@ -811,6 +821,13 @@ class StreamPlayerController internal constructor(
         if (released) return
         if (wasBackgrounded) {
             lastVideoFrameAtMs = clockMs()
+            if (!listening) {
+                // The one-shot background timer shares the frame watchdog's job slot.
+                // Resume checking frames immediately, with a fresh rendering baseline.
+                stallWatchdogJob?.cancel()
+                stallWatchdogJob = null
+                smoothRenderStartedAtMs = -1L
+            }
         }
         val awaitingRestore = pendingResyncAfterNetworkRestore
         if (!userWantsPlay && !awaitingRestore) return
@@ -1526,6 +1543,12 @@ class StreamPlayerController internal constructor(
 
     fun stop() {
         endMonitoring("stop")
+        discardStream()
+    }
+
+    /** Clear the fast-start source and its renewer while keeping the room's monitor. */
+    internal fun discardStream() {
+        monitor?.detach()
         _videoTrackDisabled.value = false
         playbackGeneration.incrementAndGet()
         cancelActiveFlvRequests()
@@ -1647,7 +1670,13 @@ class StreamPlayerController internal constructor(
     /** Stop or restore decoding while keeping the live source, audio focus and recording tap intact. */
     internal fun setVideoTrackDisabled(disabled: Boolean) {
         if (released || disabled == _videoTrackDisabled.value) return
-        val exo = _exoPlayer.value ?: return
+        val exo = _exoPlayer.value
+        if (exo == null) {
+            // Stop keeps the room, but releases the player. Allow returning to video
+            // for the next Play without starting a new connection or decoder here.
+            if (!disabled) _videoTrackDisabled.value = false
+            return
+        }
         if (disabled && (_currentStream.value == null || _currentStream.value?.currentQuality?.isAudioOnly == true)) return
         _videoTrackDisabled.value = disabled
         stallWatchdogJob?.cancel()
@@ -1698,8 +1727,10 @@ class StreamPlayerController internal constructor(
                 val remainingMs = endAtMs - clockMs()
                 val remainingSec = ((remainingMs + 999L) / 1_000L).coerceAtLeast(0L)
                 if (remainingSec <= 0L) {
+                    sleepTimerJob = null
                     _sleepTimerRemainingSec.value = null
                     pause()
+                    onSleepTimerExpired?.invoke()
                     break
                 } else {
                     _sleepTimerRemainingSec.value = remainingSec
@@ -1809,6 +1840,8 @@ class StreamPlayerController internal constructor(
         lastBufferingStateAtMs = -1L
         sleepTimerJob?.cancel()
         sleepTimerJob = null
+        onSleepTimerExpired = null
+        onMediaPlaybackRequest = null
         cancelStallWatchdogJobs()
         cancelStablePlaybackResetTimer()
         _stallRecoveryNotice.value = null
@@ -2315,16 +2348,21 @@ class StreamPlayerController internal constructor(
         }
     }
 
+    private fun isPlayingWithoutExpectedFrames(): Boolean =
+        (listening || !_isHostInForeground.value) &&
+            currentPlaybackState == Player.STATE_READY && _isPlaying.value &&
+            !_isBuffering.value && shouldRunStallWatchdog()
+
     private fun syncStallWatchdogState() {
-        // No frames are expected while listening. Keep the regular buffering timer,
-        // clear a successful recovery on audio playback, and reset its retry budget once.
-        if (listening && _isPlaying.value && currentPlaybackState == Player.STATE_READY) {
+        // Ordinary video can keep playing in the background without a surface. Use
+        // the same uninterrupted READY + playing window as explicit listen mode.
+        if (isPlayingWithoutExpectedFrames()) {
             _stallRecoveryNotice.value = null
             if (consecutiveStallRecoveries > 0 && stallWatchdogJob?.isActive != true) {
                 val gen = playbackGeneration.get()
                 stallWatchdogJob = controllerScope.launch {
                     delay(SMOOTH_PLAYBACK_RESET_MS)
-                    if (!released && gen == playbackGeneration.get() && listening && _isPlaying.value) {
+                    if (gen == playbackGeneration.get() && isPlayingWithoutExpectedFrames()) {
                         consecutiveStallRecoveries = 0
                     }
                 }

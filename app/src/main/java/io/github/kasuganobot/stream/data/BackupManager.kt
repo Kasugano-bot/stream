@@ -79,7 +79,7 @@ class BackupManager(
                     watchHistory = lib.watchHistory.forBackup(),
                     searchHistory = lib.searchHistory
                 )
-                backupJson.encodeToString(PureStreamBackupPayload.serializer(), payload)
+                encodeBackup(payload)
             }
         }
     }
@@ -389,7 +389,11 @@ class BackupManager(
     suspend fun exportToUri(context: Context, uri: Uri): Result<Unit> = withContext(Dispatchers.IO) {
         runCatchingCancellable {
             val jsonBytes = exportBackupJson().toByteArray(Charsets.UTF_8)
-            val output = context.contentResolver.openOutputStream(uri, "wt")
+            val output = try {
+                context.contentResolver.openOutputStream(uri, "wt")
+            } catch (_: java.io.FileNotFoundException) {
+                null // Some document providers accept only the default write mode.
+            }
                 ?: context.contentResolver.openOutputStream(uri)
                 ?: error("无法写入所选备份文件路径")
             output.use { stream ->
@@ -416,6 +420,20 @@ class BackupManager(
     companion object {
         const val CURRENT_SCHEMA_VERSION = 2
         private const val MAX_BACKUP_CHARS = 8 * 1024 * 1024
+
+        // Never report success for a file the restore reader will reject. Large libraries
+        // may fit without indentation, retaining every field and the same JSON schema.
+        internal fun encodeBackup(
+            payload: PureStreamBackupPayload,
+            limit: Int = MAX_BACKUP_CHARS
+        ): String {
+            val serializer = PureStreamBackupPayload.serializer()
+            val pretty = backupJson.encodeToString(serializer, payload)
+            if (pretty.length <= limit) return pretty
+            val compact = Json(backupJson) { prettyPrint = false }.encodeToString(serializer, payload)
+            require(compact.length <= limit) { "备份内容超过可恢复的大小限制，请精简历史记录后重试" }
+            return compact
+        }
 
         internal fun readBounded(input: Reader): String = buildString {
             val buffer = CharArray(8192)

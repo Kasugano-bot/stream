@@ -1,7 +1,9 @@
 package io.github.kasuganobot.stream
 
 import android.app.KeyguardManager
+import android.app.PendingIntent
 import android.app.PictureInPictureParams
+import android.app.RemoteAction
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -9,6 +11,7 @@ import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Rect
+import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
@@ -30,7 +33,9 @@ import io.github.kasuganobot.stream.ui.DisplayRefreshPolicy
 import io.github.kasuganobot.stream.ui.ForegroundActivationGate
 import io.github.kasuganobot.stream.ui.PiPLifecycleAction
 import io.github.kasuganobot.stream.ui.PiPLifecycleTracker
+import io.github.kasuganobot.stream.ui.PiPPlaybackAction
 import io.github.kasuganobot.stream.ui.PureStreamRootApp
+import io.github.kasuganobot.stream.ui.pipPlaybackAction
 import kotlin.math.abs
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
@@ -46,8 +51,39 @@ class MainActivity : ComponentActivity() {
     private data class PiPParamsSnapshot(
         val shouldAutoEnter: Boolean,
         val videoSize: Pair<Int, Int>,
-        val sourceRectHint: Rect?
+        val sourceRectHint: Rect?,
+        val playbackAction: PiPPlaybackAction?,
+        val roomSession: Long
     )
+
+    private companion object {
+        const val PIP_PLAY = "io.github.kasuganobot.stream.pip.PLAY"
+        const val PIP_STOP = "io.github.kasuganobot.stream.pip.STOP"
+        const val PIP_SESSION = "room_session"
+    }
+
+    // Activity-owned actions keep working after Stop releases the player and media service.
+    private val pipPlaybackReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (!isInPictureInPictureMode || bridge.readWindowBrightness !== brightnessReader) return
+            if (intent.getLongExtra(PIP_SESSION, -1L) != bridge.activeRoomSessionToken) return
+            val action = when (intent.action) {
+                PIP_PLAY -> PiPPlaybackAction.PLAY
+                PIP_STOP -> PiPPlaybackAction.STOP
+                else -> return
+            }
+            val state = bridge.liveRoomState.value
+            // A delayed or repeated system button press must never invert the new state.
+            if (!state.isInPictureInPicture ||
+                action != state.pipPlaybackAction(bridge.playerController.wantsActivePlayback.value)
+            ) return
+            if (action == PiPPlaybackAction.PLAY && state.errorMessage != null) {
+                bridge.reloadStream()
+            } else {
+                bridge.togglePlayStop()
+            }
+        }
+    }
 
     private var lastAppliedPiPSnapshot: PiPParamsSnapshot? = null
     private val pipTracker = PiPLifecycleTracker()
@@ -76,6 +112,12 @@ class MainActivity : ComponentActivity() {
             )
         }
 
+        ContextCompat.registerReceiver(
+            this,
+            pipPlaybackReceiver,
+            IntentFilter(PIP_PLAY).apply { addAction(PIP_STOP) },
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
         bridge.readWindowBrightness = brightnessReader
         bridge.onEnterPiP = {
             enterLivePictureInPicture()
@@ -99,33 +141,32 @@ class MainActivity : ComponentActivity() {
             val autoPiPFlow = bridge.preferences
                 .map { it.autoPiP }
                 .distinctUntilChanged()
-            val activeVideoFlow = bridge.liveRoomState
-                .map { state -> state.canEnterPiP to state.videoSize }
-                .distinctUntilChanged()
-
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 combine(
                     autoPiPFlow,
-                    activeVideoFlow,
+                    bridge.liveRoomState,
+                    bridge.playerController.wantsActivePlayback,
                     bridge.videoBoundsInWindow
-                ) { autoPiP, (isActivePlayback, videoSize), videoBounds ->
+                ) { autoPiP, state, wantsPlayback, bounds ->
                     PiPParamsSnapshot(
-                        shouldAutoEnter = autoPiP && isActivePlayback,
-                        videoSize = videoSize,
-                        sourceRectHint = videoBounds
-                            ?.takeIf { isActivePlayback && !it.isEmpty && it.width() > 0 && it.height() > 0 }
-                            ?.let { Rect(it) }
+                        shouldAutoEnter = autoPiP && state.canEnterPiP,
+                        videoSize = state.videoSize,
+                        sourceRectHint = bounds?.takeIf { state.canEnterPiP && !it.isEmpty },
+                        playbackAction = state.pipPlaybackAction(wantsPlayback),
+                        roomSession = bridge.activeRoomSessionToken
                     )
                 }
                     .distinctUntilChanged()
                     .collectLatest { snapshot ->
                         if (snapshot != lastAppliedPiPSnapshot) {
-                            lastAppliedPiPSnapshot = snapshot
-                            updateAutoPiPParams(
-                                shouldAutoEnter = snapshot.shouldAutoEnter,
-                                videoSize = snapshot.videoSize,
-                                sourceRectHint = snapshot.sourceRectHint
-                            )
+                            try {
+                                setPictureInPictureParams(buildPiPParams(snapshot))
+                                lastAppliedPiPSnapshot = snapshot
+                            } catch (_: IllegalStateException) {
+                                // PiP can be unavailable on the current device or display.
+                            } catch (_: IllegalArgumentException) {
+                                // Window geometry can become stale during rotation.
+                            }
                         }
                     }
             }
@@ -252,6 +293,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        unregisterReceiver(pipPlaybackReceiver)
         unregisterUserPresentReceiver()
         // An outgoing window must not detach a replacement Activity's callbacks.
         if (bridge.readWindowBrightness === brightnessReader) {
@@ -335,43 +377,51 @@ class MainActivity : ComponentActivity() {
         return Rational(16, 9)
     }
 
-    private fun updateAutoPiPParams(
-        shouldAutoEnter: Boolean,
-        videoSize: Pair<Int, Int>,
-        sourceRectHint: Rect? = null
-    ) {
-        try {
-            val builder = PictureInPictureParams.Builder()
-                .setAspectRatio(buildPiPRational(videoSize))
-            if (sourceRectHint != null && !sourceRectHint.isEmpty) {
-                builder.setSourceRectHint(sourceRectHint)
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                builder.setAutoEnterEnabled(shouldAutoEnter)
-                builder.setSeamlessResizeEnabled(true)
-            }
-            setPictureInPictureParams(builder.build())
-        } catch (_: Exception) {
+    private fun buildPiPParams(snapshot: PiPParamsSnapshot): PictureInPictureParams {
+        val builder = PictureInPictureParams.Builder()
+            .setAspectRatio(buildPiPRational(snapshot.videoSize))
+        snapshot.sourceRectHint?.let { builder.setSourceRectHint(it) }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setAutoEnterEnabled(snapshot.shouldAutoEnter)
+            builder.setSeamlessResizeEnabled(true)
         }
+
+        val action = snapshot.playbackAction?.let { command ->
+            val play = command == PiPPlaybackAction.PLAY
+            val icon = Icon.createWithResource(this, if (play) R.drawable.ic_pip_play else R.drawable.ic_pip_stop)
+            val label = getString(if (play) R.string.pip_play else R.string.pip_stop)
+            val intent = Intent(if (play) PIP_PLAY else PIP_STOP)
+                .setPackage(packageName)
+                .putExtra(PIP_SESSION, snapshot.roomSession)
+            val pending = PendingIntent.getBroadcast(
+                this, snapshot.roomSession.toInt(), intent, PendingIntent.FLAG_IMMUTABLE
+            )
+            RemoteAction(icon, label, label, pending)
+        }
+        val actions = listOfNotNull(action)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA &&
+            Build.VERSION.SDK_INT_FULL >= Build.VERSION_CODES_FULL.CINNAMON_BUN_2
+        ) {
+            builder.setActions(actions, action)
+        } else {
+            builder.setActions(actions)
+        }
+        return builder.build()
     }
 
     private fun enterLivePictureInPicture() {
+        val state = bridge.liveRoomState.value
+        if (!state.canEnterPiP) return
+        val action = state.pipPlaybackAction(bridge.playerController.wantsActivePlayback.value) ?: return
+        val snapshot = PiPParamsSnapshot(
+            shouldAutoEnter = bridge.preferences.value.autoPiP && state.canEnterPiP,
+            videoSize = state.videoSize,
+            sourceRectHint = bridge.videoBoundsInWindow.value?.takeUnless { it.isEmpty },
+            playbackAction = action,
+            roomSession = bridge.activeRoomSessionToken
+        )
         try {
-            val state = bridge.liveRoomState.value
-            if (state.isListening) return
-            val videoRect = bridge.videoBoundsInWindow.value
-            val params = PictureInPictureParams.Builder()
-                .setAspectRatio(buildPiPRational(state.videoSize))
-                .apply {
-                    if (videoRect != null && !videoRect.isEmpty) {
-                        setSourceRectHint(videoRect)
-                    }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        setSeamlessResizeEnabled(true)
-                    }
-                }
-                .build()
-            enterPictureInPictureMode(params)
+            enterPictureInPictureMode(buildPiPParams(snapshot))
         } catch (_: Exception) {
         }
     }

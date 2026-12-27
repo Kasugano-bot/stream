@@ -264,44 +264,8 @@ data class DanmakuMessage(
     val colorRgb: Int = 0xFFFFFF,
     val type: DanmakuType = DanmakuType.SCROLL,
     val priceText: String? = null,
-    val timestampMs: Long = System.currentTimeMillis(),
-    val isSelf: Boolean = false
+    val timestampMs: Long = System.currentTimeMillis()
 )
-
-sealed interface DanmakuSendCapability {
-    data class Supported(
-        val maxLength: Int = 40,
-        val cooldownMs: Long = 2_000L
-    ) : DanmakuSendCapability
-
-    data class Unsupported(
-        val reason: String
-    ) : DanmakuSendCapability
-}
-
-sealed interface DanmakuSendResult {
-    data class Success(val serverMessageId: String = "") : DanmakuSendResult
-    data class AuthRequired(val message: String = "请先登录该平台账号后再发送弹幕") : DanmakuSendResult
-    data class AuthExpired(val message: String = "登录凭证已过期，请重新登录后再发送弹幕") : DanmakuSendResult
-    data class RateLimited(
-        val message: String = "发言过于频繁，请稍后再试",
-        val retryAfterMs: Long = 3_000L
-    ) : DanmakuSendResult
-    data class Rejected(val message: String) : DanmakuSendResult
-    data class Unsupported(val message: String) : DanmakuSendResult
-    data class NetworkError(
-        val message: String,
-        val canFallbackHttp: Boolean = false
-    ) : DanmakuSendResult
-    /**
-     * The danmaku payload was already handed off to the transport, but the connection dropped or timed
-     * out before the server acknowledged it. Callers MUST NOT silently auto-retry (to avoid duplicates)
-     * and MUST inform the user that delivery status is uncertain.
-     */
-    data class DeliveryUncertain(
-        val message: String = "弹幕已发出但连接中断，送达状态未知，请勿重复发送"
-    ) : DanmakuSendResult
-}
 
 sealed interface DanmakuEvent {
     data object Connected : DanmakuEvent

@@ -9,6 +9,11 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material.icons.Icons
@@ -151,6 +156,7 @@ fun PureStreamRootApp(
     val currentRoute = backStackEntry?.destination?.route.orEmpty()
 
     var isPlayerFullscreen by rememberSaveable { mutableStateOf(false) }
+    var isRoomSideBySide by remember { mutableStateOf(false) }
 
     val isInRoomRoute = isActiveRoomDestination(currentRoute)
     val isInSearchRoute = isActiveSearchDestination(currentRoute)
@@ -228,7 +234,9 @@ fun PureStreamRootApp(
     PureStreamExpressiveTheme(
         themeMode = themeMode,
         dynamicColor = dynamicColor,
-        forceDarkStatusBarIcons = if (isInRoomRoute) false else null
+        // Only the single-pane player and fullscreen video draw black behind the status bar.
+        forceDarkStatusBarIcons = if (isInRoomRoute && (isPlayerFullscreen || !isRoomSideBySide)) false else null,
+        forceDarkNavigationBarIcons = if (isInRoomRoute && isPlayerFullscreen) false else null
     ) {
         val isAmoled = themeMode == ThemeModePreference.AMOLED
         val navBarContainer = if (isAmoled) {
@@ -247,6 +255,8 @@ fun PureStreamRootApp(
             }
 
             NavigationSuiteScaffold(
+                modifier = if (isInPictureInPicture || isPlayerFullscreen) Modifier else
+                    Modifier.windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal)),
                 layoutType = suiteLayoutType,
                 containerColor = MaterialTheme.colorScheme.background,
                 contentColor = MaterialTheme.colorScheme.onBackground,
@@ -424,6 +434,7 @@ fun PureStreamRootApp(
                                     }
                                 },
                                 onFullscreenChanged = { isPlayerFullscreen = it },
+                                onSideBySideChanged = { isRoomSideBySide = it },
                                 animatedVisibilityScope = this@composable
                             )
                         }

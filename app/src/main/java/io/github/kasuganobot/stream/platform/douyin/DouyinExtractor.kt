@@ -1,8 +1,6 @@
 package io.github.kasuganobot.stream.platform.douyin
 
 import io.github.kasuganobot.stream.core.json.FlexJson
-import io.github.kasuganobot.stream.core.model.DanmakuSendCapability
-import io.github.kasuganobot.stream.core.model.DanmakuSendResult
 import io.github.kasuganobot.stream.core.model.LiveCategory
 import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
 import io.github.kasuganobot.stream.core.model.LiveRoom
@@ -144,12 +142,6 @@ class DouyinExtractor internal constructor(
             httpClient = httpClient,
             realRoomIdResolver = { targetId -> resolveRealRoomId(targetId) }
         )
-
-    override val danmakuSendCapability: DanmakuSendCapability =
-        DanmakuSendCapability.Unsupported("抖音直播暂不支持发送弹幕")
-
-    override suspend fun sendDanmaku(room: LiveRoom, content: String): DanmakuSendResult =
-        DanmakuSendResult.Unsupported("抖音直播暂不支持发送弹幕")
 
     internal suspend fun resolveRealRoomId(roomId: String): String =
         fetchRoomSnapshot(roomId).room.realRoomId

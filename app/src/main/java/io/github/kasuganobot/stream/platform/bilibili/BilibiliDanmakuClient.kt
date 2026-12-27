@@ -5,6 +5,7 @@ import io.github.kasuganobot.stream.core.model.DanmakuEvent
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
+import io.github.kasuganobot.stream.platform.DanmakuConnectionEvents
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -50,6 +51,7 @@ class BilibiliDanmakuClient(
 
     private val running = AtomicBoolean(false)
     private val lock = Any()
+    private val connection = DanmakuConnectionEvents(lock, _events)
 
     private var supervisorJob: Job? = null
     private var activeWebSocket: WebSocket? = null
@@ -70,12 +72,12 @@ class BilibiliDanmakuClient(
     }
 
     override fun disconnect() {
-        val wasRunning: Boolean
         val oldJob: Job?
         val oldScope: CoroutineScope?
         val wsToClose: WebSocket?
         synchronized(lock) {
-            wasRunning = running.getAndSet(false)
+            running.set(false)
+            connection.stop()
             oldJob = supervisorJob
             oldScope = scope
             wsToClose = activeWebSocket
@@ -90,9 +92,6 @@ class BilibiliDanmakuClient(
         }
         oldJob?.cancel()
         oldScope?.cancel()
-        if (wasRunning) {
-            _events.tryEmit(DanmakuEvent.Disconnected)
-        }
     }
 
     private suspend fun runReconnectLoop(clientScope: CoroutineScope) {
@@ -242,7 +241,11 @@ class BilibiliDanmakuClient(
                     val packets = BilibiliDanmakuCodec.unpackPackets(bytes.toByteArray())
                     for (pkt in packets) {
                         val event = BilibiliDanmakuCodec.decodePacketToEvent(pkt) ?: continue
-                        _events.tryEmit(event)
+                        if (event === DanmakuEvent.Connected) {
+                            connection.connected(this)
+                        } else {
+                            _events.tryEmit(event)
+                        }
                         if (event is DanmakuEvent.Error && pkt.operation == BilibiliDanmakuCodec.OP_AUTH_REPLY) {
                             onAuthenticatedWsRejected()
                             webSocket.close(1008, "Auth rejected")
@@ -320,12 +323,13 @@ class BilibiliDanmakuClient(
         }
 
         val ws: WebSocket? = synchronized(lock) {
-            if (!running.get() || scope == null) {
+            if (!isActive || !running.get() || scope == null) {
                 null
             } else {
                 val prev = activeWebSocket
                 activeWebSocket = null
                 activeListener = listener
+                connection.begin(listener)
                 prev?.cancel()
                 val created = socketClient.newWebSocket(requestBuilder.build(), listener)
                 if (running.get() && activeListener === listener) {
@@ -350,6 +354,7 @@ class BilibiliDanmakuClient(
             }
             !running.get() || end == "stopped"
         } finally {
+            connection.end(listener)
             heartbeatJob.cancel()
             synchronized(lock) {
                 if (activeWebSocket === ws) {

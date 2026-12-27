@@ -117,5 +117,9 @@ class DanmakuStageVisibilityTest {
         assertFalse(allocator.hasWork)
         assertEquals(0, cache.currentBytes)
         assertEquals(listOf(true, false), emittedStates)
+        // A background stop and disposal can arrive back-to-back, then playback resumes.
+        purgeInactiveDanmakuStage(cache, allocator, emitter, emittedStates::add)
+        emitter.emit(true, emittedStates::add)
+        assertEquals(listOf(true, false, true), emittedStates)
     }
 }

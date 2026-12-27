@@ -6,6 +6,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStreamReader
 import java.io.OutputStream
 import java.io.PrintWriter
@@ -78,6 +79,7 @@ class RollingFileLogger(
     private val ringBufferCapacity: Int = DEFAULT_RING_BUFFER_CAPACITY,
     private val asyncDiskWrites: Boolean = true,
     private val hydrateInBackground: Boolean = false,
+    private val monotonicNanos: () -> Long = System::nanoTime,
     private val onStartupEntries: ((List<LogEntry>) -> Unit)? = null
 ) : java.io.Closeable {
     val currentFile: File = File(logDir, CURRENT_FILE_NAME)
@@ -95,6 +97,12 @@ class RollingFileLogger(
     private val writeQueue = LinkedBlockingQueue<ByteArray>(WRITE_QUEUE_CAPACITY)
     private val drainScheduled = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
+    @Volatile private var lastDiskFailureNanos: Long? = null
+
+    private fun diskWritesSuspended(): Boolean {
+        val failedAt = lastDiskFailureNanos ?: return false
+        return monotonicNanos() - failedAt < WRITE_RETRY_NANOS
+    }
 
     private var fileOutputStream: FileOutputStream? = null
     private var bufferedOutput: BufferedOutputStream? = null
@@ -232,15 +240,13 @@ class RollingFileLogger(
             }
         }
 
-        if (closed.get()) return entry
+        if (closed.get() || diskWritesSuspended()) return entry
 
         val recordBytes = clampSingleRecordBytes(entry.formatLine().toByteArray(Charsets.UTF_8))
 
         if (forceSync) {
             synchronized(fileLock) {
-                drainQueueLocked()
-                writeRecordLocked(recordBytes)
-                flushStreamLocked(syncFd = true)
+                drainAndFlushLocked(syncFd = true, immediate = recordBytes)
             }
         } else {
             while (!writeQueue.offer(recordBytes)) {
@@ -258,8 +264,7 @@ class RollingFileLogger(
      */
     fun flush(syncFd: Boolean = false) {
         synchronized(fileLock) {
-            drainQueueLocked()
-            flushStreamLocked(syncFd = syncFd)
+            drainAndFlushLocked(syncFd)
         }
     }
 
@@ -269,10 +274,9 @@ class RollingFileLogger(
      */
     fun diskSizeBytes(): Long {
         synchronized(fileLock) {
-            drainQueueLocked()
-            flushStreamLocked(syncFd = false)
-            val prevLen = if (prevFile.exists()) prevFile.length() else 0L
-            val currLen = if (currentFile.exists()) currentFile.length() else 0L
+            drainAndFlushLocked(syncFd = false)
+            val prevLen = segmentBytes(prevFile)
+            val currLen = segmentBytes(currentFile)
             val total = prevLen + currLen
             _totalSizeBytes.value = total
             return total
@@ -300,12 +304,11 @@ class RollingFileLogger(
         if (!logDir.exists()) logDir.mkdirs()
         val rawSnapshot = File.createTempFile("ps_log_raw_", ".tmp", logDir)
         synchronized(fileLock) {
-            drainQueueLocked()
-            flushStreamLocked(syncFd = false)
+            drainAndFlushLocked(syncFd = false)
             val copyBuf = ByteArray(IO_BUFFER_BYTES)
             FileOutputStream(rawSnapshot).use { out ->
                 for (segment in arrayOf(prevFile, currentFile)) {
-                    if (!segment.exists() || segment.length() <= 0L) continue
+                    if (segmentBytes(segment) <= 0L) continue
                     FileInputStream(segment).use { inp ->
                         while (true) {
                             val read = inp.read(copyBuf)
@@ -476,6 +479,7 @@ class RollingFileLogger(
     fun clear() {
         synchronized(fileLock) {
             writeQueue.clear()
+            lastDiskFailureNanos = null
             closeStreamLocked()
             if (prevFile.exists()) prevFile.delete()
             if (currentFile.exists()) currentFile.delete()
@@ -508,8 +512,7 @@ class RollingFileLogger(
                 writerExecutor.execute {
                     try {
                         synchronized(fileLock) {
-                            drainQueueLocked()
-                            flushStreamLocked(syncFd = false)
+                            drainAndFlushLocked(syncFd = false)
                         }
                     } finally {
                         drainScheduled.set(false)
@@ -524,12 +527,45 @@ class RollingFileLogger(
         }
     }
 
-    private fun drainQueueLocked() {
-        var next = writeQueue.poll()
-        while (next != null) {
-            writeRecordLocked(next)
-            next = writeQueue.poll()
+    // Diagnostics must never terminate playback when storage is unavailable. Keep the
+    // in-memory ring, drop the failed batch, and retry only on a later log event.
+    private fun drainAndFlushLocked(syncFd: Boolean, immediate: ByteArray? = null) {
+        if (diskWritesSuspended()) {
+            writeQueue.clear()
+            return
         }
+        try {
+            while (true) {
+                val next = writeQueue.poll() ?: break
+                writeRecordLocked(next)
+            }
+            if (immediate != null) writeRecordLocked(immediate)
+            flushStreamLocked(syncFd)
+            lastDiskFailureNanos = null
+        } catch (_: IOException) {
+            suspendDiskWritesLocked()
+        } catch (_: SecurityException) {
+            suspendDiskWritesLocked()
+        }
+    }
+
+    private fun suspendDiskWritesLocked() {
+        lastDiskFailureNanos = monotonicNanos()
+        writeQueue.clear()
+        // A flush can fail after a partial write. Do not replay the buffered bytes.
+        val output = fileOutputStream
+        bufferedOutput = null
+        fileOutputStream = null
+        runCatching { output?.close() }
+        prevBytesCount = segmentBytes(prevFile)
+        currentBytesCount = segmentBytes(currentFile)
+        _totalSizeBytes.value = prevBytesCount + currentBytesCount
+    }
+
+    private fun segmentBytes(file: File): Long = try {
+        if (file.isFile) file.length() else 0L
+    } catch (_: SecurityException) {
+        0L
     }
 
     private fun writeRecordLocked(bytes: ByteArray) {
@@ -561,16 +597,14 @@ class RollingFileLogger(
         if (currentFile.exists() && currentFile.length() > 0L) {
             val renamed = currentFile.renameTo(prevFile)
             if (!renamed) {
-                val _ = runCatching {
-                    currentFile.copyTo(prevFile, overwrite = true)
-                    currentFile.delete()
-                }
+                currentFile.copyTo(prevFile, overwrite = true)
+                if (!currentFile.delete()) throw IOException("Failed to rotate the current log")
             }
         } else if (currentFile.exists()) {
             currentFile.delete()
         }
 
-        prevBytesCount = if (prevFile.exists()) prevFile.length() else 0L
+        prevBytesCount = segmentBytes(prevFile)
         currentBytesCount = 0L
         _totalSizeBytes.value = prevBytesCount
     }
@@ -589,12 +623,8 @@ class RollingFileLogger(
     }
 
     private fun flushStreamLocked(syncFd: Boolean) {
-        val _ = runCatching {
-            bufferedOutput?.flush()
-            if (syncFd) {
-                fileOutputStream?.fd?.sync()
-            }
-        }
+        bufferedOutput?.flush()
+        if (syncFd) fileOutputStream?.fd?.sync()
         _totalSizeBytes.value = prevBytesCount + currentBytesCount
     }
 
@@ -613,8 +643,8 @@ class RollingFileLogger(
             }
             enforceSegmentCapOnDiskLocked(prevFile)
             enforceSegmentCapOnDiskLocked(currentFile)
-            prevBytesCount = if (prevFile.exists()) prevFile.length() else 0L
-            currentBytesCount = if (currentFile.exists()) currentFile.length() else 0L
+            prevBytesCount = segmentBytes(prevFile)
+            currentBytesCount = segmentBytes(currentFile)
             _totalSizeBytes.value = prevBytesCount + currentBytesCount
 
             val tailText = readStartupTailTextLocked(HYDRATE_TAIL_BYTES)
@@ -729,6 +759,7 @@ class RollingFileLogger(
         const val DEFAULT_RING_BUFFER_CAPACITY: Int = 160
 
         private const val WRITE_QUEUE_CAPACITY: Int = 512
+        private const val WRITE_RETRY_NANOS = 5_000_000_000L
         private const val IO_BUFFER_BYTES: Int = 16 * 1024
         private const val HYDRATE_TAIL_BYTES: Int = 256 * 1024
 

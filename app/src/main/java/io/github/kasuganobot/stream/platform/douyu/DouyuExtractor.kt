@@ -1,8 +1,6 @@
 package io.github.kasuganobot.stream.platform.douyu
 
 import io.github.kasuganobot.stream.core.json.FlexJson
-import io.github.kasuganobot.stream.core.model.DanmakuSendCapability
-import io.github.kasuganobot.stream.core.model.DanmakuSendResult
 import io.github.kasuganobot.stream.core.model.LiveCategory
 import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
 import io.github.kasuganobot.stream.core.model.LiveRoom
@@ -20,7 +18,6 @@ import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
-import io.github.kasuganobot.stream.core.platform.PlatformCookieUtils
 import io.github.kasuganobot.stream.core.platform.PlatformSessionCheckResult
 import io.github.kasuganobot.stream.core.platform.QrLoginCapable
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
@@ -67,12 +64,6 @@ class DouyuExtractor internal constructor(
 
     private val deviceDid: String = DouyuCookieSanitizer.generateRandomDid()
     internal val signer: DouyuEncryptionSigner = DouyuEncryptionSigner(httpClient, json)
-    internal val danmakuSender: DouyuDanmakuSender = DouyuDanmakuSender(
-        httpClient = httpClient,
-        authStore = authStore,
-        json = json,
-        clockMs = clockMs
-    )
     private val sessionMaintainer = DouyuSessionMaintainer(
         authStore = authStore,
         httpClient = httpClient,
@@ -101,7 +92,6 @@ class DouyuExtractor internal constructor(
 
     override fun clearMemoryCaches() {
         realRoomIdCache.clear()
-        danmakuSender.close()
     }
 
     internal class DouyuH5PlayException(
@@ -431,53 +421,6 @@ class DouyuExtractor internal constructor(
         return DouyuDanmakuClient(
             realRoomId = targetRealRoomId,
             httpClient = httpClient
-        )
-    }
-
-    override val danmakuSendCapability: DanmakuSendCapability =
-        DanmakuSendCapability.Supported(
-            maxLength = 50,
-            cooldownMs = 2_000L
-        )
-
-    override suspend fun sendDanmaku(room: LiveRoom, content: String): DanmakuSendResult {
-        val trimmed = content.trim()
-        if (trimmed.isEmpty()) {
-            return DanmakuSendResult.Rejected("弹幕内容不能为空")
-        }
-        var rawCookie = authStore?.getCookie(Platform.DOUYU).orEmpty()
-        if (rawCookie.isBlank()) {
-            return DanmakuSendResult.AuthRequired("请先登录斗鱼账号后再发送弹幕")
-        }
-        // If LTP0 exists but acf_ltkid/acf_stk are missing (e.g. partial H5 cookie), try silent safeAuth once.
-        if (DouyuDanmakuSender.extractWriteCredentials(rawCookie, deviceDid) == null) {
-            val cookieMap = DouyuCookieSanitizer.parseCookieMap(rawCookie)
-            if (!cookieMap["LTP0"].isNullOrBlank()) {
-                val resolvedDid = cookieMap["dy_did"]?.takeIf { it.isNotBlank() }
-                    ?: cookieMap["acf_did"]?.takeIf { it.isNotBlank() }
-                    ?: deviceDid
-                val renewed = runCatchingCancellable {
-                    sessionMaintainer.trySafeAuthRenewal(cookieMap, resolvedDid, clockMs())
-                }.getOrNull()
-                if (renewed is DouyuSessionMaintainer.SafeAuthOutcome.Renewed) {
-                    val updatedCookie = PlatformCookieUtils.encodeCookieHeader(renewed.updatedCookies)
-                    authStore?.updateCookieIfMatch(Platform.DOUYU, rawCookie, updatedCookie)
-                    rawCookie = updatedCookie
-                }
-            }
-        }
-
-        val inputId = room.realRoomId.trim().ifEmpty { room.roomId.trim() }
-        val targetRoomId = realRoomIdCache[inputId]
-            ?: inputId.takeIf { it.all(Char::isDigit) && it.isNotEmpty() }
-            ?: runCatchingCancellable { getRoomDetail(inputId).getOrNull()?.realRoomId }.getOrNull()
-            ?: inputId
-
-        return danmakuSender.send(
-            roomId = targetRoomId,
-            content = trimmed,
-            rawCookie = rawCookie,
-            fallbackDid = deviceDid
         )
     }
 

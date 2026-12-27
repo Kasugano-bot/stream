@@ -10,6 +10,7 @@ import io.github.kasuganobot.stream.core.network.readUtf8Limited
 import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
+import io.github.kasuganobot.stream.platform.DanmakuConnectionEvents
 import io.github.kasuganobot.stream.platform.kuaishou.KuaishouInitialStateParser.arrayOrNull
 import io.github.kasuganobot.stream.platform.kuaishou.KuaishouInitialStateParser.intOrNull
 import io.github.kasuganobot.stream.platform.kuaishou.KuaishouInitialStateParser.longOrNull
@@ -92,6 +93,7 @@ class KuaishouDanmakuClient internal constructor(
 
     private val running = AtomicBoolean(false)
     private val lock = Any()
+    private val connection = DanmakuConnectionEvents(lock, _events)
 
     private var mainJob: Job? = null
     private var heartbeatJob: Job? = null
@@ -112,11 +114,11 @@ class KuaishouDanmakuClient internal constructor(
     }
 
     override fun disconnect() {
-        val wasRunning: Boolean
         val socketToClose: WebSocket?
         val oldScope: CoroutineScope?
         synchronized(lock) {
-            wasRunning = running.getAndSet(false)
+            running.set(false)
+            connection.stop()
             mainJob?.cancel()
             mainJob = null
             heartbeatJob?.cancel()
@@ -133,9 +135,6 @@ class KuaishouDanmakuClient internal constructor(
         }
         oldScope?.cancel()
         dedupRing.clear()
-        if (wasRunning) {
-            _events.tryEmit(DanmakuEvent.Disconnected)
-        }
     }
 
     private suspend fun runDualEngineSession() {
@@ -144,14 +143,10 @@ class KuaishouDanmakuClient internal constructor(
 
         if (authStore?.getAuthHealth(Platform.KUAISHOU)?.hasExpiredAlert == true) {
             // Fast bypass: skip expired user cookie & WebSocket bootstrap, poll mobile HTTP feed directly
-            runMobileHttpFeedEngine(
-                liveStreamId = liveStreamId,
-                alreadyConnected = false
-            )
+            runMobileHttpFeedEngine(liveStreamId)
             return
         }
 
-        var hasEmittedConnected = false
         val resolvedAuth = extractor?.resolveEffectiveUserAuth()
         val rawStoredCookie = resolvedAuth?.rawStoredCookie
             ?: authStore?.getCookie(Platform.KUAISHOU).orEmpty()
@@ -189,9 +184,7 @@ class KuaishouDanmakuClient internal constructor(
         }
 
         if (wsInfo != null && wsInfo.token.isNotBlank() && wsInfo.wsUrls.isNotEmpty()) {
-            val wsOutcome = runWebSocketEngine(liveStreamId, wsInfo) {
-                hasEmittedConnected = true
-            }
+            val wsOutcome = runWebSocketEngine(liveStreamId, wsInfo)
             if (!running.get() || !currentCoroutineContext().isActive) return
             if (wsOutcome == WsSessionOutcome.STOPPED_BY_CLIENT) return
             if (wsOutcome == WsSessionOutcome.AUTH_REJECTED_601 && hasUserAuthCookie) {
@@ -205,10 +198,7 @@ class KuaishouDanmakuClient internal constructor(
             // fall through seamlessly to Engine B (Mobile Incremental HTTP Feed)!
         }
 
-        runMobileHttpFeedEngine(
-            liveStreamId = liveStreamId,
-            alreadyConnected = hasEmittedConnected
-        )
+        runMobileHttpFeedEngine(liveStreamId)
     }
 
     private suspend fun awaitTargetLiveStreamIdWithRetry(): String {
@@ -328,9 +318,9 @@ class KuaishouDanmakuClient internal constructor(
 
     private suspend fun runWebSocketEngine(
         liveStreamId: String,
-        wsInfo: WsBootstrapInfo,
-        onConnectedEmitted: () -> Unit
+        wsInfo: WsBootstrapInfo
     ): WsSessionOutcome {
+        val owner = currentCoroutineContext()[Job] ?: return WsSessionOutcome.STOPPED_BY_CLIENT
         for (wsUrl in wsInfo.wsUrls) {
             if (!running.get() || !currentCoroutineContext().isActive) {
                 return WsSessionOutcome.STOPPED_BY_CLIENT
@@ -385,8 +375,7 @@ class KuaishouDanmakuClient internal constructor(
 
                     webSocket.send(enterFrame)
                     webSocket.send(KuaishouDanmakuCodec.encodeHeartbeatFrame().toByteString())
-                    onConnectedEmitted()
-                    _events.tryEmit(DanmakuEvent.Connected)
+                    connection.connected(this)
                     if (room.viewerCount > 0L) {
                         _events.tryEmit(DanmakuEvent.Popularity(room.viewerCount))
                     }
@@ -469,12 +458,13 @@ class KuaishouDanmakuClient internal constructor(
 
             var oldSocketToCancel: WebSocket? = null
             val prepared = synchronized(lock) {
-                if (!running.get() || scope == null) {
+                if (!running.get() || mainJob !== owner) {
                     false
                 } else {
                     oldSocketToCancel = activeWebSocket
                     activeWebSocket = null
                     activeListener = listener
+                    connection.begin(listener)
                     true
                 }
             }
@@ -499,7 +489,12 @@ class KuaishouDanmakuClient internal constructor(
                 return WsSessionOutcome.STOPPED_BY_CLIENT
             }
 
-            val outcome = termination.await()
+            val outcome = try {
+                termination.await()
+            } finally {
+                connection.end(listener)
+                clearActiveSocketIfMatches(ws, listener)
+            }
             if (outcome == WsSessionOutcome.STOPPED_BY_CLIENT ||
                 outcome == WsSessionOutcome.AUTH_REJECTED_601
             ) {
@@ -552,12 +547,10 @@ class KuaishouDanmakuClient internal constructor(
     // Engine B: Guest & Universal Fallback — Mobile Incremental HTTP Feed
     // -------------------------------------------------------------------------
 
-    private suspend fun runMobileHttpFeedEngine(
-        liveStreamId: String,
-        alreadyConnected: Boolean
-    ) {
+    private suspend fun runMobileHttpFeedEngine(liveStreamId: String) {
+        val owner = currentCoroutineContext()[Job] ?: return
         var cursor = ""
-        var hasEmittedConnected = alreadyConnected
+        var hasEmittedConnected = false
         var consecutiveFailures = 0
 
         while (currentCoroutineContext().isActive && running.get()) {
@@ -567,6 +560,8 @@ class KuaishouDanmakuClient internal constructor(
                 throw ce
             } catch (err: Throwable) {
                 if (!running.get() || !currentCoroutineContext().isActive) return
+                connection.end(owner)
+                hasEmittedConnected = false
                 consecutiveFailures++
                 if (consecutiveFailures == 1 || consecutiveFailures % 4 == 0) {
                     _events.tryEmit(
@@ -583,8 +578,12 @@ class KuaishouDanmakuClient internal constructor(
             consecutiveFailures = 0
 
             if (!hasEmittedConnected) {
+                synchronized(lock) {
+                    if (!running.get() || mainJob !== owner) return
+                    connection.begin(owner)
+                    connection.connected(owner)
+                }
                 hasEmittedConnected = true
-                _events.tryEmit(DanmakuEvent.Connected)
                 if ((batch.watchingCount ?: 0L) <= 0L && room.viewerCount > 0L) {
                     _events.tryEmit(DanmakuEvent.Popularity(room.viewerCount))
                 }
@@ -727,22 +726,33 @@ class KuaishouDanmakuClient internal constructor(
             val unwrapped = KuaishouInitialStateParser.unwrapDoubleEncodedJson(rawBody)
             val outerObj = unwrapped as? JsonObject
                 ?: throw IOException("快手弹幕响应不是有效 JSON 对象")
-            val payloadObj = outerObj.objectOrNull("data")
-                ?.takeIf { "liveStreamFeeds" !in outerObj && "result" !in outerObj }
-                ?: outerObj.objectOrNull("data")?.takeIf { "result" in it }
-                ?: outerObj
-
-            val result = payloadObj.intOrNull("result") ?: -1
+            // Some mobile endpoints put the status on the envelope and the feed under data.
+            // Prefer an explicit flat feed (including an empty one) when both shapes are present.
+            val payloadObj = if ("liveStreamFeeds" in outerObj) {
+                outerObj
+            } else {
+                outerObj.objectOrNull("data") ?: outerObj
+            }
+            val outerResult = outerObj.intOrNull("result")
+            val result = if (outerResult != null && outerResult != 1) {
+                outerResult
+            } else {
+                payloadObj.intOrNull("result") ?: outerResult ?: -1
+            }
             if (result != 1) {
-                val errMsg = payloadObj.stringOrEmpty("error_msg")
+                val errMsg = outerObj.stringOrEmpty("error_msg")
+                    .ifBlank { payloadObj.stringOrEmpty("error_msg") }
                     .ifBlank { "快手弹幕接口返回 result=$result" }
                 throw IOException(errMsg)
             }
 
             val cursor = payloadObj.stringOrEmpty("cursor").trim()
-            val pullCycle = (payloadObj.intOrNull("pullCycleSeconds") ?: DEFAULT_PULL_CYCLE_SEC)
+                .ifBlank { outerObj.stringOrEmpty("cursor").trim() }
+            val pullCycle = (payloadObj.intOrNull("pullCycleSeconds")
+                ?: outerObj.intOrNull("pullCycleSeconds") ?: DEFAULT_PULL_CYCLE_SEC)
                 .coerceIn(1, 10)
             val watchingRaw = payloadObj.stringOrEmpty("currentWatchingCount").trim()
+                .ifBlank { outerObj.stringOrEmpty("currentWatchingCount").trim() }
             val watchingCount = if (watchingRaw.isNotEmpty()) {
                 KuaishouInitialStateParser.parseViewerCount(watchingRaw)
             } else {

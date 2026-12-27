@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -85,6 +84,7 @@ import io.github.kasuganobot.stream.core.log.DebianPasteUploader
 import io.github.kasuganobot.stream.core.log.LogEntry
 import io.github.kasuganobot.stream.core.log.LogLevel
 import io.github.kasuganobot.stream.core.log.PasteUploadResult
+import io.github.kasuganobot.stream.ui.components.sheetSystemPadding
 import io.github.kasuganobot.stream.ui.components.ExpressiveMorphChip
 import io.github.kasuganobot.stream.ui.components.UiFormatters
 import io.github.kasuganobot.stream.ui.components.copyTextToClipboard
@@ -228,7 +228,7 @@ fun DiagnosticLogSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .navigationBarsPadding()
+                .sheetSystemPadding()
                 .padding(horizontal = 18.dp)
                 .padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)

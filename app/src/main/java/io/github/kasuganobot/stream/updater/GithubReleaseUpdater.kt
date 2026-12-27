@@ -32,6 +32,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -96,6 +97,19 @@ class GithubReleaseUpdater internal constructor(
     private val _state = MutableStateFlow<UpdateDownloadState>(UpdateDownloadState.Idle)
     val state: StateFlow<UpdateDownloadState> = _state.asStateFlow()
 
+    // A second tap can arrive before Compose renders the loading state. Never let a
+    // duplicate download purge or replace the first download's in-flight .part file.
+    private val operation = Mutex()
+
+    private suspend fun <T> runExclusive(block: suspend () -> Result<T>): Result<T> {
+        if (!operation.tryLock()) return Result.failure(IllegalStateException("更新任务正在进行中"))
+        return try {
+            block()
+        } finally {
+            operation.unlock()
+        }
+    }
+
     fun resetState() {
         _state.value = UpdateDownloadState.Idle
     }
@@ -132,6 +146,15 @@ class GithubReleaseUpdater internal constructor(
         repo: String = BuildConfig.GITHUB_REPO,
         githubToken: String = "",
         force: Boolean = false
+    ): Result<ReleaseUpdateInfo> = runExclusive {
+        checkRelease(owner, repo, githubToken, force)
+    }
+
+    private suspend fun checkRelease(
+        owner: String,
+        repo: String,
+        githubToken: String,
+        force: Boolean
     ): Result<ReleaseUpdateInfo> {
         val cleanOwner = owner.trim()
         val cleanRepo = repo.trim()
@@ -336,7 +359,11 @@ class GithubReleaseUpdater internal constructor(
     suspend fun downloadUpdate(
         info: ReleaseUpdateInfo,
         githubToken: String = ""
-    ): Result<File> {
+    ): Result<File> = runExclusive {
+        downloadRelease(info, githubToken)
+    }
+
+    private suspend fun downloadRelease(info: ReleaseUpdateInfo, githubToken: String): Result<File> {
         val cleanToken = githubToken.trim()
         val orderedCandidates = buildOrderedDownloadCandidates(info, cleanToken)
 
@@ -576,6 +603,22 @@ class GithubReleaseUpdater internal constructor(
                 _state.value = UpdateDownloadState.Error(msg, isPrivateOrNotFound = false)
                 Result.failure(e)
             }
+        }
+    }
+
+    internal fun launchInstaller(apkFile: File, launch: (Intent) -> Unit) {
+        try {
+            if (!apkFile.isFile || apkFile.length() == 0L) {
+                _state.value = UpdateDownloadState.Error("安装包缓存已清理，请重新检查并下载更新")
+                return
+            }
+            launch(installApk(apkFile))
+        } catch (_: android.content.ActivityNotFoundException) {
+            _state.value = UpdateDownloadState.Error("未找到系统安装程序，请检查设备设置")
+        } catch (_: SecurityException) {
+            _state.value = UpdateDownloadState.Error("系统限制了安装操作，请检查安装权限")
+        } catch (_: IllegalArgumentException) {
+            _state.value = UpdateDownloadState.Error("无法打开安装包，请重新检查并下载更新")
         }
     }
 

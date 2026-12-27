@@ -558,6 +558,17 @@ class DataPersistenceAndBackupTest {
     }
 
     @Test
+    fun backupExportUsesCompactJsonBeforeRejectingUnrestorableFiles() {
+        val payload = PureStreamBackupPayload(searchHistory = listOf("关注", "直播"))
+        val pretty = BackupManager.encodeBackup(payload)
+        val compact = BackupManager.encodeBackup(payload, limit = pretty.length - 1)
+        assertTrue(compact.length < pretty.length)
+        assertEquals(payload, BackupManager.backupJson.decodeFromString(PureStreamBackupPayload.serializer(), compact))
+        assertEquals(compact, BackupManager.encodeBackup(payload, limit = compact.length))
+        assertTrue(runCatching { BackupManager.encodeBackup(payload, limit = compact.length - 1) }.isFailure)
+    }
+
+    @Test
     fun backupLimitsAndInvalidFieldsAreRejectedBeforeChangingTheLibrary() = runBlocking {
         val prefs = createPrefsRepo("limit_prefs.preferences_pb")
         val lib = createLibraryRepo("limit_lib.preferences_pb")

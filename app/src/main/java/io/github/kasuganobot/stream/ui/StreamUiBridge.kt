@@ -11,8 +11,6 @@ import io.github.kasuganobot.stream.core.model.AppPreferences
 import io.github.kasuganobot.stream.core.model.BackupPreview
 import io.github.kasuganobot.stream.core.model.DanmakuConfig
 import io.github.kasuganobot.stream.core.model.DanmakuMessage
-import io.github.kasuganobot.stream.core.model.DanmakuSendCapability
-import io.github.kasuganobot.stream.core.model.DanmakuSendResult
 import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.DirectRoomTarget
 import io.github.kasuganobot.stream.core.model.FollowGroup
@@ -159,7 +157,11 @@ data class LiveRoomUiState(
     val chatConnection: Boolean? get() = danmakuConnected.takeIf { canResumeRoom && resolveRetryAtMs == null }
 
     val isListening: Boolean get() = videoTrackDisabled || stream?.currentQuality?.isAudioOnly == true
-    val canEnterPiP: Boolean get() = room != null && !isListening && (isPlaying || isBuffering)
+    fun hasPlaybackRequest(wantsPlayback: Boolean): Boolean =
+        isPlaying || isBuffering || isResolvingStream || wantsPlayback
+
+    val canEnterPiP: Boolean
+        get() = canResumeRoom && stream != null && !isListening && (isPlaying || isBuffering)
 
     // Never swap away the video source underneath an active recording.
     val dedicatedAudio: StreamQuality?
@@ -345,17 +347,6 @@ interface StreamUiBridge {
     fun toggleRecording()
     fun enterPictureInPicture()
 
-    // --- Authenticated Live Danmaku Sending ---
-    fun danmakuSendCapability(platform: Platform): DanmakuSendCapability =
-        if (platform.supportsAccountLogin && platform != Platform.DOUYIN) {
-            DanmakuSendCapability.Supported()
-        } else {
-            DanmakuSendCapability.Unsupported("${platform.displayName} 暂不支持发送弹幕")
-        }
-
-    suspend fun sendLiveDanmaku(content: String): DanmakuSendResult =
-        DanmakuSendResult.Unsupported("当前模式暂不支持发送弹幕")
-
     // --- App Lifecycle & Adaptive LTPO / Memory Trim Callbacks ---
     fun onAppForegrounded() {}
     fun onAppBackgrounded(inPiP: Boolean) {}
@@ -387,7 +378,7 @@ interface StreamUiBridge {
     suspend fun createQrLoginSession(platform: Platform): Result<QrLoginSession>
     suspend fun pollQrLoginSession(platform: Platform, session: QrLoginSession): Result<QrPollStatus>
 
-    suspend fun exportBackupJson(): Result<String>
+    suspend fun exportBackup(uri: Uri): Result<Unit>
     suspend fun previewBackup(uri: Uri): Result<BackupPreview>
     suspend fun restoreBackup(preview: BackupPreview, merge: Boolean): Result<Int>
 

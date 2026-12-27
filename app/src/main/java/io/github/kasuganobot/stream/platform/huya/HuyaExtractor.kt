@@ -3,8 +3,6 @@ package io.github.kasuganobot.stream.platform.huya
 import io.github.kasuganobot.stream.core.json.FlexJson
 import io.github.kasuganobot.stream.core.json.flexInt
 import io.github.kasuganobot.stream.core.log.AppLog
-import io.github.kasuganobot.stream.core.model.DanmakuSendCapability
-import io.github.kasuganobot.stream.core.model.DanmakuSendResult
 import io.github.kasuganobot.stream.core.model.LiveCategory
 import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
 import io.github.kasuganobot.stream.core.model.LiveRoom
@@ -754,52 +752,8 @@ class HuyaExtractor internal constructor(
         return HuyaDanmakuClient(
             room = room,
             httpClient = httpClient,
-            roomResolver = { targetRoomId -> fetchRoomSnapshot(targetRoomId) },
-            authStore = authStore
+            roomResolver = { targetRoomId -> fetchRoomSnapshot(targetRoomId) }
         )
-    }
-
-    override val danmakuSendCapability: DanmakuSendCapability =
-        DanmakuSendCapability.Supported(
-            maxLength = 60,
-            cooldownMs = 2_000L
-        )
-
-    override suspend fun sendDanmaku(room: LiveRoom, content: String): DanmakuSendResult {
-        val auth = when (val prep = HuyaDanmakuClient.prepareSendMessageAuth(content, authStore)) {
-            is HuyaDanmakuClient.PreparedSendMessageAuth.Blocked -> return prep.result
-            is HuyaDanmakuClient.PreparedSendMessageAuth.Ready -> prep
-        }
-
-        val (lChannelId, lSubChannelId) = resolveChannelIdsForSend(room)
-        if (lChannelId == 0L) {
-            return DanmakuSendResult.Rejected("无法获取虎牙频道 ID，请刷新直播间后重试")
-        }
-
-        return HuyaDanmakuClient.executeHttpSendMessage(
-            httpClient = httpClient,
-            auth = auth,
-            lChannelId = lChannelId,
-            lSubChannelId = lSubChannelId,
-            requestId = ((clockMs() % 100_000L).toInt() + 1),
-            authStore = authStore
-        )
-    }
-
-    private suspend fun resolveChannelIdsForSend(room: LiveRoom): Pair<Long, Long> {
-        val extraCh = room.extraData["lChannelId"]?.let { HuyaTarsCodec.parseFlexLong(it) } ?: 0L
-        val extraSubCh = room.extraData["lSubChannelId"]?.let { HuyaTarsCodec.parseFlexLong(it) } ?: 0L
-        if (extraCh != 0L) {
-            return extraCh to (if (extraSubCh != 0L) extraSubCh else extraCh)
-        }
-        val targetId = room.realRoomId.ifBlank { room.roomId }
-        val snapshot = runCatchingCancellable { fetchRoomSnapshot(targetId) }.getOrNull()
-        if (snapshot != null && snapshot.lChannelId != 0L) {
-            val sub = if (snapshot.lSubChannelId != 0L) snapshot.lSubChannelId else snapshot.lChannelId
-            return snapshot.lChannelId to sub
-        }
-        val numeric = targetId.toLongOrNull() ?: 0L
-        return numeric to numeric
     }
 
     override suspend fun createQrLoginSession(): Result<QrLoginSession> =
