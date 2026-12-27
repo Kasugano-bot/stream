@@ -219,6 +219,7 @@ class Fmp4RecordingTimelineTest {
             val saved = original.copyOf()
             var calls = 0
             fun replace() = timeline.replaceHeader(offset, original, held) { input, position ->
+                assertEquals(offset + input.position(), position)
                 calls++
                 if (failure == "unsupported" || (failure == "interrupted" && calls == 3) ||
                     (failure == "permanent" && calls >= 3)
