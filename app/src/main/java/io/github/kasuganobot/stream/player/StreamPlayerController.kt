@@ -2247,6 +2247,14 @@ class StreamPlayerController internal constructor(
     private fun currentMidPlaybackStallTimeoutMs(): Long =
         if (flvInPlaceRecoveryActive.get()) IN_PLACE_RECOVERY_STALL_TIMEOUT_MS else STALL_AUTO_REFRESH_TIMEOUT_MS
 
+    // A single Huya line may also have a second FLV URL or an HLS fallback. Shorten the
+    // wait only when the normal candidate rotation would try a distinct FLV line.
+    private fun nextCandidateIsAnotherFlvLine(): Boolean {
+        val current = activeCandidates.getOrNull(activeCandidateIndex) ?: return false
+        val next = activeCandidates[(activeCandidateIndex + 1) % activeCandidates.size]
+        return next.line.id != current.line.id && !isHlsCandidate(next)
+    }
+
     private fun startBufferingStallTimer(forceRestart: Boolean) {
         if (!shouldRunStallWatchdog()) {
             bufferingStallJob?.cancel()
@@ -2373,7 +2381,7 @@ class StreamPlayerController internal constructor(
                     // cycle. Keep the normal grace when there is no fallback or a recording is attached.
                     val repeatedFlvStall = !activeCandidateIsHls && lastSlowFlvRecoveryAtMs >= 0L &&
                         startedAtMs - lastSlowFlvRecoveryAtMs in 0L until FLV_REBUFFER_RECURRENCE_MS &&
-                        activeCandidates.size > 1 && consecutiveStallRecoveries < MAX_CONSECUTIVE_STALL_RECOVERIES &&
+                        nextCandidateIsAnotherFlvLine() && consecutiveStallRecoveries < MAX_CONSECUTIVE_STALL_RECOVERIES &&
                         synchronized(tapLock) { activeFlvTapSubscription == null }
                     if (!activeNetGraceApplied && !repeatedFlvStall && bytesDelta >= ACTIVE_REBUFFER_MIN_BYTES_THRESHOLD) {
                         activeNetGraceApplied = true

@@ -3249,6 +3249,16 @@ class StreamPlayerControllerTest {
     }
 
     @Test
+    fun backupAddressOnTheSameLineDoesNotShortenTheGrace() {
+        checkRecurringRebuffer(expectedDeadline = 4_500, sameLine = true)
+        checkRecurringRebuffer(expectedDeadline = 4_500, sameLine = true, fallback = StreamFormat.HLS)
+    }
+
+    @Test
+    fun hlsFallbackOnADifferentLineDoesNotShortenTheFlvGrace() =
+        checkRecurringRebuffer(expectedDeadline = 4_500, fallback = StreamFormat.HLS)
+
+    @Test
     fun recurringFlvKeepsRecordingAndInPlaceSpliceDeadlines() {
         checkRecurringRebuffer(expectedDeadline = 4_500, recording = true)
         checkRecurringRebuffer(expectedDeadline = 5_500, splicing = true)
@@ -3257,6 +3267,7 @@ class StreamPlayerControllerTest {
     private fun checkRecurringRebuffer(
         expectedDeadline: Long, firstStallMs: Long = 3_157, playMs: Long = 1_684,
         format: StreamFormat = StreamFormat.FLV, alternate: Boolean = true,
+        sameLine: Boolean = false, fallback: StreamFormat = format,
         recording: Boolean = false, splicing: Boolean = false
     ) = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
@@ -3269,10 +3280,11 @@ class StreamPlayerControllerTest {
         )
         val extension = if (format == StreamFormat.HLS) "m3u8" else "flv"
         val initial = sampleStream(url = "https://first.example/live.$extension", format = format)
-        val second = StreamLine("line2", "线路 2")
+        val second = if (sameLine) initial.currentLine else StreamLine("line2", "线路 2")
+        val backup = if (fallback == StreamFormat.HLS) "https://second.example/live.m3u8" else "https://second.example/live.flv"
         val stream = if (!alternate) initial else initial.copy(
-            lines = initial.lines + second,
-            candidateUrls = listOf(StreamCandidateUrl(second, "https://second.example/live.$extension", format))
+            lines = if (sameLine) initial.lines else initial.lines + second,
+            candidateUrls = listOf(StreamCandidateUrl(second, backup, fallback))
         )
         fun ready() {
             player.emitPlaybackState(Player.STATE_READY)
