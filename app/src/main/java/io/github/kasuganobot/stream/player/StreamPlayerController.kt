@@ -95,6 +95,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.isActive
@@ -348,6 +349,7 @@ class StreamPlayerController internal constructor(
     private var stablePlaybackResetJob: Job? = null
     private var pendingAsyncPlayJob: Job? = null
     private var hlsRenewalJob: Job? = null
+    private var requiresPrepareAfterPause = false
     private var flvCatchUpJob: Job? = null
     private var streamTelemetryJob: Job? = null
     private var sleepTimerJob: Job? = null
@@ -651,7 +653,7 @@ class StreamPlayerController internal constructor(
                 userWantsPlay = true
                 stallWatchdogExhausted = false
                 pausedOrInterruptedSinceMs = -1L
-                val needsResync = pendingResyncAfterAudioFocusGain ||
+                val needsResync = requiresPrepareAfterPause || pendingResyncAfterAudioFocusGain ||
                     pendingResyncAfterNetworkRestore ||
                     (hasEnteredReadyForAttempt && pausedMs >= LIVE_PAUSE_RESYNC_THRESHOLD_MS)
                 if (needsResync) {
@@ -1172,7 +1174,7 @@ class StreamPlayerController internal constructor(
         stallWatchdogExhausted = false
         pausedOrInterruptedSinceMs = -1L
 
-        val needsLiveEdgeResync = pendingResyncAfterAudioFocusGain ||
+        val needsLiveEdgeResync = requiresPrepareAfterPause || pendingResyncAfterAudioFocusGain ||
             pendingResyncAfterNetworkRestore ||
             (hasEnteredReadyForAttempt && pausedMs >= LIVE_PAUSE_RESYNC_THRESHOLD_MS)
         if (needsLiveEdgeResync) {
@@ -1214,11 +1216,14 @@ class StreamPlayerController internal constructor(
         lastErrorWasNetworkRelated = false
         smoothRenderStartedAtMs = -1L
         resetCatchUpPlaybackSpeed(cancelPollJob = true)
-        if (stallRefreshInFlight || liveEdgeResyncInFlight || pendingAsyncPlayJob != null) {
+        // A watchdog refresh leaves the old MediaSource usable until it commits.
+        // Cancelling just its job preserves the FLV loader across a brief pause.
+        cancelStallRefresh()
+        if (liveEdgeResyncInFlight || pendingAsyncPlayJob != null) {
+            requiresPrepareAfterPause = true
             playbackGeneration.incrementAndGet()
             pendingAsyncPlayJob?.cancel()
             pendingAsyncPlayJob = null
-            stallRefresh = null
             liveEdgeResyncInFlight = false
         }
         _isBuffering.value = false
@@ -1231,6 +1236,7 @@ class StreamPlayerController internal constructor(
         }
         _isPlaying.value = false
         syncStreamTelemetryState()
+        _streamTelemetry.value = PlayerStreamTelemetry()
     }
 
     fun togglePlayPause() {
@@ -1513,8 +1519,7 @@ class StreamPlayerController internal constructor(
         cancelStablePlaybackResetTimer()
         resetCatchUpPlaybackSpeed(cancelPollJob = true)
         cancelStallWatchdogJobs()
-        streamTelemetryJob?.cancel()
-        streamTelemetryJob = null
+        resetStreamTelemetryState()
         stallRefresh = null
         liveEdgeResyncInFlight = false
         currentPlaybackState = Player.STATE_IDLE
@@ -2080,6 +2085,7 @@ class StreamPlayerController internal constructor(
 
     private fun prepareCurrentCandidate(baseStream: PlayableStream) {
         val candidate = activeCandidates.getOrNull(activeCandidateIndex) ?: return
+        requiresPrepareAfterPause = false
         val exo = ensurePlayer()
         val wasHlsWithNonUnitSpeed = activeCandidateIsHls && _activePlaybackSpeed.value != 1.0f
         resetCatchUpPlaybackSpeed(cancelPollJob = true)
@@ -2750,10 +2756,11 @@ class StreamPlayerController internal constructor(
                 val streamHasVideo = _videoSize.value.first > 0 || deltaDemuxFrames > 0L
 
                 val mediaBitrateBps: Long
-                val renderedFps: Float
+                // PTS excludes time spent waiting for frames. Keep it for media bitrate,
+                // but use elapsed time for the number of frames actually shown per second.
+                val renderedFps = deltaRenderedFrames * 1_000f / deltaWallMs
                 if (_isHostInForeground.value && !listening && streamHasVideo && deltaRenderedFrames == 0L) {
                     mediaBitrateBps = 0L
-                    renderedFps = 0f
                 } else {
                     val rawRenderedMediaMs = deltaRenderedMediaUs / 1_000L
                     val renderedMediaMs = if (deltaRenderedFrames > 0L && rawRenderedMediaMs < 200L) {
@@ -2761,12 +2768,6 @@ class StreamPlayerController internal constructor(
                     } else {
                         rawRenderedMediaMs
                     }
-                    renderedFps = if (deltaRenderedFrames > 0L && renderedMediaMs > 0L) {
-                        (deltaRenderedFrames * 1_000f) / renderedMediaMs.toFloat()
-                    } else {
-                        0f
-                    }
-
                     mediaBitrateBps = if (!activeCandidateIsHls) {
                         if (deltaDemuxFrames > 0L && deltaDemuxMediaBytes > 0L) {
                             lastFlvAvgBytesPerFrame = deltaDemuxMediaBytes.toDouble() / deltaDemuxFrames.toDouble()
@@ -2796,14 +2797,7 @@ class StreamPlayerController internal constructor(
                     } else {
                         when {
                             deltaHlsMediaDurMs >= 250L -> {
-                                val baseBps = (deltaHlsMediaBytes * 8_000L) / deltaHlsMediaDurMs
-                                val nominalFps = _videoFrameRate.value
-                                if (renderedFps > 0f && nominalFps > 1f) {
-                                    val scale = (renderedFps / nominalFps).coerceIn(0.1f, 1.05f)
-                                    (baseBps.toDouble() * scale.toDouble()).toLong().coerceAtLeast(0L)
-                                } else {
-                                    baseBps.coerceAtLeast(0L)
-                                }
+                                (deltaHlsMediaBytes * 8_000L) / deltaHlsMediaDurMs
                             }
 
                             // A playlist-only refresh is network traffic, never the stream's bitrate.
@@ -3623,12 +3617,17 @@ class StreamPlayerController internal constructor(
         val routes = playbackRoutes?.takeIf { it.generation == sourceGen }
         return SeamlessFlvRenewalDataSource.Factory(
             callFactory = routes?.observe(callFactory) ?: callFactory,
-            onUpstreamActivated = { url, line ->
-                routes?.activate(url, line = line)
-                if (line != _activePlaybackLine.value) controllerScope.launch {
-                    if (!released && routes != null && playbackRoutes === routes && routes.active.line == line) {
-                        _activePlaybackLine.value = line
-                    }
+            onUpstreamActivated = activation@{ requested, resolved, line ->
+                val active = routes?.activate(resolved, line = line) ?: return@activation
+                controllerScope.launch {
+                    if (released || playbackGeneration.get() != playbackGen || playbackRoutes !== routes ||
+                        mediaSourceGeneration.get() != sourceGen || routes.active !== active
+                    ) return@launch
+                    // Redirects belong in diagnostics. Candidate rotation uses the original URL,
+                    // including the distinct backups that can share a line identifier.
+                    val index = matchingCandidateIndex(activeCandidates, requested, line, StreamFormat.FLV)
+                    if (index >= 0) activeCandidateIndex = index
+                    _activePlaybackLine.value = line
                 }
             },
             initialStream = effectiveStream,
@@ -3820,12 +3819,23 @@ class StreamPlayerController internal constructor(
         if (expiresAtSec !in (nowSec + 25L)..(nowSec + 30L * 86_400L)) return
         val delayMs = (expiresAtSec * 1000L - nowMs - 12_000L).coerceAtLeast(15_000L)
         hlsRenewalJob = controllerScope.launch {
-            delay(delayMs)
-            if (released || playbackGeneration.get() != gen || !userWantsPlay) return@launch
-            if (isAudioFocusSuppressed()) {
-                pendingResyncAfterAudioFocusGain = true
-                return@launch
+            // A short pause can straddle the deadline or the response. Keep this one
+            // source-scoped task parked. Stop, replacement and long resumes cancel it.
+            suspend fun canRenew(): Boolean {
+                while (!userWantsPlay) {
+                    _wantsActivePlayback.first { it }
+                    // Let play() decide whether this resume needs a fresh live edge first.
+                    kotlinx.coroutines.yield()
+                }
+                if (!isActive || released || playbackGeneration.get() != gen) return false
+                if (isAudioFocusSuppressed()) {
+                    pendingResyncAfterAudioFocusGain = true
+                    return false
+                }
+                return true
             }
+            delay(delayMs)
+            if (!canRenew()) return@launch
             val result = withContext(ioDispatcher) {
                 runCatchingCancellable { renewer.invoke() }.getOrElse { err ->
                     StreamRenewResult.TransientError(
@@ -3834,17 +3844,14 @@ class StreamPlayerController internal constructor(
                     )
                 }
             }
-            if (released || playbackGeneration.get() != gen || !userWantsPlay) return@launch
-            if (isAudioFocusSuppressed()) {
-                pendingResyncAfterAudioFocusGain = true
-                return@launch
-            }
+            if (!canRenew()) return@launch
             when (result) {
                 is StreamRenewResult.Success -> {
                     if (_currentStream.value?.roomId == stream.roomId) {
+                        val previous = activeCandidates.getOrNull(activeCandidateIndex)
                         _currentStream.value = result.stream
                         activeCandidates = buildOrderedCandidates(result.stream)
-                        activeCandidateIndex = 0
+                        activeCandidateIndex = selectPreservedCandidateIndex(activeCandidates, previous, result.stream)
                         prepareCurrentCandidate(result.stream)
                     }
                 }
@@ -4336,6 +4343,24 @@ class StreamPlayerController internal constructor(
             return builder.build()
         }
 
+        private fun matchingCandidateIndex(
+            candidates: List<StreamCandidateUrl>,
+            requested: String,
+            line: StreamLine,
+            format: StreamFormat
+        ): Int {
+            var first = -1
+            var samePath = -1
+            val base = requested.substringBefore('?')
+            for ((i, candidate) in candidates.withIndex()) {
+                if (candidate.format != format || candidate.line.id != line.id) continue
+                if (candidate.url == requested) return i
+                if (first < 0) first = i
+                if (samePath < 0 && candidate.url.substringBefore('?') == base) samePath = i
+            }
+            return if (samePath >= 0) samePath else first
+        }
+
         internal fun selectPreservedCandidateIndex(
             candidates: List<StreamCandidateUrl>,
             previousCandidate: StreamCandidateUrl?,
@@ -4343,9 +4368,9 @@ class StreamPlayerController internal constructor(
         ): Int {
             if (candidates.size <= 1) return 0
             if (previousCandidate != null) {
-                val sameLineAndFormat = candidates.indexOfFirst {
-                    it.line.id == previousCandidate.line.id && it.format == previousCandidate.format
-                }
+                val sameLineAndFormat = matchingCandidateIndex(
+                    candidates, previousCandidate.url, previousCandidate.line, previousCandidate.format
+                )
                 if (sameLineAndFormat >= 0) return sameLineAndFormat
                 val sameLine = candidates.indexOfFirst { it.line.id == previousCandidate.line.id }
                 if (sameLine >= 0) return sameLine

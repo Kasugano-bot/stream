@@ -608,6 +608,67 @@ class StreamPlayerControllerTest {
     }
 
     @Test
+    fun hlsExpiryDuringPauseWaitsForResumeWithoutDuplicateOrStaleRequests() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        for (phase in listOf("deadline", "response", "long", "replace")) {
+            val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+            val controller = StreamPlayerController(
+                ContextWrapper(null), dummyCallFactory, dispatcher, dispatcher,
+                exoPlayerFactory = { player.proxy }, mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+                clockMs = { testScheduler.currentTime }
+            )
+            val initial = sampleStream(
+                url = "https://example.org/live.m3u8", format = StreamFormat.HLS,
+                expiresAtEpochSec = System.currentTimeMillis() / 1000L + 30L
+            )
+            val renewed = initial.copy(url = "https://example.org/new.m3u8", expiresAtEpochSec = null)
+            val gate = CompletableDeferred<PlayableStream>()
+            var calls = 0
+            try {
+                controller.setAutoRefreshOnStall(false)
+                controller.playStream(initial, onRenewStream = { calls++; gate.await() })
+                player.emitPlaybackState(Player.STATE_READY)
+                player.emitIsPlaying(true)
+                advanceTimeBy(if (phase == "response") 19_000L else 16_000L)
+                controller.setPlaybackFromMediaControl(false)
+                gate.complete(renewed)
+                advanceTimeBy(if (phase == "long") 6_000L else 3_000L)
+                runCurrent()
+                assertEquals(phase, if (phase == "response") 1 else 0, calls)
+                assertEquals(phase, initial, controller.currentStream.value)
+                assertEquals(phase, 1, player.prepareCount)
+                if (phase == "replace") {
+                    val other = sampleStream(roomId = "other")
+                    controller.playStream(other)
+                    runCurrent()
+                    assertEquals(0, calls)
+                    assertEquals(other, controller.currentStream.value)
+                } else {
+                    controller.setPlaybackFromMediaControl(true)
+                    runCurrent()
+                    assertEquals(phase, 1, calls)
+                    assertEquals(phase, 2, player.prepareCount)
+                    assertEquals(phase, renewed, controller.currentStream.value)
+                }
+            } finally {
+                controller.release()
+            }
+        }
+    }
+
+    @Test
+    fun renewedCandidatePrefersTheSameBackupEvenWhenMultipleUrlsShareALine() {
+        val line = StreamLine("same", "同线路")
+        val previous = StreamCandidateUrl(line, "https://example.org/b.flv?s=old", StreamFormat.FLV)
+        val options = listOf(
+            previous.copy(url = "https://example.org/a.flv?s=new"),
+            previous.copy(url = "https://example.org/b.flv?s=new")
+        )
+        assertEquals(1, StreamPlayerController.selectPreservedCandidateIndex(options, previous, sampleStream()))
+        assertEquals(2, StreamPlayerController.selectPreservedCandidateIndex(options + previous, previous, sampleStream()))
+    }
+
+    @Test
     fun `stop cancels proactive HLS renewal and detaches bound TextureView cleanly`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val createdPlayers = ArrayList<FakeExoPlayerHandle>()
@@ -628,7 +689,7 @@ class StreamPlayerControllerTest {
         val hlsInitial = sampleStream(
             url = "https://example.com/live/playlist.m3u8",
             format = StreamFormat.HLS,
-            expiresAtEpochSec = (System.currentTimeMillis() / 1000L) + 10L
+            expiresAtEpochSec = (System.currentTimeMillis() / 1000L) + 30L
         )
         val hlsRenewed = sampleStream(
             url = "https://example.com/live/playlist_fresh.m3u8",
@@ -636,10 +697,13 @@ class StreamPlayerControllerTest {
             expiresAtEpochSec = (System.currentTimeMillis() / 1000L) + 300L
         )
         val hlsGate = CompletableDeferred<PlayableStream?>()
+        var entered = false
+        controller.setAutoRefreshOnStall(false)
 
         controller.playStream(
             stream = hlsInitial,
             onRenewStream = {
+                entered = true
                 runCatching { hlsGate.await() }.getOrDefault(hlsRenewed)
             }
         )
@@ -647,9 +711,10 @@ class StreamPlayerControllerTest {
         val playerHandle = createdPlayers.single()
         assertSame(textureView, playerHandle.boundTextureView)
 
-        // Advance 15s minimum HLS proactive renewal delay so renewal coroutine enters onRenewStream
-        advanceTimeBy(15_500L)
+        // An expiry 30s away passes the scheduling threshold. The 12s lead is due by 18s.
+        advanceTimeBy(19_000L)
         runCurrent()
+        assertTrue(entered)
 
         // Stop before HLS renewal returns
         controller.stop()
@@ -2747,6 +2812,18 @@ class StreamPlayerControllerTest {
             // avgBytesPerFrame = 20,000 * 60.0 fps * 8 = 9,600,000 bps (unaffected by 7.5s CDN burst!)
             assertEquals(9_600_000L, fiveSecSample.mediaBitrateBps)
 
+            // A one-second freeze still leaves 60 frames per media second, but only
+            // 48 per elapsed second. Encoded bitrate should not decrease with it.
+            controller.recordSimulatedFlvDemuxForTest(mediaBytes = 4_800_000L, videoFrames = 240L, mediaDurationMs = 4_000L)
+            repeat(240) {
+                controller.onVideoFrameRendered(presentationTimeUs = ptsUs)
+                ptsUs += 16_667L
+            }
+            advanceTimeBy(5_000L)
+            runCurrent()
+            assertEquals(48f, controller.streamTelemetry.value.renderedFps, 0.01f)
+            assertEquals(9_600_000L, controller.streamTelemetry.value.mediaBitrateBps)
+
             // 3. Picture freeze in foreground: 0 frames rendered over next 5s -> mediaBitrateBps drops to 0L & renderedFps to 0f!
             controller.recordSimulatedNetworkBytesForTest(500_000L) // socket still trickling 100 KB/s
             advanceTimeBy(5_000L)
@@ -2757,7 +2834,7 @@ class StreamPlayerControllerTest {
             assertEquals(0L, frozenSample.mediaBitrateBps)
             assertEquals(0f, frozenSample.renderedFps, 0.001f)
 
-            // 4. Switch to HLS stream -> immediately resets telemetry, then computes HLS segment bitrate & frame-drop scaling!
+            // 4. HLS bitrate comes from the media segment duration.
             controller.playStream(sampleStream(url = "https://d1.bilivideo.com/live/6.m3u8", format = StreamFormat.HLS))
             assertEquals("playStream must reset streamTelemetry immediately", PlayerStreamTelemetry(), controller.streamTelemetry.value)
             player.emitVideoSize(1920, 1080)
@@ -2780,6 +2857,19 @@ class StreamPlayerControllerTest {
             assertTrue(hlsSample.hasSample)
             assertEquals(1_700_000L, hlsSample.networkBytesPerSec)
             assertTrue("HLS bitrate should be ~10 Mbps, got ${hlsSample.mediaBitrateBps}", hlsSample.mediaBitrateBps in 9_900_000L..10_500_000L)
+
+            emitHlsMediaLoadCompleted(controller.hlsLoadListener()!!, bytesLoaded = 2_500_000L, mediaStartTimeMs = 2_000L, mediaEndTimeMs = 4_000L)
+            repeat(150) {
+                controller.onVideoFrameRendered(presentationTimeUs = hlsPtsUs)
+                hlsPtsUs += 16_667L
+            }
+            advanceTimeBy(5_000L)
+            runCurrent()
+            assertEquals(30f, controller.streamTelemetry.value.renderedFps, 0.01f)
+            assertEquals(10_000_000L, controller.streamTelemetry.value.mediaBitrateBps)
+            controller.stopPlayback()
+            assertEquals(PlayerStreamTelemetry(), controller.streamTelemetry.value)
+            assertEquals(0L, controller.streamTotals(testScheduler.currentTime).networkBytes)
 
             // 5. stop() synchronously resets streamTelemetry to PlayerStreamTelemetry()
             controller.stop()

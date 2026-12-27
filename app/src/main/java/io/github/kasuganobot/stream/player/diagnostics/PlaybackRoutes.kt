@@ -65,8 +65,8 @@ internal class PlaybackRoutes(val generation: Long, url: String, val isHls: Bool
         playlist: Boolean = false,
         line: StreamLine = active.line,
         spec: DataSpec? = null
-    ) {
-        if (url.isBlank()) return
+    ): Active? {
+        if (url.isBlank()) return null
         var index = if (spec == null) recent.indexOfFirst { it.endpoint.url == url && it.request == null }
             else recent.indexOfLast { it.request?.get() === spec && it.endpoint.url == url }
         if (index == -1 && spec != null) {
@@ -84,5 +84,6 @@ internal class PlaybackRoutes(val generation: Long, url: String, val isHls: Bool
         } else {
             active.copy(playback = endpoint, line = line)
         }
+        return active
     }
 }

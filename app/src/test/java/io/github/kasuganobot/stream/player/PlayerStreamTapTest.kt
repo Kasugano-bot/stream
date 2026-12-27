@@ -22,6 +22,7 @@ import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.PlayableStream
 import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.StreamLine
+import io.github.kasuganobot.stream.core.model.StreamCandidateUrl
 import io.github.kasuganobot.stream.core.network.PlaybackEndpoint
 import io.github.kasuganobot.stream.player.diagnostics.PlaybackRoutes
 import io.github.kasuganobot.stream.core.model.StreamQuality
@@ -1139,6 +1140,110 @@ class PlayerStreamTapTest {
             url = url,
             format = format
         )
+    }
+
+    @Test
+    fun flvFailoverUsesTheRequestedBackupForLongResumeAndTheNextStall() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val player = FakeTapExoPlayer()
+        val prepared = mutableListOf<String>()
+        val first = buildPlayableStream(url = "https://example.org/a.flv")
+        val b = StreamCandidateUrl(StreamLine("b", "B"), "https://example.org/b.flv", StreamFormat.FLV)
+        val c = StreamCandidateUrl(StreamLine("c", "C"), "https://example.org/c.flv", StreamFormat.FLV)
+        val stream = first.copy(lines = first.lines + b.line + c.line, candidateUrls = listOf(b, c))
+        val requests = mutableListOf<String>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            requests += request.url.toString()
+            Response.Builder().protocol(Protocol.HTTP_1_1)
+                .request(request.newBuilder().url("https://cdn.example.org/redirected.flv").build())
+                .code(if (request.url.toString() == first.url) 503 else 200)
+                .message("test").body(flvHeader().toResponseBody()).build()
+        }.build()
+        val controller = StreamPlayerController(
+            ContextWrapper(null), client, dispatcher, dispatcher,
+            exoPlayerFactory = { player.proxy },
+            mediaSourceBuilder = { _, candidate -> prepared += candidate.url; fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+        fun open() = controller.buildFlvDataSourceFactory(
+            stream, StreamCandidateUrl(first.currentLine, first.url, StreamFormat.FLV),
+            controller.currentPlaybackGeneration, controller.currentMediaSourceGeneration
+        ).createDataSource().apply { open(buildTestDataSpec(first.url)) }
+        try {
+            controller.playStream(stream)
+            open().close()
+            runCurrent()
+            assertEquals(listOf(first.url, b.url), requests)
+            assertEquals(b.line, controller.activePlaybackLine.value)
+            player.emitState(Player.STATE_READY)
+            controller.pause()
+            advanceTimeBy(5_000)
+            controller.play()
+            runCurrent()
+            assertEquals(listOf(first.url, b.url), prepared)
+            player.emitState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            player.emitState(Player.STATE_BUFFERING)
+            advanceTimeBy(2_010)
+            runCurrent()
+            assertEquals(listOf(first.url, b.url, c.url), prepared)
+
+            // An activation queued on the previous source cannot replace a new room's line.
+            controller.playStream(stream)
+            open().close()
+            val next = buildPlayableStream(roomId = "2", realRoomId = "2", lineId = "next")
+            controller.playStream(next)
+            runCurrent()
+            assertEquals(next.currentLine, controller.activePlaybackLine.value)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
+    fun mediaPauseDuringWatchdogRefreshKeepsTheOpenFlvReadable() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val player = FakeTapExoPlayer()
+        val stream = buildPlayableStream()
+        val payload = flvHeader() + makeScriptTag() + makeAvcFrameTag(20L, keyframe = true)
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            Response.Builder().protocol(Protocol.HTTP_1_1).request(chain.request())
+                .code(200).message("OK").body(payload.toResponseBody()).build()
+        }.build()
+        val controller = StreamPlayerController(
+            ContextWrapper(null), client, dispatcher, dispatcher,
+            exoPlayerFactory = { player.proxy }, mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+        val renewal = kotlinx.coroutines.CompletableDeferred<PlayableStream>()
+        var calls = 0
+        controller.playStream(stream, onRenewStream = { calls++; renewal.await() })
+        val generation = controller.currentPlaybackGeneration
+        val source = controller.buildFlvDataSourceFactory(
+            stream, StreamCandidateUrl(stream.currentLine, stream.url, StreamFormat.FLV),
+            generation, controller.currentMediaSourceGeneration
+        ).createDataSource()
+        try {
+            source.open(buildTestDataSpec(stream.url))
+            player.emitState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            player.emitState(Player.STATE_BUFFERING)
+            advanceTimeBy(2_010)
+            runCurrent()
+            assertEquals(1, calls)
+            controller.setPlaybackFromMediaControl(false)
+            advanceTimeBy(1_000)
+            controller.setPlaybackFromMediaControl(true)
+            renewal.complete(stream.copy(url = "https://example.org/late.flv"))
+            runCurrent()
+            assertEquals(generation, controller.currentPlaybackGeneration)
+            assertEquals(stream, controller.currentStream.value)
+            assertTrue(source.read(ByteArray(8), 0, 8) > 0)
+        } finally {
+            source.close()
+            controller.release()
+        }
     }
 
     @Test

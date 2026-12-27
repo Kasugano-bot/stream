@@ -91,7 +91,7 @@ class SeamlessFlvRenewalDataSource(
     private val onFlvHeaderEmitted: FlvHeaderTapCallback? = null,
     private val onFlvTagEmitted: FlvTagTapCallback? = null,
     private val sourceJob: Job? = null,
-    private val onUpstreamActivated: ((String, StreamLine) -> Unit)? = null
+    private val onUpstreamActivated: ((requested: String, resolved: String, line: StreamLine) -> Unit)? = null
 ) : BaseDataSource(/* isNetwork = */ true) {
 
     class Factory(
@@ -110,7 +110,7 @@ class SeamlessFlvRenewalDataSource(
         private val onSplicerReady: FlvSplicerReadyCallback? = null,
         private val onFlvHeaderEmitted: FlvHeaderTapCallback? = null,
         private val onFlvTagEmitted: FlvTagTapCallback? = null,
-        private val onUpstreamActivated: ((String, StreamLine) -> Unit)? = null
+        private val onUpstreamActivated: ((requested: String, resolved: String, line: StreamLine) -> Unit)? = null
     ) : DataSource.Factory {
         // ExoPlayer may only call DataSource.close() after its blocked loader returns.
         // Interrupt just this media source's open, read and prefetch from the owner.
@@ -547,9 +547,11 @@ class SeamlessFlvRenewalDataSource(
     private fun notifyActivation(opened: OpenedUpstream) {
         val notify = onUpstreamActivated ?: return
         val requested = opened.candidates[opened.candidateIndex].url
-        val line = opened.stream.candidateUrls.firstOrNull { it.url.trim() == requested }?.line
-            ?: opened.stream.currentLine
-        notify(opened.response.request.url.toString(), line)
+        val line = if (opened.stream.url.trim() == requested) opened.stream.currentLine else {
+            opened.stream.candidateUrls.firstOrNull { it.url.trim() == requested }?.line
+                ?: opened.stream.currentLine
+        }
+        notify(requested, opened.response.request.url.toString(), line)
     }
 
     private fun switchToContinuation(
