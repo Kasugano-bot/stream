@@ -1247,6 +1247,15 @@ class LocalCiScriptTest {
         assertTrue(env.gradlewLog.readText().contains("-PpureStreamRequireReleaseSigning=true"))
         assertTrue(env.gradlewLog.readText().contains("-PappVersionCode=155"))
 
+        File(env.repoDir, "release key.jks").writeText("placeholder")
+        for (property in listOf("storeFile release key.jks", "storeFile=release\\ key.jks")) {
+            File(env.repoDir, "keystore.properties").writeText(property + "\n")
+            env.gradlewLog.writeText("")
+            val requested = build("v1.0.0")
+            assertEquals(requested.output, 0, requested.exitCode)
+            assertTrue(env.gradlewLog.readText().contains("-PpureStreamRequireReleaseSigning=true"))
+        }
+
         val apk = File(env.repoDir, "dist/PureStream-v1.0.0-universal-release.apk")
         val sha = File(apk.absolutePath + ".sha256")
         apk.writeText("previous apk")

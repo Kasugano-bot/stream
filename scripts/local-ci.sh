@@ -67,20 +67,6 @@ read_default_version_name() {
   sed -n 's/.*versionName *= *.*?: *"\([^"]*\)".*/\1/p' "$PROJECT_ROOT/app/build.gradle.kts" | head -n 1
 }
 
-configured_keystore_path() {
-  if [[ -n "${KEYSTORE_PATH:-}" ]]; then
-    printf '%s' "$KEYSTORE_PATH"
-    return
-  fi
-  if [[ -f "$PROJECT_ROOT/keystore.properties" ]]; then
-    awk '/^[[:space:]]*storeFile[[:space:]]*[:=]/ {
-      sub(/^[[:space:]]*storeFile[[:space:]]*[:=][[:space:]]*/, "")
-      sub(/\r$/, "")
-      path=$0
-    } END { printf "%s", path }' "$PROJECT_ROOT/keystore.properties"
-  fi
-}
-
 has_formal_release_keystore() {
   [[ "$FORMAL_SIGNING" == true ]]
 }
@@ -4488,13 +4474,19 @@ if [[ "$CMD" == "build" || "$CMD" == "ci" || "$CMD" == "release" ]]; then
     exit 1
   fi
   GRADLE_VER_ARGS+=("-PappVersionCode=${EXPECTED_VERSION_CODE}")
-  STORE_PATH="$(configured_keystore_path)"
-  if [[ -n "$STORE_PATH" ]]; then
+  # Gradle owns Java Properties decoding (escaped spaces, separators and continuations).
+  # The presence of a configuration requests formal signing, even when it is malformed.
+  STORE_PATH="${KEYSTORE_PATH:-}"
+  if [[ "$STORE_PATH" =~ [^[:space:]] ]]; then
     if [[ ! -f "$STORE_PATH" && ( "$STORE_PATH" == /* || ! -f "$PROJECT_ROOT/app/$STORE_PATH" ) ]]; then
       echo "错误：指定的签名文件不存在，已停止构建" >&2
       exit 1
     fi
     FORMAL_SIGNING=true
+  elif [[ -f "$PROJECT_ROOT/keystore.properties" ]]; then
+    FORMAL_SIGNING=true
+  fi
+  if [[ "$FORMAL_SIGNING" == true ]]; then
     GRADLE_VER_ARGS+=("-PpureStreamRequireReleaseSigning=true")
   fi
 fi
