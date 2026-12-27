@@ -11,7 +11,7 @@
   <img alt="Kotlin 2.5" src="https://img.shields.io/badge/Kotlin-2.5.0-7F52FF?logo=kotlin&logoColor=white" />
   <img alt="Compose M3 Expressive" src="https://img.shields.io/badge/Material_3_Expressive-1.5.0-0061A4?logo=jetpackcompose&logoColor=white" />
   <img alt="Media3 1.11.1" src="https://img.shields.io/badge/Media3-1.11.1-FF6F00" />
-  <img alt="APK Size 约 9.9 MiB" src="https://img.shields.io/badge/Release_APK-~9.9_MiB-00BFA5" />
+  <img alt="APK Size 约 10 MiB" src="https://img.shields.io/badge/Release_APK-~10_MiB-00BFA5" />
   <img alt="16KB Page Size" src="https://img.shields.io/badge/Page_Size-16_KB_Compliant-6200EA" />
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-blue.svg" /></a>
 </p>
@@ -22,7 +22,7 @@
 
 **PureStream (`流光直播`)** 是一款专为现代 Android 设备设计的开源多平台直播聚合播放器。项目直接面向最新的 **Android 17 (API 37.2)** 与 **Jetpack Compose Material 3 Expressive (`1.5.0`)** 规范构建，在 **零广告、零后台追踪、零臃肿原生依赖** 的前提下，将 **哔哩哔哩、虎牙直播、斗鱼直播、抖音直播、快手直播、Twitch、Kick** 海内外七大主流直播平台的实时看播、120Hz 满帧精灵弹幕、多线路无感切换、长时不断流续期与无损直播录像融于一体。
 
-七个平台共用一套原生播放器。正式 APK 约 **9.9 MiB**，其中约 **2.95 MiB** 用于离线查询播放连接的 IPv4 和 IPv6 属地与运营商。查询在设备上完成。
+七个平台共用一套原生播放器。正式 APK 约 **10 MiB**，其中约 **2.95 MiB** 用于离线查询播放连接的 IPv4 和 IPv6 属地与运营商。查询在设备上完成。
 
 > 深入阅读底层协议与多媒体管线设计请参阅：[**架构设计与 2026 协议工程白皮书 (`docs/ARCHITECTURE.md`)**](docs/ARCHITECTURE.md) ｜ 版本演进记录请参阅：[**更新日志 (`CHANGELOG.md`)**](CHANGELOG.md)。
 
@@ -51,7 +51,7 @@
 
 - **Android 17 (API 37.2) & Material 3 Expressive 1.5.0 视觉体系**
   采用 `MotionScheme.expressive()` 物理弹性过渡曲线、Android 12–17 动态壁纸取色（Dynamic Color）与 `#000000` **纯黑省电 (AMOLED)** 模式。基于 `NavigationSuiteScaffold` 自适应手机底栏（`< 680.dp`）与平板/折叠屏侧边导航双栏布局（`>= 680.dp`），支持卡片共享元素过渡（`SharedTransitionLayout`）、预测性返回手势（Predictive Back）以及无缝缩放 **自动画中画 (Auto-PiP)**。
-- **约 9.9 MiB 的 R8 安装包**
+- **约 10 MiB 的 R8 安装包**
   彻底摒弃嵌入式 JavaScript 引擎（QuickJS / V8）、重型 Protobuf 运行库与数十 MB 的第三方播放器 SDK，全套签名与二进制协议栈均由纯 Kotlin 编写，启动迅速、内存占用极低。
 - **16 KB 内存页大小 & 120Hz LTPO 高刷原生支持**
   支持 **16 KB 内存页**和 **120 / 144 / 165 Hz 高刷**。开启高刷后，竖屏、全屏或小窗静看普通帧率视频时会尝试回落至 60 Hz。触摸、滚动弹幕和高帧率视频优先高刷，实际刷新率由设备决定。

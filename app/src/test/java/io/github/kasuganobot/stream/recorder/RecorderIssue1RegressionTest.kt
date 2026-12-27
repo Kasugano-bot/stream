@@ -4005,6 +4005,67 @@ class RecorderIssue1RegressionTest {
     }
 
     @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun incompatibleFmp4DuringPlaybackOrFinalDrainKeepsTheFirstSegmentExactlyOnce() = runTest {
+        for (stopFirst in listOf(false, true)) {
+            val (room, stream) = sampleHlsRoomAndStream("https://cdn.example/live.m3u8")
+            val scope = HlsStreamTapHub.buildTapSourceScopeKey(1, stream.url)
+            val initUrl = "https://cdn.example/init.mp4"
+            val initKey = HlsStreamTapHub.buildScopedInitMapCacheKey(scope, 1, initUrl)
+            lateinit var tap: HlsStreamTapListener
+            val provider = object : LiveStreamTapProvider {
+                override fun isActivelyStreamingForTap(room: LiveRoom, stream: PlayableStream) = true
+                override fun attachFlvTap(room: LiveRoom, stream: PlayableStream, listener: FlvStreamTapListener) = null
+                override fun attachHlsTap(
+                    room: LiveRoom, stream: PlayableStream, listener: HlsStreamTapListener
+                ): HlsTapAttachment {
+                    tap = listener
+                    return HlsTapAttachment(SimpleSubscription {}, HlsTapBootstrap(
+                        1, true, true, false, initKey, initUrl, null, Fmp4Samples.init,
+                        sourceScopeKey = scope, sourceScopeRevision = 1
+                    ))
+                }
+            }
+            fun send(seq: Long, bytes: ByteArray) = tap.onMediaSegment(HlsTappedSegment(
+                sourceGeneration = 1, url = "https://cdn.example/seg$seq.m4s",
+                sequenceNumber = seq, byteRange = null, partIndex = null, usesFmp4InitMap = true,
+                initMapCacheKey = initKey, initMapUrl = initUrl, initMapByteRange = null, durationSec = 1.0,
+                chunks = listOf(bytes), chunkLengths = intArrayOf(bytes.size), totalBytes = bytes.size,
+                sourceScopeKey = scope, sourceScopeRevision = 1
+            ))
+            var file: File? = null
+            var callbacks = 0
+            val recorder = LiveStreamRecorder(
+                callFactory = fakeCallFactory { error("No independent connection needed") },
+                sinkFactory = createTempSinkFactory { file = it },
+                tapProvider = provider,
+                recorderDispatcher = StandardTestDispatcher(testScheduler),
+                onSaved = { callbacks++ }
+            )
+            try {
+                recorder.startRecording(room, stream)
+                send(10, Fmp4Samples.group(900_000, 480_000))
+                runCurrent()
+                val expected = Fmp4Samples.init + Fmp4Samples.group(0, 0)
+                assertEquals(expected.size.toLong(), recorder.activeBytesWritten)
+                send(11, Fmp4Samples.group(0, 0))
+                send(12, Fmp4Samples.group(1_080_000, 576_000))
+                if (stopFirst) recorder.prepareStop()
+                runCurrent()
+                val saved = recorder.state.value as RecordingState.Saved
+                assertTrue(saved.item.isPartial && saved.isPartial)
+                assertTrue(saved.warning.orEmpty().contains("时间格式"))
+                assertEquals(1, callbacks)
+                assertArrayEquals(expected, checkNotNull(file).readBytes())
+            } finally {
+                recorder.prepareStop()
+                runCurrent()
+                recorder.release()
+            }
+        }
+    }
+
+    @Test
     fun restartedHlsPlayerSkipsTwoReplayedStandaloneSegmentsAfterRenumberingAndCountsOnlyFreshMedia() {
         verifyHlsHandoff(1, "BCDD", "ABCDD")
     }

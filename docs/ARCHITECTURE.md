@@ -6,7 +6,7 @@
 
 ## 1. 总体分层与模块化架构
 
-PureStream 面向 **Android 17 (API 37.2)** 原生构建，采用 **纯 Kotlin + Jetpack Compose (Material 3 Expressive 1.5.0) + Media3 (1.11.1) + OkHttp (5.5.1)** 单模块清晰分包（Clean Package Boundaries）架构。全工程摒弃反射式依赖注入框架、笨重的嵌入式 JS 引擎（QuickJS / V8）、重型 Protobuf 运行库与 FFmpeg 原生动态库，将 WebView 登录严格隔离于按需即焚的独立 `:login` 进程，使开启 R8 资源压缩与代码混淆后的七平台 V3 签名 Release APK 体积控制在 **约 9.9 MiB**（含离线 IP 数据），并原生满足 Android 17 **16 KB 内存页对齐 (`useLegacyPackaging = false`)** 规范。
+PureStream 面向 **Android 17 (API 37.2)** 原生构建，采用 **纯 Kotlin + Jetpack Compose (Material 3 Expressive 1.5.0) + Media3 (1.11.1) + OkHttp (5.5.1)** 单模块清晰分包（Clean Package Boundaries）架构。全工程摒弃反射式依赖注入框架、笨重的嵌入式 JS 引擎（QuickJS / V8）、重型 Protobuf 运行库与 FFmpeg 原生动态库，将 WebView 登录严格隔离于按需即焚的独立 `:login` 进程，使开启 R8 资源压缩与代码混淆后的七平台 V3 签名 Release APK 体积控制在 **约 10 MiB**（含离线 IP 数据），并原生满足 Android 17 **16 KB 内存页对齐 (`useLegacyPackaging = false`)** 规范。
 
 ```mermaid
 flowchart TD

@@ -1,5 +1,10 @@
 package io.github.kasuganobot.stream.recorder
 
+import io.github.kasuganobot.stream.recorder.Fmp4Samples.box
+import io.github.kasuganobot.stream.recorder.Fmp4Samples.group
+import io.github.kasuganobot.stream.recorder.Fmp4Samples.init
+import io.github.kasuganobot.stream.recorder.Fmp4Samples.runBox
+import io.github.kasuganobot.stream.recorder.Fmp4Samples.words
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -12,11 +17,11 @@ import java.io.IOException
 import java.io.OutputStream
 import java.nio.ByteBuffer
 
-class Fmp4RecordingTimelineTest {
-    private fun words(vararg values: Int): ByteArray =
+internal object Fmp4Samples {
+    fun words(vararg values: Int): ByteArray =
         ByteBuffer.allocate(values.size * 4).apply { values.forEach { putInt(it) } }.array()
 
-    private fun box(type: String, bytes: ByteArray) = words(8 + bytes.size) + type.toByteArray() + bytes
+    fun box(type: String, bytes: ByteArray) = words(8 + bytes.size) + type.toByteArray() + bytes
 
     private fun track(id: Int, scale: Int, kind: String, wide: Boolean): ByteArray {
         val dates = if (wide) words(1 shl 24, 0, 0, 0, 0) else words(0, 0, 0)
@@ -24,10 +29,10 @@ class Fmp4RecordingTimelineTest {
         return box("trak", box("tkhd", dates + words(id, 0)) + box("mdia", mdia))
     }
 
-    private val init = box("ftyp", "iso6".toByteArray()) +
+    val init = box("ftyp", "iso6".toByteArray()) +
         box("moov", track(1, 90_000, "vide", false) + track(2, 48_000, "soun", true))
 
-    private fun runBox(
+    fun runBox(
         id: Int, time: Long, key: Boolean, wide: Boolean,
         free: Boolean = false, explicitSync: Boolean = true, relative: Boolean = true
     ): ByteArray {
@@ -39,7 +44,7 @@ class Fmp4RecordingTimelineTest {
         return box(if (free) "free" else "traf", tfhd + tfdt + trun)
     }
 
-    private fun group(
+    fun group(
         video: Long, audio: Long, key: Boolean = true, wide: Boolean = true,
         hide: Boolean = false, explicitSync: Boolean = true, relative: Boolean = true
     ): ByteArray {
@@ -47,7 +52,9 @@ class Fmp4RecordingTimelineTest {
         val a = runBox(2, audio, true, wide)
         return box("moof", v + a) + box("mdat", ByteArray(403) { (it % 251).toByte() })
     }
+}
 
+class Fmp4RecordingTimelineTest {
     private fun rewrite(timeline: Fmp4RecordingTimeline, data: ByteArray, size: Int, first: Boolean): ByteArray {
         val pieces = data.toList().chunked(size).map { it.toByteArray() }
         val lengths = IntArray(pieces.size) { pieces[it].size }
