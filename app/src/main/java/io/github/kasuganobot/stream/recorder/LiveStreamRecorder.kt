@@ -827,6 +827,7 @@ class LiveStreamRecorder private constructor(
                 }
             }
         } finally {
+            session.sharedFlvDurationMs = muxer.outputDurationMs
             try {
                 stopStandaloneBridge()
             } catch (t: Throwable) {
@@ -4958,7 +4959,9 @@ class LiveStreamRecorder private constructor(
             val counting = session.countingStream
             val committedMedia = session.committedMediaBytes.get()
             var finalizeError: Throwable? = session.sinkWriteError
-            val durationSec = ((recorderMonotonicMs() - session.startedMonoMs) / 1_000L).coerceAtLeast(1L)
+            // The wall clock includes waiting for a keyframe and any gaps removed on handover.
+            val durationMs = session.sharedFlvDurationMs ?: (recorderMonotonicMs() - session.startedMonoMs)
+            val durationSec = (durationMs / 1_000L).coerceAtLeast(1L)
 
             if (sink != null && committedMedia > 0L && finalizeError == null) {
                 try {
@@ -5258,6 +5261,7 @@ class LiveStreamRecorder private constructor(
         var currentFileName: String = initialFileName
         val bytesWritten = AtomicLong(0L)
         val committedMediaBytes = AtomicLong(0L)
+        @Volatile var sharedFlvDurationMs: Long? = null
         val unrecoverableGapCount = AtomicLong(0L)
         private val recoverableGapLock = Any()
         private val pendingRecoverableGaps = LinkedHashMap<String, String>()

@@ -63,6 +63,9 @@ internal class FlvRecordingMuxer(
     private var gateAudioTagCount: Int = 0
     private var gateFirstAudioTs: Long = -1L
 
+    val outputDurationMs: Long
+        get() = maxOf(0L, lastOutVideoTs, lastOutAudioTs)
+
     var emittedMediaTagCount: Long = 0L
         private set
 
@@ -156,7 +159,7 @@ internal class FlvRecordingMuxer(
             emitInitialHeaderAndBootstrapTags(firstRawTs = timestampMs, firstTagType = type, out = out)
         } else if (waitingKeyframe) {
             if (!generationEpochCalibrated && videoKey &&
-                timestampMs in (prevGenerationLastRawVideoTs - OVERLAP_WINDOW_MS)..prevGenerationLastRawVideoTs &&
+                timestampMs <= prevGenerationLastRawVideoTs &&
                 (sourceGeneration == lastKeyGeneration || timestampMs > RESET_TO_ZERO_MAX_RAW_TS_MS) &&
                 videoSeqHeaderTagRaw?.let { payloadMatches(it, emittedVideoSeqPayload) } != false
             ) {
@@ -167,7 +170,8 @@ internal class FlvRecordingMuxer(
                         // stopped at different times, so trim each one up to its own last tag.
                         skipVideoThrough = prevGenerationLastRawVideoTs
                         skipAudioThrough = prevGenerationLastRawAudioTs
-                        generationEpochCalibrated = true
+                        // The first genuinely new packet might still be seconds past the
+                        // old tail. Defer the gap check until that packet actually arrives.
                         waitingKeyframe = false
                         return
                     }
@@ -177,8 +181,13 @@ internal class FlvRecordingMuxer(
             if (!tryUngateContinuation(type, timestampMs, isKeyframe)) return
         }
 
-        if (type == FlvConstants.TAG_VIDEO) {
-            if (timestampMs <= skipVideoThrough) return
+        val video = type == FlvConstants.TAG_VIDEO
+        val skipThrough = if (video) skipVideoThrough else skipAudioThrough
+        if (timestampMs <= skipThrough) return
+        if (!generationEpochCalibrated) {
+            calibrateContinuationEpochIfNeeded(timestampMs, skipThrough, confirmedReplay = true)
+        }
+        if (video) {
             skipVideoThrough = -1L
             if (isKeyframe) {
                 if (videoSeqHeaderTagRaw?.let { payloadMatches(it, emittedVideoSeqPayload) } == false) {
@@ -188,7 +197,6 @@ internal class FlvRecordingMuxer(
                 lastKeyGeneration = sourceGeneration
             }
         } else {
-            if (timestampMs <= skipAudioThrough) return
             skipAudioThrough = -1L
         }
 
@@ -210,11 +218,9 @@ internal class FlvRecordingMuxer(
         }
         if (sourceGeneration == activeSourceGeneration) {
             if (!bootstrapReceived || !headerEmitted) return
-        } else if (sourceGeneration >= 0 && activeSourceGeneration >= 0) {
-            // Positive generations are distinct player sources. The recorder uses negative
-            // generations when it temporarily owns the connection while playback is stopped.
-            keyframes.clear()
         }
+        // A quick stop/play can reopen the same stream before an independent pull starts.
+        // Keep fingerprints across attachment IDs. Clock rebases and codec changes clear them.
         skipVideoThrough = -1L
         skipAudioThrough = -1L
 
@@ -263,7 +269,8 @@ internal class FlvRecordingMuxer(
             if (!isKeyframe) return false
             val prevRaw = prevGenerationLastRawVideoTs
             if (!generationEpochCalibrated &&
-                prevRaw > RESET_TO_ZERO_MAX_RAW_TS_MS &&
+                prevRaw > RESET_TO_ZERO_MAX_RAW_TS_MS && timestampMs > RESET_TO_ZERO_MAX_RAW_TS_MS &&
+                videoSeqHeaderTagRaw?.let { payloadMatches(it, emittedVideoSeqPayload) } != false &&
                 skippedOverlapKeyframes < 1 &&
                 timestampMs in (prevRaw - OVERLAP_WINDOW_MS)..prevRaw
             ) {
@@ -289,16 +296,22 @@ internal class FlvRecordingMuxer(
         return true
     }
 
-    private fun calibrateContinuationEpochIfNeeded(rawTs: Long, prevRawTs: Long) {
+    private fun calibrateContinuationEpochIfNeeded(
+        rawTs: Long,
+        prevRawTs: Long,
+        confirmedReplay: Boolean = false
+    ) {
         if (generationEpochCalibrated) return
         val maxLastOut = maxOf(lastOutVideoTs, lastOutAudioTs).coerceAtLeast(0L)
         val projectedTs = rawTs + epochOffsetMs
         val step = projectedTs - maxLastOut
-        val sameClock = prevRawTs >= 0L && rawTs > prevRawTs &&
-            rawTs - prevRawTs <= CONTINUOUS_AHEAD_WINDOW_MS
+        // Fresh audio can precede the previous video DTS by a few milliseconds. Keep their
+        // relative timing after an exact replay match, even when the audio arrives first.
+        val sameClock = confirmedReplay || (prevRawTs >= 0L && rawTs > prevRawTs &&
+            rawTs - prevRawTs <= CONTINUOUS_AHEAD_WINDOW_MS)
         // An interruption can put the next key several seconds ahead. Preserve short timing
         // variations, but never write the entire disconnected interval as a frozen frame.
-        if (!sameClock || step <= 0L || step > MAX_HANDOVER_STEP_MS) {
+        if (!sameClock || (!confirmedReplay && step <= 0L) || step > MAX_HANDOVER_STEP_MS) {
             if (sameClock && step > MAX_HANDOVER_STEP_MS) onHandoverGap(step)
             epochOffsetMs = (maxLastOut + REBASE_STEP_MS) - rawTs
             keyframes.clear()

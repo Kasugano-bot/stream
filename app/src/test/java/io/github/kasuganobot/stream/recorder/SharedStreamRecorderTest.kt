@@ -289,6 +289,80 @@ class SharedStreamRecorderTest {
     }
 
     @Test
+    fun flvQuickReopenCanReplayMultipleGopsBeforeAnIndependentConnectionStarts() {
+        val muxer = FlvRecordingMuxer()
+        val out = ByteArrayOutputStream()
+        fun send(gen: Long, ts: Long, frame: Byte, key: Boolean = true) {
+            val raw = makeAvcNaluTag(ts, key, byteArrayOf(if (key) 0x65 else 0x41, frame))
+            muxer.onFlvTag(gen, raw, FlvConstants.TAG_VIDEO, ts, ts, key, false, out)
+        }
+        fun replay(gen: Long) {
+            send(gen, 10_000, 1)
+            send(gen, 14_000, 2)
+            send(gen, 18_000, 3)
+            send(gen, 20_500, 4, false)
+        }
+        replay(1)
+        replay(2)
+        send(2, 20_533, 5, false)
+        val reader = FlvDemuxer()
+        reader.push(out.toByteArray())
+        assertTrue(reader.skipHeader())
+        assertEquals(listOf(0L, 4000L, 8000L, 10500L, 10533L), drainAllTags(reader).map { it.timestampMs })
+        assertEquals(10533L, muxer.outputDurationMs)
+    }
+
+    @Test
+    fun flvTrimmedReplayStillChecksForMissingTimeOnceWithEitherTrackFirst() {
+        for ((audioFirst, gap) in listOf(false to 11_111L, true to 13_500L, true to -5L)) {
+            val gaps = mutableListOf<Long>()
+            val muxer = FlvRecordingMuxer { gaps.add(it) }
+            val out = ByteArrayOutputStream()
+            fun v(gen: Long, ts: Long, key: Boolean) {
+                val raw = makeAvcNaluTag(ts, key, byteArrayOf(if (key) 0x65 else 0x41, 0x31))
+                muxer.onFlvTag(gen, raw, FlvConstants.TAG_VIDEO, ts, ts, key, false, out)
+            }
+            fun a(gen: Long, ts: Long) {
+                muxer.onFlvTag(gen, makeAacRawTag(ts, 0x12), FlvConstants.TAG_AUDIO, ts, ts, false, false, out)
+            }
+            v(1, 10_000, true)
+            a(1, 10_480)
+            v(1, 10_500, false)
+            v(-1, 10_000, true)
+            a(-1, 10_480)
+            v(-1, 10_500, false)
+            val start = 10_500L + gap
+            if (audioFirst) {
+                a(-1, start)
+                v(-1, start + 20L, true)
+            } else {
+                v(-1, start, true)
+                a(-1, start + 20L)
+            }
+            val reader = FlvDemuxer()
+            reader.push(out.toByteArray())
+            assertTrue(reader.skipHeader())
+            val expected = if (gap > 0) listOf(533L, 553L) else listOf(495L, 515L)
+            assertEquals(listOf(0L, 480L, 500L) + expected, drainAllTags(reader).map { it.timestampMs })
+            assertEquals(if (gap > 0) listOf(gap) else emptyList(), gaps)
+        }
+    }
+
+    @Test
+    fun flvClockRestartDoesNotLoseTheFirstKeyframeWhenOldSourceRanLessThanTenSeconds() {
+        val muxer = FlvRecordingMuxer()
+        val out = ByteArrayOutputStream()
+        for ((gen, ts) in listOf(1L to 8000L, 2L to 0L)) {
+            val raw = makeAvcNaluTag(ts, true, byteArrayOf(0x65, 0x11))
+            muxer.onFlvTag(gen, raw, FlvConstants.TAG_VIDEO, ts, ts, true, false, out)
+        }
+        val reader = FlvDemuxer()
+        reader.push(out.toByteArray())
+        assertTrue(reader.skipHeader())
+        assertEquals(listOf(0L, 33L), drainAllTags(reader).map { it.timestampMs })
+    }
+
+    @Test
     fun flvConnectionGapIsReportedAndRemovedFromTheOutputTimelineOnlyOnHandover() {
         val gaps = mutableListOf<Long>()
         val muxer = FlvRecordingMuxer { gaps.add(it) }
@@ -387,9 +461,9 @@ class SharedStreamRecorderTest {
         recorder.startRecording(room, stream)
 
         val listener = listenerRef.get()!!
-        emitRawTagToListener(listener, 1L, makeAvcNaluTag(50_000L, isKeyframe = true, nalu = byteArrayOf(0x65, 0x10)))
-        emitRawTagToListener(listener, 1L, makeAacRawTag(50_020L, marker = 0x11))
-        emitRawTagToListener(listener, 1L, makeAvcNaluTag(50_040L, isKeyframe = false, nalu = byteArrayOf(0x41, 0x12)))
+        emitRawTagToListener(listener, 1L, makeAvcNaluTag(5_000L, isKeyframe = true, nalu = byteArrayOf(0x65, 0x10)))
+        emitRawTagToListener(listener, 1L, makeAacRawTag(5_020L, marker = 0x11))
+        emitRawTagToListener(listener, 1L, makeAvcNaluTag(5_040L, isKeyframe = false, nalu = byteArrayOf(0x41, 0x12)))
 
         // Quality switch -> generation 2 resets timestamps to 0 and changes AVC SPS/PPS
         val gen2SeqRaw = makeAvcSeqHeaderTag(0L, sps2, pps2)
