@@ -572,6 +572,7 @@ class RealStreamUiBridge(
         }
         appScope.launch {
             playerController.exoPlayer.collectLatest { exo ->
+                _liveRoomState.update { it.copy(hasPlayer = exo != null) }
                 if (exo == null) return@collectLatest
                 updateSelectedTracks(exo.currentTracks)
                 val listener = object : Player.Listener {

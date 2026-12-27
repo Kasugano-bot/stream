@@ -325,6 +325,7 @@ class StreamPlayerController internal constructor(
     private var activeHlsTapSubscription: HlsTapSubscriptionHandle? = null
     private var attachedSurfaceView: SurfaceView? = null
     private var attachedTextureView: TextureView? = null
+    private var videoViewDeferred = false
     private var activeCandidates: List<StreamCandidateUrl> = emptyList()
     private var activeFlvFactory: SeamlessFlvRenewalDataSource.Factory? = null
     private var candidatePreparedAtMs = -1L
@@ -1077,8 +1078,7 @@ class StreamPlayerController internal constructor(
         playbackGeneration.incrementAndGet()
         pendingAsyncPlayJob?.cancel()
         pendingAsyncPlayJob = null
-        hlsRenewalJob?.cancel()
-        hlsRenewalJob = null
+        cancelHlsRenewal()
         cancelStablePlaybackResetTimer()
         resetCatchUpPlaybackSpeed(cancelPollJob = true)
         resetStreamTelemetryState()
@@ -1360,8 +1360,7 @@ class StreamPlayerController internal constructor(
         val gen = playbackGeneration.incrementAndGet()
         pendingAsyncPlayJob?.cancel()
         pendingAsyncPlayJob = null
-        hlsRenewalJob?.cancel()
-        hlsRenewalJob = null
+        cancelHlsRenewal()
         cancelStablePlaybackResetTimer()
         resetCatchUpPlaybackSpeed(cancelPollJob = true)
         resetStreamTelemetryState()
@@ -1514,8 +1513,7 @@ class StreamPlayerController internal constructor(
         cancelActiveFlvRequests()
         pendingAsyncPlayJob?.cancel()
         pendingAsyncPlayJob = null
-        hlsRenewalJob?.cancel()
-        hlsRenewalJob = null
+        cancelHlsRenewal()
         cancelStablePlaybackResetTimer()
         resetCatchUpPlaybackSpeed(cancelPollJob = true)
         cancelStallWatchdogJobs()
@@ -1598,8 +1596,7 @@ class StreamPlayerController internal constructor(
         detachActiveTap(REASON_TAP_DETACHED_STOPPED, clearHlsCache = true)
         pendingAsyncPlayJob?.cancel()
         pendingAsyncPlayJob = null
-        hlsRenewalJob?.cancel()
-        hlsRenewalJob = null
+        cancelHlsRenewal()
         resetCatchUpPlaybackSpeed(cancelPollJob = true)
         activeCandidateIsHls = false
         lastBufferingStateAtMs = -1L
@@ -1729,6 +1726,7 @@ class StreamPlayerController internal constructor(
         lastVideoFrameAtMs = clockMs()
         candidatePreparedAtMs = if (disabled) -1L else lastVideoFrameAtMs
         applyVideoTrackSelection(exo, disabled)
+        if (!disabled && videoViewDeferred) attachActiveVideoView(exo)
         AppLog.i("Player", "Listen mode: videoTrackDisabled=$disabled")
         syncStallWatchdogState()
     }
@@ -1794,7 +1792,12 @@ class StreamPlayerController internal constructor(
         if (_currentStream.value != null && surfaceView.visibility != View.VISIBLE) {
             surfaceView.visibility = View.VISIBLE
         }
-        _exoPlayer.value?.setVideoSurfaceView(surfaceView)
+        // Both AndroidView.factory and the screen's lifecycle effect can present
+        // the same view. A new ExoPlayer is bound separately by attachActiveVideoView.
+        if (switchingView) {
+            videoViewDeferred = _videoTrackDisabled.value
+            if (!videoViewDeferred) _exoPlayer.value?.setVideoSurfaceView(surfaceView)
+        }
         if (switchingView && _isPlaying.value) {
             lastVideoFrameAtMs = clockMs()
         }
@@ -1824,7 +1827,10 @@ class StreamPlayerController internal constructor(
         if (_currentStream.value != null && textureView.visibility != View.VISIBLE) {
             textureView.visibility = View.VISIBLE
         }
-        _exoPlayer.value?.setVideoTextureView(textureView)
+        if (switchingView) {
+            videoViewDeferred = _videoTrackDisabled.value
+            if (!videoViewDeferred) _exoPlayer.value?.setVideoTextureView(textureView)
+        }
         if (switchingView && _isPlaying.value) {
             lastVideoFrameAtMs = clockMs()
         }
@@ -1874,8 +1880,7 @@ class StreamPlayerController internal constructor(
         playbackGeneration.incrementAndGet()
         pendingAsyncPlayJob?.cancel()
         pendingAsyncPlayJob = null
-        hlsRenewalJob?.cancel()
-        hlsRenewalJob = null
+        cancelHlsRenewal()
         resetCatchUpPlaybackSpeed(cancelPollJob = true)
         activeCandidateIsHls = false
         lastBufferingStateAtMs = -1L
@@ -1939,7 +1944,8 @@ class StreamPlayerController internal constructor(
     }
 
     private fun attachActiveVideoView(exo: ExoPlayer) {
-        if (_videoTrackDisabled.value) {
+        videoViewDeferred = _videoTrackDisabled.value
+        if (videoViewDeferred) {
             applyVideoTrackSelection(exo, true)
             return
         }
@@ -3625,7 +3631,8 @@ class StreamPlayerController internal constructor(
         val routes = playbackRoutes?.takeIf { it.generation == sourceGen }
         return SeamlessFlvRenewalDataSource.Factory(
             callFactory = routes?.observe(callFactory) ?: callFactory,
-            onUpstreamActivated = activation@{ requested, resolved, line ->
+            onUpstreamActivated = activation@{ requested, resolved, line, opened ->
+                if (opened !== effectiveStream && !isSameLiveRoom(opened, baseStream)) return@activation
                 val active = routes?.activate(resolved, line = line) ?: return@activation
                 controllerScope.launch {
                     if (released || playbackGeneration.get() != playbackGen || playbackRoutes !== routes ||
@@ -3633,6 +3640,12 @@ class StreamPlayerController internal constructor(
                     ) return@launch
                     // Redirects belong in diagnostics. Candidate rotation uses the original URL,
                     // including the distinct backups that can share a line identifier.
+                    // Only an activated renewal has the new unfiltered candidate list and
+                    // headers. The initial effectiveStream excludes other formats by design.
+                    if (opened !== effectiveStream && opened !== _currentStream.value) {
+                        activeCandidates = buildOrderedCandidates(opened)
+                        _currentStream.value = opened
+                    }
                     val index = matchingCandidateIndex(activeCandidates, requested, line, StreamFormat.FLV)
                     if (index >= 0) activeCandidateIndex = index
                     _activePlaybackLine.value = line
@@ -3750,8 +3763,7 @@ class StreamPlayerController internal constructor(
                 activeFlvSourceGeneration = sourceGen
             }
             hlsTapHub.clear(detachActiveListener = false)
-            hlsRenewalJob?.cancel()
-            hlsRenewalJob = null
+            cancelHlsRenewal()
         }
 
         mediaSourceBuilder?.let { customBuilder ->
@@ -3815,9 +3827,13 @@ class StreamPlayerController internal constructor(
         }
     }
 
-    private fun scheduleHlsProactiveRenewalIfNeeded(stream: PlayableStream) {
+    private fun cancelHlsRenewal() {
         hlsRenewalJob?.cancel()
         hlsRenewalJob = null
+    }
+
+    private fun scheduleHlsProactiveRenewalIfNeeded(stream: PlayableStream) {
+        cancelHlsRenewal()
         val expiresAtSec = stream.expiresAtEpochSec ?: return
         val renewer = onRenewResultCallback ?: return
 
@@ -3910,6 +3926,9 @@ class StreamPlayerController internal constructor(
         if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW && recoverHlsWindow(afterError = true)) {
             return
         }
+        // Error recovery owns this source now. A proactive response must never
+        // start a second prepare or terminate the stream selected by the retry.
+        cancelHlsRenewal()
         if (isDecoderPlaybackError(error) && _decodeMode.value == DecodeMode.HARDWARE_DEFAULT) {
             _decodeMode.value = DecodeMode.SOFTWARE_ONLY
             codecSelector.mode = DecodeMode.SOFTWARE_ONLY
@@ -4015,6 +4034,7 @@ class StreamPlayerController internal constructor(
     private fun handleLiveStreamEnded() {
         if (released) return
         val stream = _currentStream.value ?: return
+        cancelHlsRenewal()
         if (isAudioFocusSuppressed()) {
             AppLog.i(
                 "Player",

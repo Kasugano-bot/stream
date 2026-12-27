@@ -84,7 +84,10 @@ internal class VideoPinch(
         val delta = abs(nextSpan - span)
         if (!active) {
             val pan = transform.scale > 1f && (midpoint - focus).getDistance() > slop
-            if (delta <= slop && !pan) return null
+            if (delta <= slop && !pan) {
+                if (transform.scale == 1f) focus = midpoint
+                return null
+            }
             active = true
         }
         // Ignore finger jitter on a pure pan. Retain its span anchor until a

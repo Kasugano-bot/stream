@@ -1202,6 +1202,69 @@ class PlayerStreamTapTest {
     }
 
     @Test
+    fun activatedFlvRenewalRetainsFreshCandidatesAndHeadersAcrossDecoderRebuild() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        for (failPrimary in listOf(false, true)) {
+            val initial = buildPlayableStream(url = "https://example.org/a.flv?s=old")
+            val backup = StreamCandidateUrl(
+                StreamLine("c", "C"), "https://example.org/c.flv?s=new", StreamFormat.FLV,
+                headers = mapOf("X-Route" to "C")
+            )
+            val renewed = initial.copy(
+                url = "https://example.org/a.flv?s=new", headers = mapOf("X-Version" to "new"),
+                lines = initial.lines + backup.line, candidateUrls = listOf(backup)
+            )
+            val prepared = mutableListOf<StreamCandidateUrl>()
+            val attempts = mutableListOf<String>()
+            val client = OkHttpClient.Builder().addInterceptor { chain ->
+                val request = chain.request()
+                val url = request.url.toString()
+                attempts += url
+                val time = if (url == initial.url) 0L else 1_000L
+                val bytes = flvHeader() + makeAvcSeqHeaderTag(time, 0x11, 0x22) +
+                    makeAvcFrameTag(time + 40, keyframe = true) + makeAacTag(time + 45, false)
+                Response.Builder().protocol(Protocol.HTTP_1_1).request(request)
+                    .code(if (failPrimary && url == renewed.url) 503 else 200)
+                    .message("test").body(bytes.toResponseBody()).build()
+            }.build()
+            val controller = StreamPlayerController(
+                ContextWrapper(null), client, dispatcher, dispatcher,
+                exoPlayerFactory = { FakeTapExoPlayer().proxy },
+                mediaSourceBuilder = { _, candidate -> prepared += candidate; fakeMediaSource() },
+                clockMs = { testScheduler.currentTime }
+            )
+            var calls = 0
+            controller.playStream(initial, onRenewStream = { calls++; renewed })
+            val source = controller.buildFlvDataSourceFactory(
+                initial, prepared.single(), controller.currentPlaybackGeneration, controller.currentMediaSourceGeneration
+            ).createDataSource()
+            try {
+                source.open(buildTestDataSpec(initial.url))
+                runCurrent()
+                assertEquals(initial, controller.currentStream.value)
+                val buffer = ByteArray(4_096)
+                for (i in 1..5) {
+                    if (calls > 0) break
+                    assertTrue(source.read(buffer, 0, buffer.size) > 0)
+                }
+                runCurrent()
+                val expected = if (failPrimary) backup.url else renewed.url
+                assertEquals(1, calls)
+                assertEquals(expected, attempts.last())
+                assertEquals(renewed, controller.currentStream.value)
+                controller.setDecodeMode(DecodeMode.SOFTWARE_ONLY)
+                assertEquals(2, prepared.size)
+                assertEquals(expected, prepared.last().url)
+                assertEquals("new", prepared.last().headers["X-Version"])
+                if (failPrimary) assertEquals("C", prepared.last().headers["X-Route"])
+            } finally {
+                source.close()
+                controller.release()
+            }
+        }
+    }
+
+    @Test
     fun mediaPauseDuringWatchdogRefreshKeepsTheOpenFlvReadable() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val player = FakeTapExoPlayer()

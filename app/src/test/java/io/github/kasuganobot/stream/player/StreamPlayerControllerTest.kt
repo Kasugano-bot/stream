@@ -77,6 +77,8 @@ class StreamPlayerControllerTest {
         var videoFrameMetadataListener: VideoFrameMetadataListener? = null
         var clearedSurfaceViewCount: Int = 0
         var clearedTextureViewCount: Int = 0
+        var setSurfaceViewCount = 0
+        var setTextureViewCount = 0
         var setMediaSourceCount: Int = 0
         var prepareCount: Int = 0
         var stopCount: Int = 0
@@ -235,6 +237,7 @@ class StreamPlayerControllerTest {
                     null
                 }
                 "setVideoSurfaceView" -> {
+                    setSurfaceViewCount++
                     boundSurfaceView = args?.getOrNull(0) as? SurfaceView
                     if (boundSurfaceView != null) {
                         boundTextureView = null
@@ -250,6 +253,7 @@ class StreamPlayerControllerTest {
                     null
                 }
                 "setVideoTextureView" -> {
+                    setTextureViewCount++
                     boundTextureView = args?.getOrNull(0) as? TextureView
                     if (boundTextureView != null) {
                         boundSurfaceView = null
@@ -650,6 +654,71 @@ class StreamPlayerControllerTest {
                     assertEquals(phase, 2, player.prepareCount)
                     assertEquals(phase, renewed, controller.currentStream.value)
                 }
+            } finally {
+                controller.release()
+            }
+        }
+    }
+
+    @Test
+    fun hlsErrorOrEndTakesOwnershipOfAnInFlightProactiveRenewal() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        for (eof in listOf(false, true)) for (oldFirst in listOf(false, true)) {
+            val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+            val controller = StreamPlayerController(
+                ContextWrapper(null), dummyCallFactory, dispatcher, dispatcher,
+                exoPlayerFactory = { player.proxy }, mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+                clockMs = { testScheduler.currentTime }
+            )
+            val initial = sampleStream(
+                url = "https://example.org/initial.m3u8", format = StreamFormat.HLS,
+                expiresAtEpochSec = System.currentTimeMillis() / 1000L + 30L
+            )
+            val renewed = initial.copy(url = "https://example.org/retry.m3u8", expiresAtEpochSec = null)
+            val proactive = CompletableDeferred<StreamRenewResult>()
+            val retry = CompletableDeferred<StreamRenewResult>()
+            var requests = 0
+            var cancelled = false
+            try {
+                controller.setAutoRefreshOnStall(false)
+                controller.playStream(initial, onRenewStreamResult = {
+                    if (++requests == 1) {
+                        try {
+                            proactive.await()
+                        } catch (_: CancellationException) {
+                            cancelled = true
+                            // An extractor may already have its result when cancellation arrives.
+                            StreamRenewResult.Unavailable(LiveStatus.OFFLINE)
+                        }
+                    } else retry.await()
+                })
+                player.emitPlaybackState(Player.STATE_READY)
+                player.emitIsPlaying(true)
+                advanceTimeBy(19_000)
+                assertEquals(1, requests)
+                if (eof) {
+                    player.emitPlaybackState(Player.STATE_ENDED)
+                } else {
+                    player.listeners.single().onPlayerError(
+                        PlaybackException("HTTP 403", null, PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS)
+                    )
+                }
+                advanceTimeBy(450)
+                runCurrent()
+                assertEquals(2, requests)
+                assertTrue(cancelled)
+                if (oldFirst) {
+                    proactive.complete(StreamRenewResult.Success(initial))
+                    runCurrent()
+                    assertEquals(1, player.prepareCount)
+                }
+                retry.complete(StreamRenewResult.Success(renewed))
+                runCurrent()
+                if (!oldFirst) proactive.complete(StreamRenewResult.Unavailable(LiveStatus.OFFLINE))
+                runCurrent()
+                assertEquals(renewed, controller.currentStream.value)
+                assertNull(controller.playerError.value)
+                assertEquals(2, player.prepareCount)
             } finally {
                 controller.release()
             }
@@ -2460,12 +2529,16 @@ class StreamPlayerControllerTest {
         assertSame(surfaceView, firstPlayer.boundSurfaceView)
         assertNull(firstPlayer.boundTextureView)
         assertEquals(View.VISIBLE, surfaceView.visibility)
+        controller.bindSurfaceView(surfaceView)
+        assertEquals(1, firstPlayer.setSurfaceViewCount)
 
         // 2. Switching to COVER TextureView detaches SurfaceView cleanly; switching back detaches TextureView
         controller.bindTextureView(coverTextureView)
         assertNull(firstPlayer.boundSurfaceView)
         assertEquals(1, firstPlayer.clearedSurfaceViewCount)
         assertSame(coverTextureView, firstPlayer.boundTextureView)
+        controller.bindTextureView(coverTextureView)
+        assertEquals(1, firstPlayer.setTextureViewCount)
 
         controller.bindSurfaceView(surfaceView)
         assertNull(firstPlayer.boundTextureView)
@@ -2477,6 +2550,8 @@ class StreamPlayerControllerTest {
         assertEquals(2, createdPlayers.size)
         val secondPlayer = createdPlayers[1]
         assertSame(surfaceView, secondPlayer.boundSurfaceView)
+        controller.bindSurfaceView(surfaceView)
+        assertEquals(1, secondPlayer.setSurfaceViewCount)
 
         // 4. Explicit unbindSurfaceView detaches SurfaceView from active ExoPlayer
         controller.unbindSurfaceView(surfaceView)
@@ -3098,10 +3173,17 @@ class StreamPlayerControllerTest {
             player.emitPlaybackState(Player.STATE_READY)
             player.emitIsPlaying(true)
             assertNull(controller.stallRecoveryNotice.value)
+            val deferredView = RecordingTextureView()
+            controller.bindTextureView(deferredView)
+            assertNull(player.boundTextureView)
             controller.setDecodeMode(DecodeMode.SOFTWARE_ONLY)
             val rebuilt = players.last()
             assertEquals(setOf(C.TRACK_TYPE_VIDEO), rebuilt.parameters!!.disabledTrackTypes)
+            assertNull(rebuilt.boundTextureView)
             controller.setVideoTrackDisabled(false)
+            controller.bindTextureView(deferredView)
+            assertSame(deferredView, rebuilt.boundTextureView)
+            assertEquals(1, rebuilt.setTextureViewCount)
             assertTrue(rebuilt.parameters!!.disabledTrackTypes.isEmpty())
             controller.onVideoFrameRendered()
             assertTrue(controller.isFirstFrameRendered.value)

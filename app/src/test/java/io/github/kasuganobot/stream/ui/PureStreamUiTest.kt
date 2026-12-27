@@ -122,8 +122,9 @@ class PureStreamUiTest {
         val stream = PlayableStream(
             room.platform, "3", "3", listOf(source), listOf(line), source, line, "https://example.test/main.flv"
         )
-        val paused = LiveRoomUiState(room = room, stream = stream)
+        val paused = LiveRoomUiState(room = room, stream = stream, hasPlayer = true)
         assertTrue(paused.canShowPlaybackDetails)
+        assertFalse(paused.copy(hasPlayer = false).canShowPlaybackDetails)
         assertTrue(paused.copy(wantsPlayback = true, isPlaying = true).canShowPlaybackDetails)
         assertTrue(paused.copy(isBuffering = true).canShowPlaybackDetails)
         assertTrue(paused.copy(room = room.copy(status = LiveStatus.REPLAY)).canShowPlaybackDetails)

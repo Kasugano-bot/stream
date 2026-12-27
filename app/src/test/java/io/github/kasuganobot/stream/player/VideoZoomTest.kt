@@ -77,6 +77,18 @@ class VideoZoomTest {
     }
 
     @Test
+    fun movingBothFingersBeforePinchingDoesNotInjectPanAtOriginalSize() {
+        val pinch = VideoPinch(viewport, viewport, 8f, VideoTransform())
+        val focus = Offset(700f, 300f)
+        assertNull(pinch.move(Offset(300f, 300f), 200f))
+        assertNull(pinch.move(focus, 200f))
+        assertNull(pinch.move(focus, 207f))
+        val zoomed = checkNotNull(pinch.move(focus, 220f))
+        assertEquals(1.1f, zoomed.scale, 0.001f)
+        assertEquals(-20f, zoomed.translation(viewport, viewport).x, 0.01f)
+    }
+
+    @Test
     fun jitterDoesNotZoomButSlowPinchesStillAccumulate() {
         val pinch = VideoPinch(viewport, viewport, 10f, VideoTransform(2f))
         assertNull(pinch.move(center, 300f))

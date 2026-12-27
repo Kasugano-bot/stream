@@ -145,7 +145,8 @@ data class LiveRoomUiState(
     val resolveRetryAtMs: Long? = null,
     val isResolveError: Boolean = false,
     val wantsPlayback: Boolean = false,
-    val activePlaybackLine: StreamLine? = null
+    val activePlaybackLine: StreamLine? = null,
+    val hasPlayer: Boolean = false
 ) {
     val displayedLine: StreamLine?
         get() = stream?.let { activePlaybackLine ?: it.currentLine }
@@ -161,7 +162,7 @@ data class LiveRoomUiState(
 
     /** Leave the retry action accessible on failure, but allow inspection during a normal pause. */
     val canShowPlaybackDetails: Boolean
-        get() = canResumeRoom && stream != null && errorMessage == null &&
+        get() = canResumeRoom && stream != null && hasPlayer && errorMessage == null &&
             resolveRetryAtMs == null && !isInPictureInPicture
 
     /** null hides connection-specific UI while both playback and chat are unavailable. */
