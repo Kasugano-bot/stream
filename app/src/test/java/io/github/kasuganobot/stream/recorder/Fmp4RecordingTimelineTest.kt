@@ -210,6 +210,34 @@ class Fmp4RecordingTimelineTest {
     }
 
     @Test
+    fun positionalShortWritesAdvanceAndRestoreTheWholeHeaderIfInterrupted() {
+        val timeline = Fmp4RecordingTimeline()
+        val original = ByteArray(44) { (it + 1).toByte() }
+        val held = ByteArray(44) { (it + 50).toByte() }
+        val offset = 4_500_000_000L
+        for (failure in listOf("none", "unsupported", "zero", "interrupted", "permanent")) {
+            val saved = original.copyOf()
+            var calls = 0
+            fun replace() = timeline.replaceHeader(offset, original, held) { input, position ->
+                calls++
+                if (failure == "unsupported" || (failure == "interrupted" && calls == 3) ||
+                    (failure == "permanent" && calls >= 3)
+                ) throw IOException("test write failure")
+                if (failure == "zero" && calls == 3) return@replaceHeader 0
+                val count = minOf(7, input.remaining())
+                input.get(saved, (position - offset).toInt(), count)
+                count
+            }
+            if (failure == "permanent") {
+                assertThrows(IOException::class.java) { replace() }
+            } else {
+                assertEquals(failure == "none", replace())
+                assertArrayEquals(if (failure == "none") held else original, saved)
+            }
+        }
+    }
+
+    @Test
     fun eventMessagesAndSeparateAudioMoofsKeepTheOriginalClockAndInvalidNewInitIsNeverAppended() {
         val timeline = Fmp4RecordingTimeline()
         rewrite(timeline, group(900_000, 480_000), 43, true)

@@ -4,7 +4,6 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.OutputStream
 import java.nio.ByteBuffer
-import java.nio.channels.FileChannel
 
 internal class Fmp4TimelineChangedException : IOException("直播分片的时间格式发生变化，已保留此前可播放的录像")
 
@@ -95,18 +94,21 @@ internal class Fmp4RecordingTimeline {
         val traf = "traf".toByteArray()
         val free = "free".toByteArray()
         for (offset in pendingVideoRuns) {
-            if (!channel.replaceHeader(offset, traf, free)) return
+            if (!replaceHeader(offset, traf, free, channel::write)) return
             skippedLeadingRuns++
         }
         // Moving the sync point is safe only after ALL earlier video runs are hidden.
         openingFrame?.let {
-            if (channel.replaceHeader(it.position, it.original, it.held)) openingHoldMs = it.leadMs
+            if (replaceHeader(it.position, it.original, it.held, channel::write)) openingHoldMs = it.leadMs
         }
     }
 
     /** Unsupported positional writes leave the file alone. Restore a short write
      * before publication, propagating a failed restore as a real storage error. */
-    private fun FileChannel.replaceHeader(position: Long, original: ByteArray, replacement: ByteArray): Boolean {
+    internal fun replaceHeader(
+        position: Long, original: ByteArray, replacement: ByteArray, write: (ByteBuffer, Long) -> Int
+    ): Boolean {
+        require(original.size == replacement.size)
         fun writeAt(buffer: ByteBuffer) {
             while (buffer.hasRemaining()) {
                 if (write(buffer, position + buffer.position()) <= 0) throw IOException("Short fMP4 header write")
