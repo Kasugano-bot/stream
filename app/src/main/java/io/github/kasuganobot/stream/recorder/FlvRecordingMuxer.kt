@@ -23,6 +23,7 @@ internal class FlvRecordingMuxer(
 ) {
 
     private val scratch11 = ByteArray(11)
+    val tracks = FlvRecordingTracks()
 
     private var hasSourceGeneration: Boolean = false
     private var activeSourceGeneration: Long = 0L
@@ -374,6 +375,7 @@ internal class FlvRecordingMuxer(
             }
         }
         out.write(headerOut)
+        tracks.header(headerOut)
 
         scriptTagRaw?.let { writeTagWithTimestamp(it, 0L, out) }
         videoSeqHeaderTagRaw?.let { seqRaw ->
@@ -382,6 +384,7 @@ internal class FlvRecordingMuxer(
         }
         audioSeqHeaderTagRaw?.let { seqRaw ->
             writeTagWithTimestamp(seqRaw, 0L, out)
+            tracks.tag(seqRaw, 0, seqRaw.size, FlvConstants.TAG_AUDIO, 0L, true)
             emittedAudioSeqPayload = extractTagPayload(seqRaw)
         }
 
@@ -435,6 +438,7 @@ internal class FlvRecordingMuxer(
                     }
                 }
                 writeTagWithTimestamp(tagToWrite, outTs, out)
+                tracks.tag(tagToWrite, 0, tagToWrite.size, type, outTs, false)
                 lastOutVideoTs = outTs
                 emittedMediaTagCount += 1L
                 emittedMediaBytes += tagToWrite.size.toLong()
@@ -449,10 +453,12 @@ internal class FlvRecordingMuxer(
                 if (audSeqRaw != null) {
                     if (!payloadMatches(audSeqRaw, emittedAudioSeqPayload)) {
                         writeTagWithTimestamp(audSeqRaw, outTs, out)
+                        tracks.tag(audSeqRaw, 0, audSeqRaw.size, type, outTs, true)
                         emittedAudioSeqPayload = extractTagPayload(audSeqRaw)
                     }
                 }
                 writeTagWithTimestamp(raw, outTs, out)
+                tracks.tag(raw, 0, raw.size, type, outTs, false)
                 lastOutAudioTs = outTs
                 emittedMediaTagCount += 1L
                 emittedMediaBytes += raw.size.toLong()

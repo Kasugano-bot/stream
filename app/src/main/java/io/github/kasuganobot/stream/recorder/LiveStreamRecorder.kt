@@ -462,6 +462,7 @@ class LiveStreamRecorder private constructor(
         val muxer = FlvRecordingMuxer { gapMs ->
             session.recordUnrecoverableGap("续录时直播时间跳过约 ${gapMs} 毫秒，录像可能不完整")
         }
+        session.flvTracks = muxer.tracks
         var currentStream = session.initialStream
         var tapQueue = session.currentFlvTapQueue ?: FlvTapEventQueue().also { session.currentFlvTapQueue = it }
         var tapAttachment = session.initialFlvAttachment
@@ -988,9 +989,13 @@ class LiveStreamRecorder private constructor(
         )
         session.countingStream = countingWriter
 
+        val tracks = FlvRecordingTracks()
+        session.flvTracks = tracks
         val splicer = FlvTagSplicer(
             enableAvSync = false,
-            onTagSliceEmitted = { _, _, length, type, _, _, _, isSequenceHeader ->
+            onHeaderEmitted = tracks::header,
+            onTagSliceEmitted = { data, offset, length, type, ts, _, _, isSequenceHeader ->
+                tracks.tag(data, offset, length, type, ts, isSequenceHeader)
                 if (!isSequenceHeader && (type == FlvConstants.TAG_VIDEO || type == FlvConstants.TAG_AUDIO)) {
                     session.committedMediaBytes.addAndGet(length.toLong())
                 }
@@ -5104,6 +5109,10 @@ class LiveStreamRecorder private constructor(
                     // Flush buffered wrapper BEFORE sink.finalizeSink() so FileOutputStream.fd.sync()
                     // runs while the underlying FD is still open and fully flushed.
                     counting?.flush()
+                    session.flvTracks?.let { tracks ->
+                        tracks.finish(sink.outputStream)?.let { session.recordUnrecoverableGap(it) }
+                        AppLog.i(LOG_TAG, "FLV recording: session=${session.sessionId} ${tracks.summary()}")
+                    }
                     val totalBytes = session.bytesWritten.get()
                     sink.finalizeSink(sizeBytes = totalBytes, durationSec = durationSec)
                 } catch (t: Throwable) {
@@ -5241,7 +5250,11 @@ class LiveStreamRecorder private constructor(
 
             if (insertedUri != null) {
                 val pfdStream = runCatching {
-                    resolver.openOutputStream(insertedUri, "w")
+                    // A newly inserted FLV may need one positional flag update at finalization.
+                    val seekable = if (mimeType == "video/x-flv") {
+                        runCatching { resolver.openOutputStream(insertedUri, "rw") }.getOrNull()
+                    } else null
+                    seekable ?: resolver.openOutputStream(insertedUri, "w")
                 }.getOrNull()
 
                 if (pfdStream != null) {
@@ -5406,6 +5419,7 @@ class LiveStreamRecorder private constructor(
         val bytesWritten = AtomicLong(0L)
         val committedMediaBytes = AtomicLong(0L)
         @Volatile var sharedFlvDurationMs: Long? = null
+        var flvTracks: FlvRecordingTracks? = null
 
         // Only the recording worker mutates these. Count a PART or its full segment
         // after successful commit, never a manifest entry, init map or discarded retry.

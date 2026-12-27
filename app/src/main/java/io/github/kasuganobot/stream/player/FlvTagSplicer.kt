@@ -680,6 +680,14 @@ class FlvTagSplicer(
         )
     }
 
+    private fun publishHeader(header: ByteArray) {
+        val snapshot = header.copyOf()
+        lastEmittedHeaderBytes = snapshot
+        bootstrapDirty = true
+        publishBootstrapSnapshotIfDirty()
+        onHeaderEmitted?.invoke(snapshot)
+    }
+
     private fun observeTimelineTag(tag: FlvTag) {
         observeTimelineTag(tag.type, tag.timestampMs, tag.isSequenceHeader)
     }
@@ -968,10 +976,7 @@ class FlvTagSplicer(
                     headerWritten = true
                     out.write(hdr)
                     hasEmittedOutput = true
-                    val headerCopy = hdr.copyOf()
-                    lastEmittedHeaderBytes = headerCopy
-                    bootstrapDirty = true
-                    onHeaderEmitted?.invoke(headerCopy)
+                    publishHeader(hdr)
                 } else {
                     // Track-discovery probe path (e.g. Huya TX/HS flags = 0x01, 0x04, or 0x00)
                     pendingHeaderBytes = hdr.copyOf()
@@ -980,10 +985,7 @@ class FlvTagSplicer(
                 headerWritten = true
                 out.write(hdr)
                 hasEmittedOutput = true
-                val headerCopy = hdr.copyOf()
-                lastEmittedHeaderBytes = headerCopy
-                bootstrapDirty = true
-                onHeaderEmitted?.invoke(headerCopy)
+                publishHeader(hdr)
             }
         }
 
@@ -1062,10 +1064,7 @@ class FlvTagSplicer(
         headerWritten = true
         out.write(patchedHeader)
         hasEmittedOutput = true
-        val headerCopy = patchedHeader.copyOf()
-        lastEmittedHeaderBytes = headerCopy
-        bootstrapDirty = true
-        onHeaderEmitted?.invoke(headerCopy)
+        publishHeader(patchedHeader)
 
         val buffered = ArrayList(headerProbeTags)
         resetHeaderProbeState()
@@ -1225,6 +1224,9 @@ class FlvTagSplicer(
             emittedMediaTags++
         }
         hasEmittedOutput = true
+        // attachFlvTap publishes its listener before reading our snapshot. Publish the
+        // config before reading that listener so a mid-chunk attach cannot miss both.
+        publishBootstrapSnapshotIfDirty()
         onTagSliceEmitted?.onTagSlice(
             buffer = buffer,
             offset = offset,

@@ -180,7 +180,35 @@ class SharedStreamRecorderTest {
         assertTrue(parsedTags[3].type == FlvConstants.TAG_VIDEO && parsedTags[3].isKeyframe && !parsedTags[3].isSequenceHeader)
         assertEquals(0L, parsedTags[3].timestampMs)
         assertEquals(20L, parsedTags[4].timestampMs)
+        assertArrayEquals(makeAacRawTag(20, 0x23), parsedTags[4].raw)
         assertEquals(40L, parsedTags[5].timestampMs)
+    }
+
+    @Test
+    fun recordingFlagsFollowActualTracksAndMissingAacConfigIsReported() {
+        val video = makeAvcNaluTag(0L, true, byteArrayOf(0x65, 0x33))
+        val config = makeAacSeqHeaderTag(0L, byteArrayOf(0x12, 0x10))
+        val audio = makeAacRawTag(30L, 0x45)
+        fun save(vararg tags: ByteArray): Pair<Int, String?> {
+            val file = tempFolder.newFile()
+            val tracks = FlvRecordingTracks()
+            val header = makeFlvHeader(5)
+            val warning = file.outputStream().use { out ->
+                out.write(header)
+                tracks.header(header)
+                for (tag in tags) {
+                    out.write(tag)
+                    tracks.tag(tag, 0, tag.size, tag[0].toInt(), 0, tag === config)
+                }
+                tracks.finish(out)
+            }
+            return file.readBytes()[4].toInt() to warning
+        }
+        assertEquals(1 to null, save(video))
+        assertEquals(4 to null, save(config, audio))
+        assertEquals(5 to null, save(video, config, audio))
+        assertTrue(save(video, audio).second.orEmpty().contains("AAC"))
+        assertTrue(save(video, audio, config).second.orEmpty().contains("AAC"))
     }
 
     @Test

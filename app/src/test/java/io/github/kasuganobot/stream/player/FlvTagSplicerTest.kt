@@ -15,6 +15,7 @@ import androidx.media3.extractor.PositionHolder
 import androidx.media3.extractor.SeekMap
 import androidx.media3.extractor.TrackOutput
 import androidx.media3.extractor.flv.FlvExtractor
+import io.github.kasuganobot.stream.recorder.FlvRecordingMuxer
 import android.os.Build
 import org.junit.Assert.assertArrayEquals
 import sun.misc.Unsafe
@@ -27,6 +28,7 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.nio.ByteBuffer
 
 class FlvTagSplicerTest {
@@ -1055,6 +1057,68 @@ class FlvTagSplicerTest {
         val data = flvHeader() + makeFlvTag(9, 0, config + hvcc) +
             makeFlvTag(9, 0, "1c010000007fffffff26".hexToByteArray())
         assertThrows(ParserException::class.java) { extractWithRealMedia3FlvExtractor(data, HevcFlvExtractor()) }
+    }
+
+    @Test
+    fun aTapAttachedInsideTheCodecCallbackCanAlreadySeedItsDecoder() {
+        val aac = makeFlvTag(8, 0L, byteArrayOf(0xaf.toByte(), 0, 0x12, 0x10))
+        for (flags in listOf(1, 5)) {
+            val header = flvHeaderWithFlags(flags)
+            var received = 0
+            lateinit var splicer: FlvTagSplicer
+            splicer = FlvTagSplicer(
+                enableAvSync = false,
+                onHeaderEmitted = {
+                    assertArrayEquals(it, splicer.snapshotBootstrap(1).flvHeaderBytes)
+                    received++
+                },
+                onTagSliceEmitted = { _, _, _, type, _, _, _, config ->
+                    if (type == 8 && config) {
+                        assertArrayEquals(aac, splicer.snapshotBootstrap(1).audioSeqHeaderTagRaw)
+                        received++
+                    }
+                }
+            )
+            splicer.processChunkToBytes(header + aac + makeSimpleAudioTag(24L))
+            assertEquals(2, received)
+        }
+    }
+
+    @Test
+    @OptIn(UnstableApi::class)
+    fun lateAacInVideoOnlyHeaderSurvivesRecordingAndExtractsTheExactStereoSamples() {
+        val header = flvHeaderWithFlags(1)
+        val config = makeFlvTag(8, 280L, byteArrayOf(0xaf.toByte(), 0, 0x12, 0x10))
+        val samples = listOf(byteArrayOf(0x21, 0x40, 0x60), byteArrayOf(0x22, 0x41, 0x61), byteArrayOf(0x23, 0x42, 0x62))
+        val input = ByteArrayOutputStream().apply {
+            write(header)
+            write(makeAvcTag(0L, 0, true))
+            write(config)
+            samples.forEachIndexed { i, aac ->
+                write(makeFlvTag(8, 280L + i * 23L, byteArrayOf(0xaf.toByte(), 1) + aac))
+            }
+        }.toByteArray()
+        val file = File.createTempFile("late-audio", ".flv")
+        try {
+            val muxer = FlvRecordingMuxer()
+            muxer.onFlvHeader(1, header)
+            file.outputStream().use { output ->
+                for (tag in parseAllTagsFromValidFlv(input)) {
+                    muxer.onFlvTag(1, tag.raw, tag.type, tag.timestampMs, tag.ptsMs, tag.isKeyframe, tag.isSequenceHeader, output)
+                }
+                assertNull(muxer.tracks.finish(output))
+                assertEquals(input.size.toLong(), output.channel.position())
+            }
+            val recorded = file.readBytes()
+            assertArrayEquals(input.copyOf().also { it[4] = 5 }, recorded)
+            val audio = checkNotNull(extractWithRealMedia3FlvExtractor(recorded).tracks[8])
+            assertEquals(44_100, audio.format?.sampleRate)
+            assertEquals(2, audio.format?.channelCount)
+            assertEquals(3, audio.sampleCount)
+            assertArrayEquals(samples.reduce { a, b -> a + b }, audio.samples.toByteArray())
+        } finally {
+            file.delete()
+        }
     }
 
     @Test
