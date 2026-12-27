@@ -5157,7 +5157,7 @@ class LiveStreamRecorder private constructor(
                     }
                     session.mp4Timeline?.let { timeline ->
                         timeline.finish(sink.outputStream)
-                        AppLog.i(LOG_TAG, "fMP4 recording: adjusted=${timeline.normalizedFragments} skippedVideoRuns=${timeline.skippedLeadingRuns}")
+                        AppLog.i(LOG_TAG, "fMP4 recording: adjusted=${timeline.normalizedFragments} skippedVideoRuns=${timeline.skippedLeadingRuns} openingHoldMs=${timeline.openingHoldMs}")
                     }
                     val totalBytes = session.bytesWritten.get()
                     sink.finalizeSink(sizeBytes = totalBytes, durationSec = durationSec)

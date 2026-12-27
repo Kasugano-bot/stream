@@ -132,6 +132,84 @@ class Fmp4RecordingTimelineTest {
     }
 
     @Test
+    fun firstPictureCoversEarlySpeechButAllLaterSamplesRetainTheirTimeAndPayload() {
+        for (wide in listOf(true, false)) for (split in listOf(true, false)) {
+            val timeline = Fmp4RecordingTimeline()
+            val prefix = group(900_000, 480_384, key = false, wide = wide)
+            val key = timedKey(1_080_000, 576_384, wide)
+            val later = timedKey(1_170_000, 624_384, wide)
+            val file = File.createTempFile("early-speech", ".mp4")
+            try {
+                file.outputStream().use { out ->
+                    val groups = if (split) listOf(prefix, key, later) else listOf(prefix + key + later)
+                    for ((i, data) in groups.withIndex()) {
+                        val chunks = data.toList().chunked(7).map { it.toByteArray() }
+                        val lengths = IntArray(chunks.size) { chunks[it].size }
+                        assertTrue(timeline.write(if (i == 0) init else null, chunks, lengths, data.size, out))
+                        assertArrayEquals(data, chunks.fold(byteArrayOf()) { bytes, chunk -> bytes + chunk })
+                    }
+                    val end = out.channel.position()
+                    timeline.finish(out)
+                    assertEquals(end, out.channel.position())
+                }
+                assertEquals(2_000L, timeline.openingHoldMs)
+                assertEquals(1, timeline.skippedLeadingRuns)
+                val first = group(if (split) 0 else 900_000, 384, key = false, wide = wide, hide = true)
+                val held = timedKey(0, 96_384, wide, duration = 183_000, cts = 0)
+                assertArrayEquals(init + first + held + timedKey(270_000, 144_384, wide), file.readBytes())
+            } finally {
+                file.delete()
+            }
+        }
+    }
+
+    @Test
+    fun keepOriginalSyncTimeIfUnseekableOrNoConfirmedLeadOrRunCannotBeExtendedSafely() {
+        val prefix = group(900_000, 480_000, false)
+        val key = timedKey(1_080_000, 576_000)
+        val noSeek = Fmp4RecordingTimeline()
+        val memory = ByteArrayOutputStream()
+        assertTrue(noSeek.write(init, listOf(prefix), intArrayOf(prefix.size), prefix.size, memory))
+        assertTrue(noSeek.write(null, listOf(key), intArrayOf(key.size), key.size, memory))
+        noSeek.finish(memory)
+        assertEquals(0L, noSeek.openingHoldMs)
+        assertArrayEquals(init + group(0, 0, false) + timedKey(180_000, 96_000), memory.toByteArray())
+        for ((delay, cts, duration) in listOf(
+            Triple(0L, 12_000, 3_000), Triple(1_080_000L, 12_000, 3_000),
+            Triple(90_000L, -1, 3_000), Triple(90_000L, 12_000, Int.MAX_VALUE)
+        )) {
+            val timeline = Fmp4RecordingTimeline()
+            val a = delay * 48 / 90
+            val video = timedKey(900_000 + delay, 480_000 + a, duration = duration, cts = cts)
+            val data = if (delay == 0L) video else prefix + video
+            val expected = (if (delay == 0L) byteArrayOf() else group(900_000, 0, false, hide = true)) +
+                timedKey(delay, a, duration = duration, cts = cts)
+            val file = File.createTempFile("unchanged-key", ".mp4")
+            try {
+                file.outputStream().use { out ->
+                    assertTrue(timeline.write(init, listOf(data), intArrayOf(data.size), data.size, out))
+                    timeline.finish(out)
+                }
+                assertEquals(0L, timeline.openingHoldMs)
+                assertArrayEquals(init + expected, file.readBytes())
+            } finally {
+                file.delete()
+            }
+        }
+    }
+
+    private fun timedKey(
+        video: Long, audio: Long, wide: Boolean = true, duration: Int = 3_000, cts: Int = 12_000
+    ): ByteArray {
+        val header = box("tfhd", words(0x020022, 1, 1, 0x01010000))
+        val clock = box("tfdt", if (wide) words(1 shl 24, 0, video.toInt()) else words(0, video.toInt()))
+        val samples = if (wide) words(duration, 4, cts, 3_000, 4, 27_000) else words(duration, 4, 3_000, 4)
+        val run = box("trun", words(if (wide) 0x01000b05 else 0x305, 2, 300, 0x02000000) + samples)
+        val tracks = box("traf", header + clock + run) + runBox(2, audio, true, wide)
+        return box("moof", tracks) + box("mdat", ByteArray(403) { (it % 251).toByte() })
+    }
+
+    @Test
     fun eventMessagesAndSeparateAudioMoofsKeepTheOriginalClockAndInvalidNewInitIsNeverAppended() {
         val timeline = Fmp4RecordingTimeline()
         rewrite(timeline, group(900_000, 480_000), 43, true)

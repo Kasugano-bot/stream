@@ -4,6 +4,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.OutputStream
 import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 
 internal class Fmp4TimelineChangedException : IOException("直播分片的时间格式发生变化，已保留此前可播放的录像")
 
@@ -20,8 +21,9 @@ internal class Fmp4RecordingTimeline {
     private data class Patch(val pos: Int, val width: Int, val value: Long)
     private data class Fragment(
         val traf: Int, val clock: Clock, val timePos: Int, val width: Int,
-        val video: Boolean, val firstSync: Boolean?
+        val video: Boolean, val firstSync: Boolean?, val run: Box
     )
+    private data class OpeningFrame(val position: Long, val original: ByteArray, val held: ByteArray, val leadMs: Long)
 
     private var tracks: Map<Int, Track>? = null
     private var origin: Clock? = null
@@ -31,6 +33,9 @@ internal class Fmp4RecordingTimeline {
     private val pendingVideoRuns = ArrayList<Long>()
     private var inspectingPrefix = true
     private var confirmedFirstSync = false
+    private var openingFrame: OpeningFrame? = null
+    var openingHoldMs = 0L
+        private set
     var normalizedFragments = 0L
         private set
     var skippedLeadingRuns = 0
@@ -79,19 +84,41 @@ internal class Fmp4RecordingTimeline {
      * only box offsets. Keep the original if we never confirmed a playable picture
      * or the output is not seekable. Called after flushing, before publication. */
     fun finish(output: OutputStream) {
-        if (!confirmedFirstSync || pendingVideoRuns.isEmpty() || output !is FileOutputStream) return
+        if (!confirmedFirstSync || output !is FileOutputStream) return
+        if (pendingVideoRuns.isEmpty() && openingFrame == null) return
+        val channel = output.channel
         try {
-            val channel = output.channel
             if (channel.size() != writtenBytes || channel.position() != writtenBytes) return
-            val free = ByteBuffer.wrap(byteArrayOf(0x66, 0x72, 0x65, 0x65))
-            for (offset in pendingVideoRuns) {
-                free.rewind()
-                if (channel.write(free, offset) != 4) break
-                skippedLeadingRuns++
-            }
         } catch (_: IOException) {
-            // Some MediaStore providers reject positional writes. The original
-            // compressed data and all audio remain available in that case.
+            return
+        }
+        val traf = "traf".toByteArray()
+        val free = "free".toByteArray()
+        for (offset in pendingVideoRuns) {
+            if (!channel.replaceHeader(offset, traf, free)) return
+            skippedLeadingRuns++
+        }
+        // Moving the sync point is safe only after ALL earlier video runs are hidden.
+        openingFrame?.let {
+            if (channel.replaceHeader(it.position, it.original, it.held)) openingHoldMs = it.leadMs
+        }
+    }
+
+    /** Unsupported positional writes leave the file alone. Restore a short write
+     * before publication, propagating a failed restore as a real storage error. */
+    private fun FileChannel.replaceHeader(position: Long, original: ByteArray, replacement: ByteArray): Boolean {
+        fun writeAt(buffer: ByteBuffer) {
+            while (buffer.hasRemaining()) {
+                if (write(buffer, position + buffer.position()) <= 0) throw IOException("Short fMP4 header write")
+            }
+        }
+        val buffer = ByteBuffer.wrap(replacement)
+        return try {
+            writeAt(buffer)
+            true
+        } catch (_: IOException) {
+            if (buffer.position() != 0) writeAt(ByteBuffer.wrap(original))
+            false
         }
     }
 
@@ -155,7 +182,7 @@ internal class Fmp4RecordingTimeline {
                         val clock = Clock(ticks, track.scale)
                         firstTimes.putIfAbsent(id, clock)
                         fragments.add(Fragment(traf.start, clock, time.start + 12,
-                            width, track.video, sync))
+                            width, track.video, sync, runs.first()))
                     }
                     require(seen.isNotEmpty())
                     if (seen != tracks.keys) canHideVideo = false
@@ -188,6 +215,10 @@ internal class Fmp4RecordingTimeline {
         if (inspectingPrefix) {
             when {
                 firstKey != null -> {
+                    if (skipped > 0 || pendingVideoRuns.isNotEmpty()) {
+                        val lead = firstKey.clock.ticks - start.at(firstKey.clock.scale)
+                        openingFrame = media.openingFrame(firstKey, lead, base)
+                    }
                     inspectingPrefix = false
                     confirmedFirstSync = true
                 }
@@ -270,6 +301,42 @@ internal class Fmp4RecordingTimeline {
             var offset = 16
             for (mask in intArrayOf(2, 8, 16)) if (flags and mask != 0) offset += 4
             return if (int(header, offset) and 0x10000 != 0) false else null
+        }
+
+        /**
+         * mpv may trim audio until the first displayed picture. For a confirmed
+         * independent frame with its own duration, display it over the missing
+         * prefix. Moving its decode time back by exactly the duration increase
+         * preserves every subsequent DTS and PTS. No media samples are rewritten.
+         */
+        fun openingFrame(frame: Fragment, lead: Long, base: Long): OpeningFrame? {
+            val run = frame.run
+            val scale = frame.clock.scale
+            if (lead !in 1..(10 * scale) || frame.timePos + frame.width != run.start) return null
+            // data offset, first-sample flags, per-sample duration and size, optional CTS.
+            val flags = int(run, 8)
+            if (flags ushr 24 > 1) return null
+            val stride = when (flags and 0xffffff) {
+                0x305 -> 8
+                0xb05 -> 12
+                else -> return null
+            }
+            val count = int(run, 12)
+            if (count <= 0 || run.size.toLong() != 24L + stride.toLong() * count) return null
+            if (int(run, 20) and 0x03010000 != 0x02000000 || int(run, 28) <= 0) return null
+            val duration = int(run, 24)
+            if (duration <= 0 || duration + lead > Int.MAX_VALUE) return null
+            if (stride == 12 && int(run, 32).toLong() !in 0..scale) return null
+            // Keep just the adjacent tfdt value and trun prefix (at most 44 bytes).
+            val original = ByteArray(frame.width + 24 + stride) { byte(frame.timePos + it).toByte() }
+            val clock = ByteBuffer.wrap(original)
+            if (frame.width == 8) clock.putLong(lead) else clock.putInt(lead.toInt())
+            val held = original.copyOf()
+            held.fill(0, 0, frame.width)
+            val edit = ByteBuffer.wrap(held)
+            edit.putInt(frame.width + 24, (duration + lead).toInt())
+            if (stride == 12) edit.putInt(frame.width + 32, 0)
+            return OpeningFrame(base + frame.timePos, original, held, lead * 1_000L / scale)
         }
 
         fun writeRange(start: Int, end: Int, out: OutputStream) {
