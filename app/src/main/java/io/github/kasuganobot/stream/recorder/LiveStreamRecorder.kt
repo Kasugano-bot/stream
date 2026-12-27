@@ -448,7 +448,9 @@ class LiveStreamRecorder private constructor(
         )
         session.countingStream = countingWriter
 
-        val muxer = FlvRecordingMuxer()
+        val muxer = FlvRecordingMuxer { gapMs ->
+            session.recordUnrecoverableGap("续录时直播时间跳过约 ${gapMs} 毫秒，录像可能不完整")
+        }
         var currentStream = session.initialStream
         var tapQueue = session.currentFlvTapQueue ?: FlvTapEventQueue().also { session.currentFlvTapQueue = it }
         var tapAttachment = session.initialFlvAttachment
@@ -5060,7 +5062,7 @@ class LiveStreamRecorder private constructor(
         val gaps = session.totalUnresolvedGapCount()
         return when {
             upstreamErr != null -> "录制因流中断提前结束，已保留此前片段：$upstreamErr"
-            gapWarning != null -> if (gaps > 1L) "$gapWarning（共 $gaps 处分片缺失）" else gapWarning
+            gapWarning != null -> if (gaps > 1L) "$gapWarning（共 $gaps 处不连续）" else gapWarning
             gaps > 0L -> "录制过程中有 $gaps 处分片未能写入，已保留其余内容"
             else -> null
         }

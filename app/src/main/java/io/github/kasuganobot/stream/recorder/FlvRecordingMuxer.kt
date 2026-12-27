@@ -5,7 +5,6 @@ import io.github.kasuganobot.stream.player.FlvConstants
 import io.github.kasuganobot.stream.player.FlvTag
 import io.github.kasuganobot.stream.player.FlvTagSplicer
 import java.io.OutputStream
-import java.util.zip.CRC32
 
 /**
  * Single-writer, keyframe-aligned FLV recording muxer capable of:
@@ -18,7 +17,9 @@ import java.util.zip.CRC32
  *    recoveries, and `Tap <-> Standalone` pause-bridge handovers with GOP overlap deduplication,
  *    in-band AVC `SPS/PPS` injection on config changes, and strictly monotonic per-track timestamps.
  */
-internal class FlvRecordingMuxer {
+internal class FlvRecordingMuxer(
+    private val onHandoverGap: (Long) -> Unit = {}
+) {
 
     private val scratch11 = ByteArray(11)
 
@@ -51,11 +52,8 @@ internal class FlvRecordingMuxer {
     private var lastOutVideoTs: Long = -1L
     private var lastOutAudioTs: Long = -1L
 
-    // Re-enabling a video track can reopen the same Media3 source at the last GOP. Keep a
-    // fingerprint, never a full keyframe, and compare only at a confirmed same-source reset.
-    private val keyCrc = CRC32()
-    private var lastKeyTs = -1L
-    private var lastKeyCrc = -1L
+    private val keyframes = FlvKeyframeHistory()
+    private var lastKeyGeneration: Long? = null
     private var skipVideoThrough = -1L
     private var skipAudioThrough = -1L
 
@@ -129,9 +127,8 @@ internal class FlvRecordingMuxer {
                 if (isSequenceHeader) {
                     videoSeqHeaderTagRaw = raw
                     if (headerEmitted) {
-                        val newPayload = extractTagPayload(raw)
                         val prevPayload = emittedVideoSeqPayload
-                        if (prevPayload != null && !newPayload.contentEquals(prevPayload)) {
+                        if (prevPayload != null && !payloadMatches(raw, prevPayload)) {
                             waitingKeyframe = true
                         }
                     }
@@ -150,24 +147,32 @@ internal class FlvRecordingMuxer {
             else -> return
         }
 
+        val videoKey = type == FlvConstants.TAG_VIDEO && isKeyframe
+        val fingerprint = if (videoKey) keyframes.fingerprint(raw, videoSeqHeaderTagRaw) else 0L
         if (!headerEmitted) {
             if (!shouldUngateInitialStart(type, timestampMs, isKeyframe)) {
                 return
             }
             emitInitialHeaderAndBootstrapTags(firstRawTs = timestampMs, firstTagType = type, out = out)
         } else if (waitingKeyframe) {
-            if (!generationEpochCalibrated && type == FlvConstants.TAG_VIDEO && isKeyframe &&
-                timestampMs == lastKeyTs && timestampMs >= prevGenerationLastRawVideoTs - OVERLAP_WINDOW_MS &&
-                keyFingerprint(raw) == lastKeyCrc &&
-                videoSeqHeaderTagRaw?.let { extractTagPayload(it).contentEquals(emittedVideoSeqPayload) } != false
+            if (!generationEpochCalibrated && videoKey &&
+                timestampMs in (prevGenerationLastRawVideoTs - OVERLAP_WINDOW_MS)..prevGenerationLastRawVideoTs &&
+                (sourceGeneration == lastKeyGeneration || timestampMs > RESET_TO_ZERO_MAX_RAW_TS_MS) &&
+                videoSeqHeaderTagRaw?.let { payloadMatches(it, emittedVideoSeqPayload) } != false
             ) {
-                // The decoder reference frame is already in the file. Retain the original epoch
-                // and the unseen tail of that GOP, even when audio and video stop at different DTS.
-                skipVideoThrough = prevGenerationLastRawVideoTs
-                skipAudioThrough = prevGenerationLastRawAudioTs
-                generationEpochCalibrated = true
-                waitingKeyframe = false
-                return
+                when (keyframes.match(timestampMs, fingerprint)) {
+                    FlvKeyframeHistory.Match.EARLIER -> return // Keep waiting for the last recorded GOP.
+                    FlvKeyframeHistory.Match.LATEST -> {
+                        // The decoder reference is already in the file. The two tracks can have
+                        // stopped at different times, so trim each one up to its own last tag.
+                        skipVideoThrough = prevGenerationLastRawVideoTs
+                        skipAudioThrough = prevGenerationLastRawAudioTs
+                        generationEpochCalibrated = true
+                        waitingKeyframe = false
+                        return
+                    }
+                    FlvKeyframeHistory.Match.NONE -> Unit
+                }
             }
             if (!tryUngateContinuation(type, timestampMs, isKeyframe)) return
         }
@@ -176,8 +181,11 @@ internal class FlvRecordingMuxer {
             if (timestampMs <= skipVideoThrough) return
             skipVideoThrough = -1L
             if (isKeyframe) {
-                lastKeyTs = timestampMs
-                lastKeyCrc = keyFingerprint(raw)
+                if (videoSeqHeaderTagRaw?.let { payloadMatches(it, emittedVideoSeqPayload) } == false) {
+                    keyframes.clear()
+                }
+                keyframes.record(timestampMs, fingerprint)
+                lastKeyGeneration = sourceGeneration
             }
         } else {
             if (timestampMs <= skipAudioThrough) return
@@ -194,12 +202,6 @@ internal class FlvRecordingMuxer {
         )
     }
 
-    private fun keyFingerprint(raw: ByteArray): Long {
-        keyCrc.reset()
-        keyCrc.update(raw)
-        return keyCrc.value
-    }
-
     private fun checkSourceGeneration(sourceGeneration: Long, bootstrapReceived: Boolean = false) {
         if (!hasSourceGeneration) {
             hasSourceGeneration = true
@@ -208,8 +210,10 @@ internal class FlvRecordingMuxer {
         }
         if (sourceGeneration == activeSourceGeneration) {
             if (!bootstrapReceived || !headerEmitted) return
-        } else {
-            lastKeyTs = -1L
+        } else if (sourceGeneration >= 0 && activeSourceGeneration >= 0) {
+            // Positive generations are distinct player sources. The recorder uses negative
+            // generations when it temporarily owns the connection while playback is stopped.
+            keyframes.clear()
         }
         skipVideoThrough = -1L
         skipAudioThrough = -1L
@@ -289,12 +293,15 @@ internal class FlvRecordingMuxer {
         if (generationEpochCalibrated) return
         val maxLastOut = maxOf(lastOutVideoTs, lastOutAudioTs).coerceAtLeast(0L)
         val projectedTs = rawTs + epochOffsetMs
-        val keepSameEpoch = prevRawTs >= 0L &&
-            rawTs > prevRawTs &&
-            (rawTs - prevRawTs) <= CONTINUOUS_AHEAD_WINDOW_MS &&
-            projectedTs > maxLastOut
-        if (!keepSameEpoch) {
+        val step = projectedTs - maxLastOut
+        val sameClock = prevRawTs >= 0L && rawTs > prevRawTs &&
+            rawTs - prevRawTs <= CONTINUOUS_AHEAD_WINDOW_MS
+        // An interruption can put the next key several seconds ahead. Preserve short timing
+        // variations, but never write the entire disconnected interval as a frozen frame.
+        if (!sameClock || step <= 0L || step > MAX_HANDOVER_STEP_MS) {
+            if (sameClock && step > MAX_HANDOVER_STEP_MS) onHandoverGap(step)
             epochOffsetMs = (maxLastOut + REBASE_STEP_MS) - rawTs
+            keyframes.clear()
         }
         generationEpochCalibrated = true
     }
@@ -381,9 +388,8 @@ internal class FlvRecordingMuxer {
                 var tagToWrite = raw
                 val vidSeqRaw = videoSeqHeaderTagRaw
                 if (vidSeqRaw != null) {
-                    val seqPayload = extractTagPayload(vidSeqRaw)
-                    val prevPayload = emittedVideoSeqPayload
-                    if (prevPayload == null || !seqPayload.contentEquals(prevPayload)) {
+                    if (!payloadMatches(vidSeqRaw, emittedVideoSeqPayload)) {
+                        val seqPayload = extractTagPayload(vidSeqRaw)
                         writeTagWithTimestamp(vidSeqRaw, outTs, out)
                         emittedVideoSeqPayload = seqPayload
                         if (isKeyframe) {
@@ -418,11 +424,9 @@ internal class FlvRecordingMuxer {
                 }
                 val audSeqRaw = audioSeqHeaderTagRaw
                 if (audSeqRaw != null) {
-                    val seqPayload = extractTagPayload(audSeqRaw)
-                    val prevPayload = emittedAudioSeqPayload
-                    if (prevPayload == null || !seqPayload.contentEquals(prevPayload)) {
+                    if (!payloadMatches(audSeqRaw, emittedAudioSeqPayload)) {
                         writeTagWithTimestamp(audSeqRaw, outTs, out)
-                        emittedAudioSeqPayload = seqPayload
+                        emittedAudioSeqPayload = extractTagPayload(audSeqRaw)
                     }
                 }
                 writeTagWithTimestamp(raw, outTs, out)
@@ -458,6 +462,7 @@ internal class FlvRecordingMuxer {
         private const val PURE_AUDIO_SAFETY_SPAN_MS = 600L
 
         private const val CONTINUOUS_AHEAD_WINDOW_MS = 12_000L
+        private const val MAX_HANDOVER_STEP_MS = 500L
         private const val OVERLAP_WINDOW_MS = 10_000L
         private const val RESET_TO_ZERO_MAX_RAW_TS_MS = 2_500L
         private const val REBASE_STEP_MS = 33L
@@ -477,6 +482,13 @@ internal class FlvRecordingMuxer {
             0x00,
             0x00
         )
+
+        // The header normally stays unchanged for thousands of media tags. Compare in place.
+        private fun payloadMatches(raw: ByteArray, previous: ByteArray?): Boolean {
+            if (previous == null || raw.size - MIN_FLV_TAG_BYTES != previous.size) return false
+            for (i in previous.indices) if (raw[11 + i] != previous[i]) return false
+            return true
+        }
 
         private fun extractTagPayload(raw: ByteArray): ByteArray {
             if (raw.size <= MIN_FLV_TAG_BYTES) return ByteArray(0)

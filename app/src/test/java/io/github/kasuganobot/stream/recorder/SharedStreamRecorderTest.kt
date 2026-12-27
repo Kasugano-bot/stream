@@ -228,6 +228,115 @@ class SharedStreamRecorderTest {
     }
 
     @Test
+    fun flvBridgeSkipsThreeRepeatedGopsEvenWhenCdnRewritesSeiAndKeepsFreshAudioAndVideo() {
+        val header = makeFlvHeader(0x05)
+        val seq = makeAvcSeqHeaderTag(0, byteArrayOf(0x67, 0x42, 0, 31), byteArrayOf(0x68, 1))
+        val boot = FlvTapBootstrap(1, header, null, seq, null, true, true)
+        val gaps = mutableListOf<Long>()
+        val muxer = FlvRecordingMuxer { gaps.add(it) }
+        val out = ByteArrayOutputStream()
+        fun send(gen: Long, raw: ByteArray) {
+            val reader = FlvDemuxer()
+            reader.push(header)
+            reader.push(raw)
+            assertTrue(reader.skipHeader())
+            val tag = reader.nextTag()!!
+            muxer.onFlvTag(gen, raw, tag.type, tag.timestampMs, tag.ptsMs, tag.isKeyframe, tag.isSequenceHeader, out)
+        }
+        fun key(ts: Long, metadata: Byte, frame: Byte) = makeRawFlvTag(
+            FlvConstants.TAG_VIDEO, ts, byteArrayOf(
+                0x17, 1, 0, 0, 0,
+                0, 0, 0, 2, 0x06, metadata,
+                0, 0, 0, 2, 0x65, frame
+            )
+        )
+        fun snapshot(): List<FlvTag> {
+            val demux = FlvDemuxer()
+            demux.push(out.toByteArray())
+            assertTrue(demux.skipHeader())
+            return drainAllTags(demux).filterNot { it.isSequenceHeader }
+        }
+        muxer.onBootstrap(boot)
+        send(1, key(11_048_220, 1, 10))
+        // The independent pull starts during the previous GOP and can supply its unseen tail.
+        send(-1, key(11_048_220, 2, 10))
+        send(-1, makeAvcNaluTag(11_048_237, false, byteArrayOf(0x41, 11)))
+        send(-1, key(11_050_205, 2, 12))
+        send(-1, key(11_052_190, 2, 13))
+        send(-1, key(11_054_176, 2, 14))
+        send(-1, makeAvcNaluTag(11_056_094, false, byteArrayOf(0x41, 15)))
+        send(-1, makeAacRawTag(11_056_100, 16))
+        val sizeBefore = out.size()
+        // On resume the actual player can deliver both an attachment and an open reset.
+        val resumed = FlvTapBootstrap(6, header, null, seq, null, true, true)
+        muxer.onBootstrap(resumed)
+        muxer.onBootstrap(resumed)
+        send(6, key(11_050_205, 3, 12))
+        send(6, makeAacRawTag(11_050_226, 17))
+        send(6, key(11_052_190, 3, 13))
+        send(6, key(11_054_176, 3, 14))
+        send(6, makeAvcNaluTag(11_056_094, false, byteArrayOf(0x41, 15)))
+        send(6, makeAacRawTag(11_056_100, 16))
+        assertEquals("Replayed video and audio must not be recorded twice", sizeBefore, out.size())
+        send(6, makeAvcNaluTag(11_056_111, false, byteArrayOf(0x41, 18)))
+        send(6, makeAacRawTag(11_056_123, 19))
+        send(6, key(11_056_161, 3, 20))
+        assertEquals(
+            listOf(0L, 17L, 1985L, 3970L, 5956L, 7874L, 7880L, 7891L, 7903L, 7941L),
+            snapshot().map { it.timestampMs }
+        )
+        assertTrue(gaps.isEmpty())
+    }
+
+    @Test
+    fun flvConnectionGapIsReportedAndRemovedFromTheOutputTimelineOnlyOnHandover() {
+        val gaps = mutableListOf<Long>()
+        val muxer = FlvRecordingMuxer { gaps.add(it) }
+        val out = ByteArrayOutputStream()
+        fun send(gen: Long, ts: Long, frame: Byte) {
+            val raw = makeAvcNaluTag(ts, true, byteArrayOf(0x65, frame))
+            muxer.onFlvTag(gen, raw, FlvConstants.TAG_VIDEO, ts, ts, true, false, out)
+        }
+        send(1, 10_000, 1)
+        send(1, 12_000, 2)
+        send(-1, 23_111, 3)
+        send(-1, 25_111, 4)
+        send(2, 25_178, 5)
+        // Reusing a picture at a new timestamp should not discard a genuinely repeated scene.
+        send(2, 25_211, 5)
+        val reader = FlvDemuxer()
+        reader.push(out.toByteArray())
+        assertTrue(reader.skipHeader())
+        assertEquals(listOf(0L, 2000L, 2033L, 4033L, 4100L, 4133L), drainAllTags(reader).map { it.timestampMs })
+        assertEquals(listOf(11_111L), gaps)
+    }
+
+    @Test
+    fun flvFingerprintRequiresMatchingDtsAndAllSlicesAndFallsBackOnBadLengths() {
+        val window = FlvKeyframeHistory()
+        val seq = makeAvcSeqHeaderTag(0L, byteArrayOf(0x67, 0x42, 0, 31), byteArrayOf(0x68, 1))
+        fun fingerprint(slice: Byte, size: Byte) = window.fingerprint(
+            makeRawFlvTag(FlvConstants.TAG_VIDEO, 80_000L, byteArrayOf(
+                0x17, 1, 0, 0, 0,
+                0, 0, 0, 2, 0x65, 7,
+                0, 0, 0, size, 0x65, slice
+            )), seq
+        )
+        val original = fingerprint(11, 2)
+        window.record(80_000, original)
+        assertEquals(FlvKeyframeHistory.Match.NONE, window.match(80_001, original))
+        assertEquals(FlvKeyframeHistory.Match.NONE, window.match(80_000, fingerprint(12, 2)))
+        assertEquals(FlvKeyframeHistory.Match.NONE, window.match(80_000, fingerprint(11, 127)))
+        assertEquals(FlvKeyframeHistory.Match.NONE, window.match(80_000, fingerprint(11, 0)))
+        repeat(40) { window.record(81_000L + it, original) }
+        assertEquals(FlvKeyframeHistory.Match.NONE, window.match(80_000, original))
+        assertEquals(FlvKeyframeHistory.Match.EARLIER, window.match(81_037, original))
+        assertEquals(FlvKeyframeHistory.Match.LATEST, window.match(81_039, original))
+        window.clear()
+        assertEquals(FlvKeyframeHistory.Match.NONE, window.match(81_039, original))
+    }
+
+    @Test
     fun flvSharedTapHandlesSourceResetTimestampResetAndInjectsChangedInBandAvcSpsPps() {
         val recorderHttpCalls = AtomicInteger(0)
         val listenerRef = AtomicReference<FlvStreamTapListener?>(null)
