@@ -3675,7 +3675,7 @@ class RecorderIssue1RegressionTest {
             callFactory = fakeCallFactory { request ->
                 opens++
                 offline = true // Drop the network at EOF on each connection.
-                binaryResponse(request, buildMinimalFlvBytes())
+                binaryResponse(request, buildMinimalFlvBytes(videoTs = 1_000L + (opens - 1) * 2_000L))
             },
             sinkFactory = createTempSinkFactory {},
             recorderDispatcher = StandardTestDispatcher(testScheduler),
@@ -18422,7 +18422,7 @@ class RecorderIssue1RegressionTest {
         }
     }
 
-    private fun buildMinimalFlvBytes(): ByteArray {
+    private fun buildMinimalFlvBytes(videoTs: Long = 1_000L): ByteArray {
         fun makeTag(type: Int, ts: Long, data: ByteArray): ByteArray {
             val out = ByteArray(11 + data.size + 4)
             out[0] = type.toByte()
@@ -18454,8 +18454,8 @@ class RecorderIssue1RegressionTest {
             write(header)
             write(makeTag(FlvConstants.TAG_VIDEO, 0L, byteArrayOf(0x17, 0x00, 0x01, 0x64)))
             write(makeTag(FlvConstants.TAG_AUDIO, 0L, byteArrayOf(0xAF.toByte(), 0x00, 0x12, 0x10)))
-            write(makeTag(FlvConstants.TAG_VIDEO, 1000L, byteArrayOf(0x17, 0x01, 0, 0, 0, 0x11)))
-            write(makeTag(FlvConstants.TAG_AUDIO, 1020L, byteArrayOf(0xAF.toByte(), 0x01, 0x22)))
+            write(makeTag(FlvConstants.TAG_VIDEO, videoTs, byteArrayOf(0x17, 0x01, 0, 0, 0, 0x11)))
+            write(makeTag(FlvConstants.TAG_AUDIO, videoTs + 20L, byteArrayOf(0xAF.toByte(), 0x01, 0x22)))
         }.toByteArray()
     }
 
