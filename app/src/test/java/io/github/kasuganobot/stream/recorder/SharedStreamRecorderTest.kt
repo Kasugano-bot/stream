@@ -22,6 +22,7 @@ import io.github.kasuganobot.stream.core.platform.LiveStreamTapProvider
 import io.github.kasuganobot.stream.core.platform.LiveStreamTapSubscription
 import io.github.kasuganobot.stream.player.FlvConstants
 import io.github.kasuganobot.stream.player.FlvDemuxer
+import io.github.kasuganobot.stream.player.FlvKeyframeHistory
 import io.github.kasuganobot.stream.player.FlvTag
 import io.github.kasuganobot.stream.player.FlvTagSplicer
 import io.github.kasuganobot.stream.player.HlsStreamTapHub
@@ -286,6 +287,53 @@ class SharedStreamRecorderTest {
             snapshot().map { it.timestampMs }
         )
         assertTrue(gaps.isEmpty())
+    }
+
+    @Test
+    fun renewingFlvInPlaceTrimsAllConfirmedDuplicatesBeforeForwardingToPlaybackAndRecording() {
+        val header = makeFlvHeader(0x05)
+        val seq = makeAvcSeqHeaderTag(0L, byteArrayOf(0x67, 0x42, 0, 31), byteArrayOf(0x68, 1))
+        val audio = makeAacSeqHeaderTag(0L, byteArrayOf(0x12, 0x10))
+        fun key(ts: Long, metadata: Byte, frame: Byte) = makeRawFlvTag(
+            FlvConstants.TAG_VIDEO, ts, byteArrayOf(
+                0x17, 1, 0, 0, 0, 0, 0, 0, 2, 0x06, metadata, 0, 0, 0, 2, 0x65, frame
+            )
+        )
+        fun segment(metadata: Byte) = header + seq + audio +
+            key(10_000, metadata, 0x18) + makeAacRawTag(10_012, 0x11) +
+            key(12_000, metadata, 0x19) + makeAacRawTag(12_012, 0x12) +
+            key(14_000, metadata, 0x20) + makeAacRawTag(14_012, 0x13) +
+            makeAvcNaluTag(14_033, false, byteArrayOf(0x41, 0x21))
+        val recorded = ByteArrayOutputStream()
+        val playback = ByteArrayOutputStream()
+        val muxer = FlvRecordingMuxer()
+        val splicer = FlvTagSplicer(
+            onHeaderEmitted = { muxer.onFlvHeader(1L, it) },
+            onTagEmitted = { tag ->
+                muxer.onFlvTag(
+                    1L, tag.raw, tag.type, tag.timestampMs, tag.ptsMs, tag.isKeyframe,
+                    tag.isSequenceHeader, recorded
+                )
+            }
+        )
+        splicer.processChunk(segment(1), out = playback)
+        splicer.beginContinuationSegment()
+        val before = recorded.size()
+        splicer.processChunk(segment(2), out = playback)
+        assertEquals(before, recorded.size())
+        val fresh = makeAacRawTag(14_035, 0x14) +
+            makeAvcNaluTag(14_066, false, byteArrayOf(0x41, 0x22)) +
+            key(16_000, 2, 0x24)
+        splicer.processChunk(fresh, out = playback)
+        fun times(out: ByteArrayOutputStream): List<Long> {
+            val reader = FlvDemuxer()
+            reader.push(out.toByteArray())
+            assertTrue(reader.skipHeader())
+            return drainAllTags(reader).filterNot { it.isSequenceHeader }.map { it.timestampMs }
+        }
+        val expected = listOf(0L, 12L, 2000L, 2012L, 4000L, 4012L, 4033L, 4035L, 4066L, 6000L)
+        assertEquals(expected, times(playback).map { it - 10_000L })
+        assertEquals(expected, times(recorded))
     }
 
     @Test

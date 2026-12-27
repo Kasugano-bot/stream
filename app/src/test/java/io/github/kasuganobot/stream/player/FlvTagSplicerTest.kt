@@ -406,6 +406,26 @@ class FlvTagSplicerTest {
     }
 
     @Test
+    fun replayAfterAnEarlierClockResetKeepsTheOffsetOnlyForTheMatchingSource() {
+        val splicer = FlvTagSplicer()
+        val out = ByteArrayOutputStream()
+        fun key(time: Long) = makeAvcTag(time, 0, true)
+        fun inter(time: Long) = makeAvcTag(time, 0, false)
+        val seq = makeAvcTag(0, 0, true, true)
+        splicer.processChunk(flvHeader() + seq + key(100_000), out = out)
+        splicer.beginContinuationSegment()
+        splicer.processChunk(flvHeader() + seq + key(0) + key(5000) + inter(5033), out = out)
+        assertEquals(105_066L, splicer.timeline.lastVideoTs)
+        splicer.beginContinuationSegment()
+        splicer.processChunk(flvHeader() + seq + key(5000) + inter(5033) + inter(5066), out = out)
+        assertEquals(105_099L, splicer.timeline.lastVideoTs)
+        assertEquals(
+            listOf(100_000L, 100_033L, 105_033L, 105_066L, 105_099L),
+            parseAllTagsFromValidFlv(out.toByteArray()).filterNot { it.isSequenceHeader }.map { it.timestampMs }
+        )
+    }
+
+    @Test
     fun demuxerSkipsMidStreamResent13ByteFlvHeaderWithoutCorruptingDemuxing() {
         val streamWithMidStreamHeader = ByteArrayOutputStream().apply {
             write(flvHeader())

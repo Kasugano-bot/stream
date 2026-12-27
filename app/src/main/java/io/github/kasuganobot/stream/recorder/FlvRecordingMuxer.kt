@@ -2,6 +2,7 @@ package io.github.kasuganobot.stream.recorder
 
 import io.github.kasuganobot.stream.core.platform.FlvTapBootstrap
 import io.github.kasuganobot.stream.player.FlvConstants
+import io.github.kasuganobot.stream.player.FlvKeyframeHistory
 import io.github.kasuganobot.stream.player.FlvTag
 import io.github.kasuganobot.stream.player.FlvTagSplicer
 import java.io.OutputStream

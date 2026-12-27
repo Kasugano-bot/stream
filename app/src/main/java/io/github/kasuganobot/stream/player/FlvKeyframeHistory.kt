@@ -1,6 +1,5 @@
-package io.github.kasuganobot.stream.recorder
+package io.github.kasuganobot.stream.player
 
-import io.github.kasuganobot.stream.player.FlvTagSplicer
 import java.util.zip.CRC32
 
 /**
@@ -40,19 +39,22 @@ internal class FlvKeyframeHistory {
     /**
      * Some CDNs rewrite AVC SEI (per-connection metadata) even on an identical keyframe.
      * Keep the composition offset, every slice and in-band parameter set in the comparison.
-     * For other codecs, malformed lengths or no IDR, require the original packet to match.
+     * For other codecs, malformed lengths or no IDR, compare the entire FLV payload.
+     * The enclosing FLV timestamp is matched separately, before any output time adjustment.
      */
-    fun fingerprint(raw: ByteArray, sequence: ByteArray?): Long {
-        if (FlvTagSplicer.isStandardAvcNaluPacket(raw, 0, raw.size) &&
+    fun fingerprint(
+        raw: ByteArray, sequence: ByteArray?, offset: Int = 0, length: Int = raw.size - offset
+    ): Long {
+        if (FlvTagSplicer.isStandardAvcNaluPacket(raw, offset, length) &&
             sequence != null && sequence.size >= 25 &&
             (sequence[11].toInt() and 0x8F) == 7 && sequence[12].toInt() == 0 &&
             sequence[16].toInt() == 1 && (sequence[20].toInt() and 3) == 3
         ) {
-            val end = raw.size - 4
-            var pos = 16 // 11-byte FLV header and 5-byte AVC packet header
+            val end = offset + length - 4
+            var pos = offset + 16 // 11-byte FLV header and 5-byte AVC packet header
             var idr = false
             crc.reset()
-            crc.update(raw, 11, 5)
+            crc.update(raw, offset + 11, 5)
             while (pos + 4 < end) {
                 val length = (raw[pos].toInt() shl 24) or
                     ((raw[pos + 1].toInt() and 255) shl 16) or
@@ -66,7 +68,7 @@ internal class FlvKeyframeHistory {
             if (pos == end && idr) return crc.value or (1L shl 32)
         }
         crc.reset()
-        crc.update(raw)
+        if (length > 15) crc.update(raw, offset + 11, length - 15)
         return crc.value
     }
 }

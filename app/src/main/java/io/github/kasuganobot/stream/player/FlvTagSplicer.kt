@@ -619,6 +619,9 @@ class FlvTagSplicer(
         private set
     private var segmentTsOffsetMs: Long = 0L
     private var skippedOverlapKeyframes: Int = 0
+    private val keyframes = FlvKeyframeHistory()
+    private var lastKeyOffsetMs = 0L
+    private var continuingMatchedGop = false
 
     private var lastVideoSeqHeaderConfig: ByteArray? = null
     private var lastAudioSeqHeaderConfig: ByteArray? = null
@@ -712,6 +715,7 @@ class FlvTagSplicer(
         }
         demuxer.reset()
         skippedOverlapKeyframes = 0
+        continuingMatchedGop = false
         segmentTsOffsetMs = 0L
         pendingVideoSeqHeaderTag = null
         pendingAudioSeqHeaderTag = null
@@ -811,6 +815,26 @@ class FlvTagSplicer(
                     val isTimestampResetToZero = rawTs == 0L ||
                         (refLastTs > RESET_TO_ZERO_MAX_RAW_TS_MS && rawTs <= RESET_TO_ZERO_MAX_RAW_TS_MS)
 
+                    // The renewed connection may replay several GOPs, not just the last one.
+                    // Match before rewriting timestamps or forwarding anything to the recording tap.
+                    if (slice.type == FlvConstants.TAG_VIDEO && rawTs > RESET_TO_ZERO_MAX_RAW_TS_MS &&
+                        pendingVideoSeqHeaderTag == null && rawTs + lastKeyOffsetMs <= refLastTs
+                    ) {
+                        val signature = keyframes.fingerprint(
+                            slice.buffer, latestVideoSeqHeaderTagRaw, slice.offset, slice.length
+                        )
+                        when (keyframes.match(rawTs, signature)) {
+                            FlvKeyframeHistory.Match.EARLIER -> return@forEachNextTagSlice
+                            FlvKeyframeHistory.Match.LATEST -> {
+                                segmentTsOffsetMs = lastKeyOffsetMs
+                                continuingMatchedGop = true
+                                waitingKeyframe = false
+                                return@forEachNextTagSlice
+                            }
+                            FlvKeyframeHistory.Match.NONE -> Unit
+                        }
+                    }
+
                     when {
                         // Case A — Ahead within normal continuous window: same CDN epoch, strictly ahead!
                         rawTs > refLastTs && rawTs <= refLastTs + CONTINUOUS_AHEAD_WINDOW_MS -> {
@@ -820,7 +844,7 @@ class FlvTagSplicer(
 
                         // Case B — Small same-epoch GOP overlap (distinguished from reset-to-0 stream):
                         // skip at most 1 overlapping keyframe so if the next burst keyframe is > refLastTs, 0 shift is needed.
-                        !isTimestampResetToZero &&
+                        !isTimestampResetToZero && pendingVideoSeqHeaderTag == null &&
                             rawTs in (refLastTs - OVERLAP_WINDOW_MS)..refLastTs &&
                             skippedOverlapKeyframes < 1 -> {
                             skippedOverlapKeyframes += 1
@@ -832,6 +856,7 @@ class FlvTagSplicer(
                         else -> {
                             val maxTimelineTs = maxOf(timeline.lastVideoTs, timeline.lastAudioTs)
                             segmentTsOffsetMs = (maxTimelineTs + REBASE_STEP_MS) - rawTs
+                            keyframes.clear()
                             waitingKeyframe = false
                         }
                     }
@@ -840,13 +865,14 @@ class FlvTagSplicer(
                 if (slice.type == FlvConstants.TAG_VIDEO && !timeline.hasVideo && !slice.isKeyframe) {
                     return@forEachNextTagSlice
                 }
-                if (segmentTsOffsetMs == 0L && !timeline.isAhead(slice.type, slice.timestampMs)) {
+                val projected = slice.timestampMs + segmentTsOffsetMs
+                if ((segmentTsOffsetMs == 0L || continuingMatchedGop) && !timeline.isAhead(slice.type, projected)) {
                     val trackLastTs = when (slice.type) {
                         FlvConstants.TAG_VIDEO -> timeline.lastVideoTs
                         FlvConstants.TAG_AUDIO -> timeline.lastAudioTs
                         else -> 0L
                     }
-                    if (slice.timestampMs >= trackLastTs - OVERLAP_WINDOW_MS) {
+                    if (projected >= trackLastTs - OVERLAP_WINDOW_MS) {
                         // Drop residual overlapping pre-keyframe audio/video tag from same epoch
                         return@forEachNextTagSlice
                     }
@@ -869,6 +895,8 @@ class FlvTagSplicer(
                 // Mid-segment upstream reset timestamps backward by > 10s relative to track's last timestamp
                 val maxTimelineTs = maxOf(timeline.lastVideoTs, timeline.lastAudioTs)
                 segmentTsOffsetMs = (maxTimelineTs + REBASE_STEP_MS) - slice.timestampMs
+                keyframes.clear()
+                continuingMatchedGop = false
                 projectedTs = slice.timestampMs + segmentTsOffsetMs
             }
 
@@ -1186,6 +1214,17 @@ class FlvTagSplicer(
         }
         telemetryCounters?.onMediaTagEmitted(type, length, timestampMs, isSequenceHeader)
         out.write(buffer, offset, length)
+        if (type == FlvConstants.TAG_VIDEO) {
+            if (isSequenceHeader) {
+                keyframes.clear()
+            } else if (isKeyframe && length > 15) {
+                lastKeyOffsetMs = segmentTsOffsetMs
+                keyframes.record(
+                    timestampMs - segmentTsOffsetMs,
+                    keyframes.fingerprint(buffer, latestVideoSeqHeaderTagRaw, offset, length)
+                )
+            }
+        }
         if (!isSequenceHeader && length > 15 && (type == FlvConstants.TAG_AUDIO || type == FlvConstants.TAG_VIDEO)) {
             emittedMediaTags++
         }
