@@ -1228,7 +1228,8 @@ internal class HlsSegmentTracker {
      */
     fun resetForNewSourceScope(
         preserveRecentDedupKeys: Boolean = false,
-        newSourceScopeKey: String = ""
+        newSourceScopeKey: String = "",
+        retainExactPositions: Boolean = false
     ) {
         if (!activeScopeLedger.isEmpty && activeScopeKey.isNotEmpty()) {
             archivedScopeLedgers[activeScopeKey] = activeScopeLedger
@@ -1239,7 +1240,9 @@ internal class HlsSegmentTracker {
         writtenInitMapKey = null
         writtenInitMapCommitVersion = 0L
         writtenInitMapSatisfiedMinVersion = 0L
-        if (preserveRecentDedupKeys) {
+        if (retainExactPositions) {
+            recentSegmentKeys.retainKnownPositions()
+        } else if (preserveRecentDedupKeys) {
             recentSegmentKeys.forgetPositions()
         } else {
             recentSegmentKeys.clear()
@@ -1451,7 +1454,9 @@ internal class HlsSegmentTracker {
         sourceScopeKey: String = ""
     ): Boolean {
         val matchesActiveScope = sourceScopeKey.isEmpty() || sourceScopeKey == activeScopeKey
-        if (matchesActiveScope && recentSegmentKeys.contains(dedupKey, sequenceNumber)) return true
+        if (matchesActiveScope && (recentSegmentKeys.contains(dedupKey, sequenceNumber) ||
+                stagedWithoutSequenceMatch(sequenceNumber, dedupKey))
+        ) return true
         if (sequenceNumber != null) {
             val ledger = ledgerForQuery(sourceScopeKey) ?: return false
             if (ledger.hasCommittedFull(sequenceNumber)) return true
@@ -1495,6 +1500,9 @@ internal class HlsSegmentTracker {
         enforceMonotonicSequence: Boolean = false,
         sourceScopeKey: String = ""
     ): Boolean {
+        if ((sourceScopeKey.isEmpty() || sourceScopeKey == activeScopeKey) &&
+            stagedWithoutSequenceMatch(sequenceNumber, dedupKey)
+        ) return false
         if (recentSegmentKeys.contains(dedupKey, sequenceNumber)) {
             // Bind a reconnect overlap to its new number, so later reuse is allowed.
             if (sequenceNumber != null) recentSegmentKeys.add(dedupKey, sequenceNumber)

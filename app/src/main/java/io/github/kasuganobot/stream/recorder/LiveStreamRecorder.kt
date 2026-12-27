@@ -1307,7 +1307,6 @@ class LiveStreamRecorder private constructor(
         var highestSeenScopeRevision: Long = 0L
         var lastTapSourceGeneration: Long? = null
         var lastTapNormalizedPlaylistUrl: String? = null
-        var preserveDedupKeysOnNextScopeTransition = false
         var pendingRenewalPreviousMediaUrl: String? = null
         var standaloneScopeEpoch = 0L
 
@@ -2550,6 +2549,20 @@ class LiveStreamRecorder private constructor(
         var resumeTapAfterFailure = false
         var reloadLiveWindow = false
         var lastExpiredReloadBytes = -1L
+        var expiredMedia: ExpiredHlsMedia? = null
+
+        fun settleExpiredMedia(scope: String, seq: Long, key: String? = null) {
+            val expired = expiredMedia ?: return
+            if (seq < expired.sequence) return
+            // A confirmed window jump has its own warning. A replacement in another
+            // scope needs both the same sequence and the same normalized resource.
+            if (scope == expired.scope || (seq == expired.sequence && key == expired.key)) {
+                session.clearRecoverableGapBySegmentKey(
+                    expired.key, expired.scope, sequenceNumber = expired.sequence
+                )
+            }
+            expiredMedia = null
+        }
         // A URL from the pre-outage playlist can expire while we wait. Give the resumed
         // player first chance to supply data, even if that old URL now returns 404.
         val resumeTapIfReady = {
@@ -2820,6 +2833,7 @@ class LiveStreamRecorder private constructor(
             val last = tracker.lastFullSequence
             if (last < 0L || seq <= last || seq - last <= 1L || ledgerScope != activeLedgerScopeKey()) return
             if (parseTapSourceScopeKey(currentSourceScopeKey.orEmpty()) == null) return
+            settleExpiredMedia(ledgerScope, seq)
             session.recordUnrecoverableGap("共享 HLS 录像缺少 ${seq - last - 1L} 个分片，录像可能不完整")
         }
 
@@ -3035,8 +3049,6 @@ class LiveStreamRecorder private constructor(
                 return
             }
             val targetLedgerScopeKey = buildLedgerScopeKey(newScopeKey, sourceScopeRevision)
-            val preserveRecentDedupKeys = preserveDedupKeysOnNextScopeTransition
-            preserveDedupKeysOnNextScopeTransition = false
             if (prevScope != null) {
                 val staleSeqs = if (prevScope == newScopeKey) {
                     tracker.allStagedSequencesAscending()
@@ -3056,7 +3068,7 @@ class LiveStreamRecorder private constructor(
                     tracker.evictPublishedSpecsNotMatchingScope(newScopeKey)
                 }
                 tracker.resetForNewSourceScope(
-                    preserveRecentDedupKeys = preserveRecentDedupKeys,
+                    retainExactPositions = expiredMedia?.scope == activeLedgerScopeKey(),
                     newSourceScopeKey = targetLedgerScopeKey
                 )
             } else {
@@ -3350,7 +3362,10 @@ class LiveStreamRecorder private constructor(
                         return
                     }
                 }
-                if (seqNum != null) noteSharedSequenceJump(seqNum, ledgerScopeKey)
+                if (seqNum != null) {
+                    noteSharedSequenceJump(seqNum, ledgerScopeKey)
+                    settleExpiredMedia(ledgerScopeKey, seqNum, dedupKey)
+                }
                 tracker.markFullSegmentWritten(seqNum, dedupKey, sourceScopeKey = ledgerScopeKey)
                 session.clearRecoverableGapBySegmentKey(dedupKey, ledgerScopeKey, sequenceNumber = seqNum)
                 if (seqNum != null) {
@@ -3912,7 +3927,6 @@ class LiveStreamRecorder private constructor(
                         lastTapSourceGeneration = null
                         lastTapNormalizedPlaylistUrl = null
                         standaloneScopeEpoch += 1L
-                        preserveDedupKeysOnNextScopeTransition = false
                     }
                 }
                 val standaloneScopeKey = resolveStandaloneSourceScopeKey(
@@ -4019,6 +4033,7 @@ class LiveStreamRecorder private constructor(
                         if (last >= 0L && firstSeq > last && firstSeq - last > 1L &&
                             !session.stopRequested.get()
                         ) {
+                            settleExpiredMedia(activeLedgerScopeKey(), firstSeq)
                             session.recordUnrecoverableGap("HLS 直播窗口已跳过 ${firstSeq - last - 1L} 个分片，录像可能不完整")
                         }
                     }
@@ -4119,14 +4134,19 @@ class LiveStreamRecorder private constructor(
                                         downloadHlsSlabsBounded(session, fullSeg.url, activeHeaders, fullSeg.byteRange)
                                     } ?: break
                             } catch (expired: ExpiredHlsSegment) {
-                                if (session.stopRequested.get() || resumeTapIfReady()) break@sequences
+                                if (session.stopRequested.get()) break@sequences
                                 // A live segment can slide out while disconnected. Re-fetch the
-                                // playlist once per committed position. Existing sequence tracking
-                                // reports a gap only if the next window actually skips this media.
+                                // playlist once per committed position, or resume the player's tap.
                                 val committed = session.committedMediaBytes.get()
-                                if (mediaPlaylist.isEndList || committed <= 0 || lastExpiredReloadBytes == committed) {
+                                val resume = resumeTapIfReady()
+                                if (!resume && (mediaPlaylist.isEndList || committed <= 0 || lastExpiredReloadBytes == committed)) {
                                     throw expired
                                 }
+                                expiredMedia = ExpiredHlsMedia(standaloneLedgerScopeKey, seq, dedupKey)
+                                HlsStreamTapHub.buildSegmentRecoveryKey(
+                                    dedupKey, standaloneLedgerScopeKey, 0L, seq, null
+                                )?.let { session.recordRecoverableGap(it, "HLS 分片 #$seq 已过期，录像可能不完整") }
+                                if (resume) break@sequences
                                 lastExpiredReloadBytes = committed
                                 reloadLiveWindow = true
                                 break@sequences
@@ -4181,6 +4201,7 @@ class LiveStreamRecorder private constructor(
                                 dedupKey = dedupKey,
                                 sourceScopeKey = standaloneLedgerScopeKey
                             )
+                            settleExpiredMedia(standaloneLedgerScopeKey, fullSeg.sequenceNumber, dedupKey)
                             session.clearRecoverableGapBySegmentKey(dedupKey, standaloneLedgerScopeKey, sequenceNumber = fullSeg.sequenceNumber)
                             session.clearRecoverableGapsForSequence(standaloneLedgerScopeKey, fullSeg.sequenceNumber)
                         } else {
@@ -4617,6 +4638,7 @@ class LiveStreamRecorder private constructor(
 
     private class RetryableHlsDownload(message: String, cause: IOException? = null) : IOException(message, cause)
     private class ExpiredHlsSegment(message: String) : IOException(message)
+    private data class ExpiredHlsMedia(val scope: String, val sequence: Long, val key: String)
 
     // Only retry isolated, uncommitted data. The cold-start probe already has its own
     // retry loop, and shared-tap, validation and sink errors must never replay media.
@@ -5563,6 +5585,10 @@ class LiveStreamRecorder private constructor(
 
         fun forgetPositions() {
             for (entry in keys.entries) entry.setValue(Position(null, null))
+        }
+
+        fun retainKnownPositions() {
+            keys.entries.removeAll { it.value.sequence == null }
         }
 
         fun clear() = keys.clear()

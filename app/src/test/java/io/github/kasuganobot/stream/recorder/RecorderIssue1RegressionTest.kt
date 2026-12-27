@@ -126,6 +126,7 @@ class RecorderIssue1RegressionTest {
     // P1-1: Write / publish failures & init-only recordings must NEVER report Saved
     // =========================================================================
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun savedEventSurvivesImmediateResetAndNextSessionWithoutAStateCollector() = runTest {
         val (room, stream) = sampleHlsRoomAndStream("https://cdn.example.com/index.m3u8")
@@ -217,6 +218,9 @@ class RecorderIssue1RegressionTest {
         assertTrue(tracker.stagePartSegment(part(100, 1)))
         assertTrue(tracker.stagePartSegment(part(101, 0)))
         assertFalse(tracker.shouldWritePartSegment(null, 0, key))
+        assertFalse(tracker.shouldWriteFullSegment(null, key))
+        assertTrue(tracker.isFullSegmentAlreadyCovered(null, key))
+        assertFalse(tracker.isFullSegmentAlreadyCovered(null, key, "different"))
         assertEquals(2, tracker.takeStagedSequenceForCommit(100)!!.partsToCommit.size)
         tracker.markPartSegmentWritten(100, 0, key)
         assertFalse(tracker.shouldWriteFullSegment(100, "other"))
@@ -271,6 +275,46 @@ class RecorderIssue1RegressionTest {
                 assertEquals(mode, expected.length * 2L, saved.item.durationSec)
                 assertEquals(mode, lists.size, polls)
                 assertEquals(mode, if (mode == "persistent") 2 else 1, failures)
+            } finally {
+                recorder.release()
+            }
+        }
+    }
+
+    @Test
+    fun expiredSegmentRedirectKeepsOnlyProvenOverlapAndReportsUnrecoveredMedia() {
+        val (room, stream) = sampleHlsRoomAndStream("https://origin.example/index.m3u8")
+        val start = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:"
+        val a = "#EXTINF:2,\nhttps://media.example/a.ts\n"
+        val b = "#EXTINF:2,\nhttps://media.example/b.ts"
+        val first = start + "100\n" + a + b + "?sig=old"
+        val end = "#EXTINF:2,\nc.ts\n#EXTINF:2,\nd.ts\n#EXT-X-ENDLIST"
+        for (overlap in listOf(true, false)) {
+            val next = if (overlap) start + "100\n" + a + b + "?sig=new\n" + end
+                else start + "102\n" + end
+            val requested = mutableListOf<String>()
+            var polls = 0
+            var file: File? = null
+            val recorder = LiveStreamRecorder(fakeCallFactory { req ->
+                val name = req.url.pathSegments.last()
+                if (name == "index.m3u8") {
+                    if (++polls == 1) textResponse(req, first) else {
+                        textResponse(req.newBuilder().url("https://other.example/index.m3u8").build(), next)
+                    }
+                } else {
+                    requested += name
+                    if (req.url.queryParameter("sig") == "old") errorResponse(req, 410)
+                    else binaryResponse(req, name.take(1).uppercase().toByteArray())
+                }
+            }, createTempSinkFactory { file = it })
+            try {
+                recorder.startRecording(room, stream)
+                awaitFinished(recorder)
+                val saved = recorder.state.value as RecordingState.Saved
+                assertEquals(!overlap, saved.isPartial)
+                assertEquals(if (overlap) "ABCD" else "ACD", file!!.readText())
+                assertEquals(1, requested.count { it == "a.ts" })
+                assertEquals(2, polls)
             } finally {
                 recorder.release()
             }
