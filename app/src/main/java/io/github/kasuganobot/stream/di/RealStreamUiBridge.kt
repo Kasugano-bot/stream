@@ -409,7 +409,8 @@ class RealStreamUiBridge(
         Box(modifier = modifier) {
             LiveVideoSurface(
                 controller = playerController,
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier.fillMaxSize(),
+                allowZoom = !isInPiP
             )
             // Drop already flying sprites on a rule change without touching the video surface.
             val filters by danmakuFiltersFlow.collectAsState(

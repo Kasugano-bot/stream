@@ -105,6 +105,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -152,6 +153,8 @@ import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.RecordingState
 import io.github.kasuganobot.stream.core.model.matchesRoomId
 import io.github.kasuganobot.stream.core.model.matchesSameRoom
+import io.github.kasuganobot.stream.player.LocalVideoZoom
+import io.github.kasuganobot.stream.player.VideoZoomState
 import io.github.kasuganobot.stream.ui.LiveRoomUiState
 import io.github.kasuganobot.stream.ui.StreamUiBridge
 import io.github.kasuganobot.stream.ui.components.LiveStatusBadge
@@ -481,9 +484,16 @@ fun LiveRoomScreen(
 
     // Seamless reparentable video + 120Hz danmaku slot across Portrait <-> Fullscreen <-> 2-Pane <-> PiP
     // (zero TextureView surface destruction, zero black flash, zero flying danmaku reset!)
+    val zoom = remember(platform, roomId) { VideoZoomState() }
+    LaunchedEffect(liveState.aspectMode) { zoom.reset() }
+    LaunchedEffect(liveState.isListening, liveState.wantsPlayback, liveState.stream == null) {
+        if (liveState.isListening || !liveState.wantsPlayback || liveState.stream == null) zoom.reset()
+    }
     val movableVideoAndDanmaku = remember(platform, roomId, bridge) {
         movableContentOf<Modifier> { mod ->
-            bridge.videoAndDanmakuContent(mod)
+            CompositionLocalProvider(LocalVideoZoom provides zoom) {
+                bridge.videoAndDanmakuContent(mod)
+            }
         }
     }
 
@@ -635,6 +645,7 @@ fun LiveRoomScreen(
                 activeSheet = activeSheet,
                 isTouchLocked = isTouchLocked,
                 onTouchLockChanged = { isTouchLocked = it },
+                zoom = zoom,
                 videoAndDanmakuContent = movableVideoAndDanmaku,
                 onChromeIdleChanged = { isPlayerChromeIdle = it },
                 onVideoBoundsChanged = { bridge.updateVideoBoundsInWindow(it) },
@@ -681,6 +692,7 @@ fun LiveRoomScreen(
                         activeSheet = activeSheet,
                         isTouchLocked = isTouchLocked,
                         onTouchLockChanged = { isTouchLocked = it },
+                        zoom = zoom,
                         videoAndDanmakuContent = movableVideoAndDanmaku,
                         onChromeIdleChanged = { isPlayerChromeIdle = it },
                         onVideoBoundsChanged = { bridge.updateVideoBoundsInWindow(it) },
@@ -764,6 +776,7 @@ fun LiveRoomScreen(
                         activeSheet = activeSheet,
                         isTouchLocked = isTouchLocked,
                         onTouchLockChanged = { isTouchLocked = it },
+                        zoom = zoom,
                         videoAndDanmakuContent = movableVideoAndDanmaku,
                         onChromeIdleChanged = { isPlayerChromeIdle = it },
                         onVideoBoundsChanged = { bridge.updateVideoBoundsInWindow(it) },
@@ -1038,6 +1051,7 @@ private fun PlayerViewportWithGesturesAndChrome(
     activeSheet: ActivePlayerSheet,
     isTouchLocked: Boolean,
     onTouchLockChanged: (Boolean) -> Unit,
+    zoom: VideoZoomState,
     videoAndDanmakuContent: @Composable (Modifier) -> Unit,
     onBack: () -> Unit,
     onTogglePlayStop: () -> Unit,
@@ -1104,7 +1118,10 @@ private fun PlayerViewportWithGesturesAndChrome(
     }
 
     val detailsVisible = activeSheet == ActivePlayerSheet.DETAILS && !isTouchLocked && !isExiting
-    val isChromeIdle = !controlsVisible && gestureHud == null && !detailsVisible
+    LaunchedEffect(zoom.inProgress) {
+        if (zoom.inProgress) controlsVisible = false
+    }
+    val isChromeIdle = !controlsVisible && gestureHud == null && !detailsVisible && !zoom.inProgress
     LaunchedEffect(isChromeIdle) {
         onChromeIdleChanged(isChromeIdle)
     }
@@ -1136,6 +1153,14 @@ private fun PlayerViewportWithGesturesAndChrome(
                     }
                 }
             }
+            .videoZoomGestures(
+                state = zoom,
+                enabled = !isTouchLocked && !isExiting && activeSheet == ActivePlayerSheet.NONE &&
+                    liveState.wantsPlayback && !liveState.isListening && liveState.stream != null &&
+                    liveState.errorMessage == null,
+                videoSize = liveState.videoSize,
+                mode = liveState.aspectMode
+            )
             .pointerInput(isTouchLocked, isFullscreen, allowDoubleTapFullscreen, detailsVisible) {
                 if (detailsVisible) return@pointerInput
                 detectTapGestures(
@@ -1610,6 +1635,9 @@ private fun PlayerViewportWithGesturesAndChrome(
         }
         // Remove touch targets synchronously, including during their normal exit animations.
         if (isTouchLocked) return@PlayerViewportLayers
+        if (!isExiting && !liveState.isListening && liveState.errorMessage == null) {
+            VideoZoomControls(zoom, controlsVisible)
+        }
 
         // 7. Top Overlay Bar (hidden when touch-locked; unmounts BoundStreamTelemetryPill for 0.0 recomps/sec)
         AnimatedVisibility(

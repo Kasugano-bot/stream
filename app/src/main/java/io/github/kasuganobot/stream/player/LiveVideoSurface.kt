@@ -20,6 +20,7 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.viewinterop.AndroidView
 import io.github.kasuganobot.stream.core.model.VideoAspectMode
 import kotlin.math.roundToInt
@@ -33,8 +34,7 @@ import kotlin.math.roundToInt
  *   exceed container bounds), enabling 0-GPU-copy HWC direct hardware overlay scanout, SoC hardware
  *   polyphase scaling, native `Surface.setFrameRate`, and automatic video-decode suspension when
  *   the screen turns off.
- * - Falls back strictly to [TextureView] with `isOpaque = true` (zero alpha blending) ONLY when
- *   `aspectMode == VideoAspectMode.COVER` (`铺满裁剪`), where scaled dimensions overflow the
+ * - Uses an opaque [TextureView] for COVER and user zoom, where the picture overflows the
  *   container and require `RenderNode` bounds clipping via [Modifier.clipToBounds].
  * - Overlays an opaque black Compose shutter whenever `!isFirstFrameRendered || activeStream == null`
  *   and synchronously hides (`View.GONE`) surfaces on release/stop so zero uninitialized surface
@@ -43,7 +43,8 @@ import kotlin.math.roundToInt
 @Composable
 fun LiveVideoSurface(
     controller: StreamPlayerController,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    allowZoom: Boolean = true
 ) {
     val activeStream by controller.currentStream.collectAsState()
     val exoPlayer by controller.exoPlayer.collectAsState()
@@ -55,12 +56,13 @@ fun LiveVideoSurface(
 
     val hasActiveStream = activeStream != null
     val keepAwake = hasActiveStream && (isPlaying || isBuffering)
-    val useCoverTextureView = aspectMode == VideoAspectMode.COVER
+    val zoom = if (allowZoom) LocalVideoZoom.current else null
+    val useTextureView = aspectMode == VideoAspectMode.COVER || zoom?.zoomed == true || zoom?.inProgress == true
 
     var surfaceViewRef by remember { mutableStateOf<SurfaceView?>(null) }
     var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
 
-    LaunchedEffect(exoPlayer, surfaceViewRef, textureViewRef, activeStream, useCoverTextureView) {
+    LaunchedEffect(exoPlayer, surfaceViewRef, textureViewRef, activeStream, useTextureView) {
         if (activeStream == null || exoPlayer == null) {
             surfaceViewRef?.let { sv ->
                 sv.keepScreenOn = false
@@ -72,7 +74,7 @@ fun LiveVideoSurface(
                 tv.visibility = View.GONE
                 controller.unbindTextureView(tv)
             }
-        } else if (useCoverTextureView) {
+        } else if (useTextureView) {
             surfaceViewRef?.let { sv ->
                 sv.keepScreenOn = false
                 sv.visibility = View.GONE
@@ -122,7 +124,7 @@ fun LiveVideoSurface(
     ) {
         if (hasActiveStream) {
             val targetVisibility = if (activeStream != null && exoPlayer != null) View.VISIBLE else View.GONE
-            if (!useCoverTextureView) {
+            if (!useTextureView) {
                 AndroidView(
                     factory = { ctx ->
                         SurfaceView(ctx).also { sv ->
@@ -189,7 +191,8 @@ fun LiveVideoSurface(
                     modifier = Modifier.videoAspectLayout(
                         aspectMode = aspectMode,
                         videoWidth = videoSize.first,
-                        videoHeight = videoSize.second
+                        videoHeight = videoSize.second,
+                        zoom = zoom
                     )
                 )
             }
@@ -261,7 +264,8 @@ private fun fitInside(
 private fun Modifier.videoAspectLayout(
     aspectMode: VideoAspectMode,
     videoWidth: Int,
-    videoHeight: Int
+    videoHeight: Int,
+    zoom: VideoZoomState? = null
 ): Modifier = this.layout { measurable, constraints ->
     val maxW = if (constraints.hasBoundedWidth) constraints.maxWidth else 0
     val maxH = if (constraints.hasBoundedHeight) constraints.maxHeight else 0
@@ -283,7 +287,22 @@ private fun Modifier.videoAspectLayout(
         layout(maxW, maxH) {
             val offsetX = (maxW - targetW) / 2
             val offsetY = (maxH - targetH) / 2
-            placeable.placeRelative(offsetX, offsetY)
+            if (zoom == null) {
+                placeable.placeRelative(offsetX, offsetY)
+            } else {
+                val viewport = IntSize(maxW, maxH)
+                val picture = IntSize(targetW, targetH)
+                // Keep the TextureView at its normal buffer size, including at 4×.
+                // Only this layer transform changes on each pointer move.
+                placeable.placeWithLayer(offsetX, offsetY) {
+                    val transform = zoom.transform
+                    val shift = transform.translation(viewport, picture)
+                    scaleX = transform.scale
+                    scaleY = transform.scale
+                    translationX = shift.x
+                    translationY = shift.y
+                }
+            }
         }
     }
 }
