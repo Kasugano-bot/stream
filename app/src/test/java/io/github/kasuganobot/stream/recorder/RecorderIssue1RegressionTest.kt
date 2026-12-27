@@ -14,6 +14,7 @@ import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.PlayableStream
 import io.github.kasuganobot.stream.core.model.RecordedVideoItem
 import io.github.kasuganobot.stream.core.model.RecordingState
+import io.github.kasuganobot.stream.core.model.StreamCandidateUrl
 import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.model.StreamQuality
@@ -5411,6 +5412,64 @@ class RecorderIssue1RegressionTest {
         assertTrue("Dead standalone bridge MUST mark isPartial == true", state!!.isPartial)
         assertTrue(state.item.isPartial)
         assertFalse("Dead standalone bridge warning must be non-blank", state.warning.isNullOrBlank())
+    }
+
+    @Test
+    fun hlsFallbackRenewalUsesTheActiveCdnAndNeverRequestsTheFlvPrimary() {
+        val root = "https://cdn.example/live/"
+        val (room, active) = sampleHlsRoomAndStream(root + "expired.m3u8")
+        val backup = StreamLine("other", "备线")
+        val flv = active.copy(
+            url = root + "primary.flv", format = StreamFormat.FLV,
+            headers = mapOf("X-Common" to "value", "X-Source" to "flv")
+        )
+        val wrong = StreamCandidateUrl(backup, root + "other.m3u8", StreamFormat.HLS)
+        fun refresh(n: Int) = flv.copy(candidateUrls = listOf(
+            StreamCandidateUrl(flv.currentLine, flv.url, StreamFormat.FLV),
+            wrong,
+            StreamCandidateUrl(active.currentLine, root + "index.m3u8?v=$n", StreamFormat.HLS,
+                mapOf("X-Source" to "hls$n"))
+        ))
+        val polls = AtomicInteger()
+        val failures = AtomicInteger()
+        val renewed = AtomicInteger()
+        val requests = fakeCallFactory { req ->
+            val version = req.url.queryParameter("v")
+            val path = req.url.encodedPath
+            when {
+                path == "/live/expired.m3u8" -> errorResponse(req, 403)
+                path == "/live/index.m3u8" && req.header("X-Source") == "hls$version" &&
+                    req.header("X-Common") == "value" -> {
+                    val first = version == "1"
+                    if (first && polls.incrementAndGet() > 1) errorResponse(req, 403) else {
+                        val end = if (first) "" else "#EXT-X-ENDLIST"
+                        textResponse(req, "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:$version\n" +
+                            "#EXTINF:1.0,\nseg$version.ts\n$end\n")
+                    }
+                }
+                path == "/live/seg1.ts" -> binaryResponse(req, "FIRST|".toByteArray())
+                path == "/live/seg2.ts" -> binaryResponse(req, "NEXT".toByteArray())
+                else -> {
+                    failures.incrementAndGet()
+                    errorResponse(req, 404)
+                }
+            }
+        }
+        var file: File? = null
+        val recorder = LiveStreamRecorder(requests, createTempSinkFactory { file = it })
+        recorder.startRecording(room, active, streamRenewer = { refresh(renewed.incrementAndGet()) })
+        awaitFinished(recorder, timeoutMs = 6_000L)
+        assertEquals(0, failures.get())
+        assertEquals(2, renewed.get())
+        assertEquals("FIRST|NEXT", file!!.readText())
+        assertTrue(recorder.state.value is RecordingState.Saved)
+
+        assertNull(LiveStreamRecorder.hlsRecordingRoute(active, flv))
+        val external = wrong.copy(hasExternalDemuxedAudio = true)
+        val fallback = LiveStreamRecorder.hlsRecordingRoute(active, flv.copy(candidateUrls = listOf(external)))!!
+        assertEquals(backup, fallback.currentLine)
+        assertEquals(StreamFormat.HLS, fallback.format)
+        assertTrue(fallback.hasExternalDemuxedAudio)
     }
 
     @Test

@@ -792,6 +792,52 @@ class SharedStreamRecorderTest {
     }
 
     @Test
+    fun unexpectedCodecSwitchKeepsPlayablePrefixAndNotifiesLibraryOnce() {
+        val (room, stream) = sampleFlvRoomAndStream()
+        val config = makeAacSeqHeaderTag(0, byteArrayOf(0x12, 0x10))
+        val callback = AtomicReference<FlvStreamTapListener>()
+        val provider = object : LiveStreamTapProvider {
+            override fun isActivelyStreamingForTap(room: LiveRoom, stream: PlayableStream) = true
+            override fun attachFlvTap(
+                room: LiveRoom, stream: PlayableStream, listener: FlvStreamTapListener
+            ): FlvTapAttachment {
+                callback.set(listener)
+                return FlvTapAttachment(
+                    SimpleSubscription {}, FlvTapBootstrap(1, makeFlvHeader(5), null, null, config, true, true)
+                )
+            }
+            override fun attachHlsTap(room: LiveRoom, stream: PlayableStream, listener: HlsStreamTapListener) = null
+        }
+        val savedCount = AtomicInteger()
+        var output: File? = null
+        val recorder = LiveStreamRecorder(
+            callFactory = fakeCallFactory { error("Tap is attached") },
+            sinkFactory = createTempSinkFactory { output = it },
+            tapProvider = provider,
+            onSaved = { savedCount.incrementAndGet() }
+        )
+        recorder.startRecording(room, stream)
+        val session = checkNotNull(recorder.activeSessionId)
+        val tap = checkNotNull(callback.get())
+        emitRawTagToListener(tap, 1, makeAvcNaluTag(1000, true, byteArrayOf(0x65, 0x12)))
+        emitRawTagToListener(tap, 1, makeAacRawTag(1020, 9))
+        emitRawTagToListener(tap, 1, makeRawFlvTag(9, 1040, byteArrayOf(0x1c, 0, 0, 0, 0, 0x26)))
+        awaitCondition { !recorder.isRecording }
+        assertFalse(recorder.isRecording)
+        val saved = recorder.state.value as RecordingState.Saved
+        assertTrue(saved.isPartial && saved.item.isPartial)
+        assertTrue(saved.warning.orEmpty().contains("编码"))
+        assertEquals(saved.item, recorder.stopRecording(expectedSessionId = session))
+        assertEquals(1, savedCount.get())
+        val demux = FlvDemuxer()
+        demux.push(output!!.readBytes())
+        assertTrue(demux.skipHeader())
+        val frames = drainAllTags(demux)
+        assertEquals(0x17, frames.single { it.type == 9 }.raw[11].toInt())
+        assertEquals(9, frames.single { it.type == 8 && !it.isSequenceHeader }.raw[13].toInt())
+    }
+
+    @Test
     fun secondShortPauseRetriesThePlayersUnchangedRouteAfterAnIndependentFailover() {
         val (room, original) = sampleFlvRoomAndStream()
         val backup = StreamCandidateUrl(original.currentLine, original.url, StreamFormat.FLV)

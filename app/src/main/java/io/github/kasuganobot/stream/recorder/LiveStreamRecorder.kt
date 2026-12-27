@@ -1450,6 +1450,33 @@ class LiveStreamRecorder private constructor(
         var ambiguousColdStartProbeRounds = 0
         var standaloneMasterDefinedVariables: Map<String, String> = emptyMap()
         var lastStandaloneParsedMediaPlaylist: HlsPlaylistParser.HlsParsedPlaylist.Media? = null
+        var triedInitialRenewal = false
+
+        suspend fun renewHlsPlaylist(initial: Boolean = false): Boolean {
+            val renewer = session.streamRenewer ?: return false
+            if (session.stopRequested.get()) return false
+            val fresh = runCatchingCancellable { renewer(currentStream) }.getOrNull() ?: return false
+            val renewed = hlsRecordingRoute(currentStream, fresh) ?: return false
+            if (session.stopRequested.get()) return false
+            // Defer resolving overlap until the final media playlist is known. There is
+            // no previous media timeline to reconcile during the initial container probe.
+            if (!initial && pendingRenewalPreviousMediaUrl == null) {
+                pendingRenewalPreviousMediaUrl = lastTapNormalizedPlaylistUrl?.takeIf { it.isNotEmpty() }
+                    ?: mediaPlaylistUrl
+            }
+            currentStream = renewed
+            activeHeaders = mergeStreamHeaders(renewed, emptyMap())
+            mediaPlaylistUrl = renewed.url
+            standaloneMasterDefinedVariables = emptyMap()
+            if (renewed.hasExternalDemuxedAudio) {
+                tapIncompatibleExternalAudio = true
+                quietly { tapAttachment?.subscription?.close() }
+                tapAttachment = null
+                session.activeTapSubscription = null
+            }
+            requireMasterMuxedProof = tapIncompatibleExternalAudio
+            return true
+        }
 
         fun clearColdStartProbeCaches() {
             prefetchedStandaloneInitBytesByRawKey.clear()
@@ -2069,6 +2096,10 @@ class LiveStreamRecorder private constructor(
                     if (session.stopRequested.get()) {
                         if (stopDrainInitialTapForPendingMedia()) break
                         return
+                    }
+                    if (!triedInitialRenewal) {
+                        triedInitialRenewal = true
+                        if (renewHlsPlaylist(initial = true)) continue
                     }
                     throw e
                 }
@@ -3872,26 +3903,7 @@ class LiveStreamRecorder private constructor(
                 ) {
                     lastProactiveHlsRenewWallMs = nowWallMs
                     lastProactiveHlsRenewMonoMs = nowMonoMs
-                    val renewed = runCatchingCancellable { session.streamRenewer.invoke(currentStream) }.getOrNull()
-                    if (renewed != null) {
-                        val previousMediaUrl = lastTapNormalizedPlaylistUrl?.takeIf { it.isNotEmpty() } ?: mediaPlaylistUrl
-                        currentStream = renewed
-                        activeHeaders = mergeStreamHeaders(renewed, emptyMap())
-                        mediaPlaylistUrl = renewed.url
-                        standaloneMasterDefinedVariables = emptyMap()
-                        if (renewed.hasExternalDemuxedAudio) {
-                            tapIncompatibleExternalAudio = true
-                            quietly { tapAttachment?.subscription?.close() }
-                            tapAttachment = null
-                            session.activeTapSubscription = null
-                        }
-                        requireMasterMuxedProof = tapIncompatibleExternalAudio || renewed.hasExternalDemuxedAudio
-                        // Defer settling staged parts & resetting sequence state until AFTER the
-                        // renewed final media playlist URL is resolved and compared against previousMediaUrl.
-                        if (pendingRenewalPreviousMediaUrl == null) {
-                            pendingRenewalPreviousMediaUrl = previousMediaUrl
-                        }
-                    }
+                    renewHlsPlaylist()
                 }
 
                 val mediaPlaylist: HlsPlaylistParser.HlsParsedPlaylist.Media =
@@ -3932,30 +3944,9 @@ class LiveStreamRecorder private constructor(
                         // Return to the outer loop on reconnection so a resumed shared tap
                         // can supply queued segments before opening another HTTP connection.
                         if (consecutiveErrors < MAX_RECORDER_RENEW_FAILURES && awaitRecordingNetwork(session)) continue
-                        val renewer = session.streamRenewer
-                        if (renewer != null && consecutiveErrors <= MAX_RECORDER_RENEW_FAILURES) {
-                            val renewed = runCatchingCancellable { renewer.invoke(currentStream) }.getOrNull()
-                            if (renewed != null) {
-                                val previousMediaUrl = lastTapNormalizedPlaylistUrl?.takeIf { it.isNotEmpty() } ?: mediaPlaylistUrl
-                                currentStream = renewed
-                                activeHeaders = mergeStreamHeaders(renewed, emptyMap())
-                                mediaPlaylistUrl = renewed.url
-                                standaloneMasterDefinedVariables = emptyMap()
-                                if (renewed.hasExternalDemuxedAudio) {
-                                    tapIncompatibleExternalAudio = true
-                                    quietly { tapAttachment?.subscription?.close() }
-                                    tapAttachment = null
-                                    session.activeTapSubscription = null
-                                }
-                                requireMasterMuxedProof = tapIncompatibleExternalAudio || renewed.hasExternalDemuxedAudio
-                                // Defer settling staged parts & resetting sequence state until AFTER the
-                                // renewed final media playlist URL is resolved and compared against previousMediaUrl.
-                                if (pendingRenewalPreviousMediaUrl == null) {
-                                    pendingRenewalPreviousMediaUrl = previousMediaUrl
-                                }
-                                awaitSleepOrStop(session, 500L)
-                                continue
-                            }
+                        if (consecutiveErrors <= MAX_RECORDER_RENEW_FAILURES && renewHlsPlaylist()) {
+                            awaitSleepOrStop(session, 500L)
+                            continue
                         }
                         if (consecutiveErrors >= MAX_RECORDER_RENEW_FAILURES) throw e
                         awaitSleepOrStop(session, 1_000L)
@@ -5908,6 +5899,33 @@ class LiveStreamRecorder private constructor(
             if (stream.format == StreamFormat.HLS) return true
             val cleanPath = stream.url.substringBefore('?').substringBefore('#')
             return cleanPath.endsWith(".m3u8", ignoreCase = true)
+        }
+
+        // Huya's resolver can return FLV first even when the active recording has
+        // fallen back to the HLS candidate on that very same CDN.
+        internal fun hlsRecordingRoute(active: PlayableStream, fresh: PlayableStream): PlayableStream? {
+            if (fresh.currentQuality.isAudioOnly) return null
+            val primaryHls = fresh.url.isNotBlank() && isHlsStream(fresh)
+            val candidates = fresh.candidateUrls.filter {
+                it.url.isNotBlank() && StreamPlayerController.isHlsCandidate(it)
+            }
+            val selected = when {
+                primaryHls && fresh.currentLine.id == active.currentLine.id -> null
+                else -> candidates.firstOrNull { it.line.id == active.currentLine.id }
+                    ?: if (primaryHls) null else candidates.firstOrNull()
+            }
+            if (selected == null && !primaryHls) return null
+            val route = selected ?: candidates.firstOrNull {
+                it.line.id == fresh.currentLine.id && it.url.trim() == fresh.url.trim()
+            } ?: return fresh
+            return fresh.copy(
+                currentLine = route.line,
+                url = route.url.trim(),
+                format = StreamFormat.HLS,
+                headers = fresh.headers + route.headers,
+                hasExternalDemuxedAudio = route.hasExternalDemuxedAudio ||
+                    (route.url.trim() == fresh.url.trim() && fresh.hasExternalDemuxedAudio)
+            )
         }
 
         internal fun mergeStreamHeaders(
