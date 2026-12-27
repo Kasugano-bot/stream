@@ -215,8 +215,16 @@ class StreamPlayerController internal constructor(
     // Session-local. A dedicated audio rendition has no video track to disable.
     private val _videoTrackDisabled = MutableStateFlow(false)
     val videoTrackDisabled: StateFlow<Boolean> = _videoTrackDisabled.asStateFlow()
+    // Invisible playback is temporary. Keep the viewer's explicit listen preference
+    // independent so returning via PiP never changes their mode, zoom or quality.
+    @Volatile private var backgroundVideoSuspended = false
+    private var selectedAudioAndVideo = false
+    private var recordingActive = false
+    private var backgroundVideoJob: Job? = null
+    private val videoDisabled: Boolean
+        get() = backgroundVideoSuspended || _videoTrackDisabled.value
     private val listening: Boolean
-        get() = _videoTrackDisabled.value || _currentStream.value?.currentQuality?.isAudioOnly == true
+        get() = videoDisabled || _currentStream.value?.currentQuality?.isAudioOnly == true
 
     private val _isFirstFrameRendered = MutableStateFlow(false)
     val isFirstFrameRendered: StateFlow<Boolean> = _isFirstFrameRendered.asStateFlow()
@@ -440,6 +448,7 @@ class StreamPlayerController internal constructor(
             val effectivePlaying = isPlaying && !isAudioFocusSuppressed()
             val wasPlaying = _isPlaying.value
             _isPlaying.value = effectivePlaying
+            syncBackgroundVideo()
             if (effectivePlaying) {
                 _playerError.value = null
                 cancelRecoveredBufferingRefresh()
@@ -777,7 +786,7 @@ class StreamPlayerController internal constructor(
         presentationTimeUs: Long = C.TIME_UNSET,
         countForTelemetry: Boolean = true
     ) {
-        if (released || _videoTrackDisabled.value) return
+        if (released || videoDisabled) return
         val now = clockMs()
         val prevFrameWallMs = lastRenderedFrameWallMs.getAndSet(now)
         lastVideoFrameAtMs = now
@@ -840,6 +849,7 @@ class StreamPlayerController internal constructor(
             onHostForegrounded()
         } else if (_isHostInForeground.value) {
             _isHostInForeground.value = false
+            syncBackgroundVideo()
             if (released || listening) return
             stallWatchdogJob?.cancel()
             stallWatchdogJob = null
@@ -856,6 +866,7 @@ class StreamPlayerController internal constructor(
         _isHostInForeground.value = true
         if (released) return
         if (wasBackgrounded) {
+            syncBackgroundVideo()
             // Android's delayed callbacks can be deferred by deep sleep.
             _sleepTimer.value?.let { scheduleSleepTimer(it) }
             lastVideoFrameAtMs = clockMs()
@@ -1098,7 +1109,10 @@ class StreamPlayerController internal constructor(
             lastHlsEdgeSeekMs = -1L
             lastHlsEdgeRetryMs = -1L
         }
-        if (!isSameRoom || stream.currentQuality.isAudioOnly) setVideoTrackDisabled(false)
+        if (!isSameRoom || stream.currentQuality.isAudioOnly) {
+            setVideoTrackDisabled(false)
+            resetBackgroundTracks()
+        }
         if (stream.currentQuality.isAudioOnly || previousStream?.currentQuality?.isAudioOnly == true) {
             _isFirstFrameRendered.value = false
             _videoFrameRate.value = 0f
@@ -1512,6 +1526,7 @@ class StreamPlayerController internal constructor(
         activeAllocator?.trim()
         activeAllocator = null
         val old = _exoPlayer.value
+        resetBackgroundTracks()
 
         playbackGeneration.incrementAndGet()
         cancelActiveFlvRequests()
@@ -1591,6 +1606,7 @@ class StreamPlayerController internal constructor(
     internal fun discardStream() {
         setMediaResumeWindow(false)
         monitor?.detach()
+        resetBackgroundTracks()
         _videoTrackDisabled.value = false
         playbackGeneration.incrementAndGet()
         cancelActiveFlvRequests()
@@ -1708,9 +1724,62 @@ class StreamPlayerController internal constructor(
         prepareCurrentCandidate(stream)
     }
 
+    internal fun onSelectedTracksChanged(audio: Boolean, video: Boolean, hasVideoTrack: Boolean) {
+        selectedAudioAndVideo = audio && video
+        if (!audio && hasVideoTrack && videoDisabled) {
+            // A renewed line can lose its audio track. Never strand the user with no renderer.
+            setVideoTrackDisabled(false)
+        }
+        syncBackgroundVideo()
+    }
+
+    internal fun onRecordingChanged(active: Boolean) {
+        if (recordingActive == active) return
+        recordingActive = active
+        syncBackgroundVideo()
+    }
+
+    private fun resetBackgroundTracks() {
+        backgroundVideoJob?.cancel()
+        backgroundVideoJob = null
+        selectedAudioAndVideo = false
+        backgroundVideoSuspended = false
+    }
+
+    private fun canSuspendVideo(): Boolean =
+        !released && !_isHostInForeground.value && !recordingActive && !listening &&
+            selectedAudioAndVideo && _isPlaying.value && userWantsPlay && !isAudioFocusSuppressed() &&
+            _currentStream.value != null && _exoPlayer.value != null
+
+    private fun syncBackgroundVideo() {
+        if (!canSuspendVideo()) {
+            backgroundVideoJob?.cancel()
+            backgroundVideoJob = null
+            if (backgroundVideoSuspended && (_isHostInForeground.value || recordingActive)) {
+                setVideoTrackDisabled(false)
+            }
+            return
+        }
+        if (backgroundVideoJob?.isActive == true) return
+        backgroundVideoJob = controllerScope.launch {
+            delay(BACKGROUND_VIDEO_GRACE_MS)
+            backgroundVideoJob = null
+            if (!canSuspendVideo()) return@launch
+            if (synchronized(tapLock) { activeFlvTapSubscription != null || activeHlsTapSubscription != null }) {
+                return@launch
+            }
+            val exo = _exoPlayer.value ?: return@launch
+            if (!exo.playWhenReady || exo.playbackState != Player.STATE_READY) return@launch
+            backgroundVideoSuspended = true
+            updateVideoDecoding(exo, disabled = true)
+        }
+    }
+
     /** Stop or restore decoding while keeping the live source, audio focus and recording tap intact. */
     internal fun setVideoTrackDisabled(disabled: Boolean) {
-        if (released || disabled == _videoTrackDisabled.value) return
+        if (released || (disabled == _videoTrackDisabled.value && !backgroundVideoSuspended)) return
+        val wasDisabled = videoDisabled
+        backgroundVideoSuspended = false
         val exo = _exoPlayer.value
         if (exo == null) {
             // Stop keeps the room, but releases the player. Allow returning to video
@@ -1720,6 +1789,10 @@ class StreamPlayerController internal constructor(
         }
         if (disabled && (_currentStream.value == null || _currentStream.value?.currentQuality?.isAudioOnly == true)) return
         _videoTrackDisabled.value = disabled
+        if (wasDisabled != disabled) updateVideoDecoding(exo, disabled)
+    }
+
+    private fun updateVideoDecoding(exo: ExoPlayer, disabled: Boolean) {
         stallWatchdogJob?.cancel()
         stallWatchdogJob = null
         hasRenderedFirstFrameForAttempt.set(false)
@@ -1731,7 +1804,7 @@ class StreamPlayerController internal constructor(
         candidatePreparedAtMs = if (disabled) -1L else lastVideoFrameAtMs
         applyVideoTrackSelection(exo, disabled)
         if (!disabled && videoViewDeferred) attachActiveVideoView(exo)
-        AppLog.i("Player", "Listen mode: videoTrackDisabled=$disabled")
+        AppLog.i("Player", "Video decoding disabled=$disabled background=$backgroundVideoSuspended")
         syncStallWatchdogState()
     }
 
@@ -1799,7 +1872,7 @@ class StreamPlayerController internal constructor(
         // Both AndroidView.factory and the screen's lifecycle effect can present
         // the same view. A new ExoPlayer is bound separately by attachActiveVideoView.
         if (switchingView) {
-            videoViewDeferred = _videoTrackDisabled.value
+            videoViewDeferred = videoDisabled
             if (!videoViewDeferred) _exoPlayer.value?.setVideoSurfaceView(surfaceView)
         }
         if (switchingView && _isPlaying.value) {
@@ -1832,7 +1905,7 @@ class StreamPlayerController internal constructor(
             textureView.visibility = View.VISIBLE
         }
         if (switchingView) {
-            videoViewDeferred = _videoTrackDisabled.value
+            videoViewDeferred = videoDisabled
             if (!videoViewDeferred) _exoPlayer.value?.setVideoTextureView(textureView)
         }
         if (switchingView && _isPlaying.value) {
@@ -1855,6 +1928,7 @@ class StreamPlayerController internal constructor(
         if (released) return
         endMonitoring("release")
         setMediaResumeWindow(false)
+        resetBackgroundTracks()
         _videoTrackDisabled.value = false
         released = true
         cancelActiveFlvRequests()
@@ -1949,7 +2023,7 @@ class StreamPlayerController internal constructor(
     }
 
     private fun attachActiveVideoView(exo: ExoPlayer) {
-        videoViewDeferred = _videoTrackDisabled.value
+        videoViewDeferred = videoDisabled
         if (videoViewDeferred) {
             applyVideoTrackSelection(exo, true)
             return
@@ -4240,6 +4314,7 @@ class StreamPlayerController internal constructor(
     }
 
     companion object {
+        internal const val BACKGROUND_VIDEO_GRACE_MS = 5_000L
         internal const val MEDIA_RESUME_WINDOW_MS = 120_000L
         private val flvTapCallbackDepth = ThreadLocal<Int>()
         private const val MAX_CONTROLLER_RENEW_ATTEMPTS = 2

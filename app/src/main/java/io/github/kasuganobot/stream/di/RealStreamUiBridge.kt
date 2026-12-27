@@ -631,6 +631,7 @@ class RealStreamUiBridge(
         // Mirror presentation state only. The completion callback handles indexing.
         appScope.launch {
             streamRecorder.state.collect { recState ->
+                playerController.onRecordingChanged(recState is RecordingState.Recording)
                 _liveRoomState.update { state ->
                     // Never leak a finishing background recording's Saved state into a newly switched room
                     if (recState is RecordingState.Saved &&
@@ -1868,11 +1869,8 @@ class RealStreamUiBridge(
         val video = tracks.isTypeSelected(C.TRACK_TYPE_VIDEO)
         if (!tracks.isEmpty) {
             AppLog.i("Player", "Selected tracks: audio=$audio video=$video")
-            if (playerController.videoTrackDisabled.value && !audio && tracks.containsType(C.TRACK_TYPE_VIDEO)) {
-                // A renewed line lost its audio track. Don't leave the viewer with a silent blank player.
-                playerController.setVideoTrackDisabled(false)
-            }
         }
+        playerController.onSelectedTracksChanged(audio, video, tracks.containsType(C.TRACK_TYPE_VIDEO))
         _liveRoomState.update { if (it.hasSelectedAudio == audio) it else it.copy(hasSelectedAudio = audio) }
         var detectedFps = 0f
         for (group in tracks.groups) {

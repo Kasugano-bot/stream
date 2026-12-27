@@ -3141,6 +3141,124 @@ class StreamPlayerControllerTest {
     }
 
     @Test
+    fun backgroundPlaybackTemporarilyDisablesOnlyTheVideoAndRestoresItsView() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null), callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher, ioDispatcher = dispatcher, exoPlayerFactory = { player.proxy },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() }, clockMs = { testScheduler.currentTime }
+        )
+        val grace = StreamPlayerController.BACKGROUND_VIDEO_GRACE_MS
+        try {
+            controller.playStream(sampleStream())
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            controller.onSelectedTracksChanged(audio = true, video = true, hasVideoTrack = true)
+            controller.onVideoFrameRendered()
+            controller.setHostForegroundState(false)
+            advanceTimeBy(grace - 1)
+            controller.setHostForegroundState(true) // PiP becomes visible.
+            advanceTimeBy(grace)
+            assertNull(player.parameters)
+            controller.setHostForegroundState(false)
+            advanceTimeBy(grace)
+            runCurrent()
+            assertEquals(setOf(C.TRACK_TYPE_VIDEO), player.parameters!!.disabledTrackTypes)
+            assertFalse(controller.videoTrackDisabled.value)
+            assertTrue(player.playWhenReady)
+            controller.onSelectedTracksChanged(audio = true, video = false, hasVideoTrack = true)
+            controller.onVideoFrameRendered()
+            assertFalse(controller.isFirstFrameRendered.value)
+            val view = RecordingTextureView()
+            controller.bindTextureView(view)
+            assertNull(player.boundTextureView)
+            controller.onHostForegrounded()
+            assertTrue(player.parameters!!.disabledTrackTypes.isEmpty())
+            assertSame(view, player.boundTextureView)
+            assertEquals(1, player.setMediaSourceCount)
+            assertEquals(1, player.prepareCount)
+            controller.onVideoFrameRendered()
+            assertTrue(controller.isFirstFrameRendered.value)
+            assertEquals(0, controller.stallRecoveryCount.value)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
+    fun backgroundGraceRespectsMissingAudioRecordingAndExplicitListeningOrStop() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null), callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher, ioDispatcher = dispatcher, exoPlayerFactory = { player.proxy },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() }, clockMs = { testScheduler.currentTime }
+        )
+        val wait = StreamPlayerController.BACKGROUND_VIDEO_GRACE_MS + 1
+        try {
+            controller.playStream(sampleStream())
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            controller.onSelectedTracksChanged(audio = false, video = true, hasVideoTrack = true)
+            controller.setHostForegroundState(false)
+            advanceTimeBy(wait)
+            assertNull(player.parameters)
+            controller.onSelectedTracksChanged(audio = true, video = true, hasVideoTrack = true)
+            advanceTimeBy(500)
+            controller.onRecordingChanged(true)
+            advanceTimeBy(wait)
+            assertNull(player.parameters)
+            controller.onRecordingChanged(false)
+            advanceTimeBy(wait)
+            assertTrue(C.TRACK_TYPE_VIDEO in player.parameters!!.disabledTrackTypes)
+            controller.onSelectedTracksChanged(audio = false, video = false, hasVideoTrack = true)
+            assertTrue(player.parameters!!.disabledTrackTypes.isEmpty())
+            controller.onSelectedTracksChanged(audio = true, video = true, hasVideoTrack = true)
+            advanceTimeBy(wait)
+            controller.setVideoTrackDisabled(true)
+            controller.onHostForegrounded()
+            assertTrue(controller.videoTrackDisabled.value)
+            assertTrue(C.TRACK_TYPE_VIDEO in player.parameters!!.disabledTrackTypes)
+            controller.setVideoTrackDisabled(false)
+            controller.setHostForegroundState(false)
+            controller.pause()
+            advanceTimeBy(wait)
+            controller.onHostForegrounded()
+            assertFalse(controller.wantsActivePlayback.value)
+            assertTrue(player.parameters!!.disabledTrackTypes.isEmpty())
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
+    fun hiddenVideoSelectionCannotLeakIntoANewRoom() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null), callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher, ioDispatcher = dispatcher, exoPlayerFactory = { player.proxy },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() }, clockMs = { testScheduler.currentTime }
+        )
+        try {
+            controller.playStream(sampleStream())
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            controller.setHostForegroundState(false)
+            controller.onSelectedTracksChanged(audio = true, video = true, hasVideoTrack = true)
+            advanceTimeBy(StreamPlayerController.BACKGROUND_VIDEO_GRACE_MS + 1)
+            assertTrue(C.TRACK_TYPE_VIDEO in player.parameters!!.disabledTrackTypes)
+            controller.playStream(sampleStream("new-room"))
+            assertTrue(player.parameters!!.disabledTrackTypes.isEmpty())
+            controller.onHostForegrounded()
+            assertFalse(controller.videoTrackDisabled.value)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
     fun `listen mode stops only video and keeps buffering recovery across refresh and decoder rebuild`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val players = mutableListOf<FakeExoPlayerHandle>()
