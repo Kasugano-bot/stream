@@ -48,6 +48,7 @@ import io.github.kasuganobot.stream.ui.screens.executeAllPlatformSearch
 import io.github.kasuganobot.stream.ui.screens.LoginHeaderBadgeTone
 import io.github.kasuganobot.stream.ui.screens.PlatformWebLoginHelper
 import io.github.kasuganobot.stream.ui.screens.PlayerGestureGuard
+import io.github.kasuganobot.stream.ui.screens.useSideBySideRoom
 import io.github.kasuganobot.stream.ui.screens.QrCodeGenerator
 import io.github.kasuganobot.stream.ui.screens.ViewportDoubleTapAction
 import io.github.kasuganobot.stream.ui.screens.formatAccountLoginSubtitle
@@ -535,6 +536,15 @@ class PureStreamUiTest {
             assertEquals(PlatformAuthStatus.NOT_LOGGED_IN, verified[Platform.TWITCH]?.status)
             assertEquals(PlatformAuthStatus.NOT_LOGGED_IN, verified[Platform.KICK]?.status)
         }
+    }
+
+    @Test
+    fun shortLandscapeRoomKeepsChatAfterRailAndCutoutInsets() {
+        assertTrue(useSideBySideRoom(784f - 80f - 43f, 353f))
+        assertTrue(useSideBySideRoom(560f, 360f))
+        assertFalse(useSideBySideRoom(411f, 914f))
+        assertFalse(useSideBySideRoom(600f, 800f))
+        assertTrue(useSideBySideRoom(680f, 960f))
     }
 
     @Test

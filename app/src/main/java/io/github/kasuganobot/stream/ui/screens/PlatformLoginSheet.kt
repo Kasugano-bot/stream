@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -89,6 +88,7 @@ import io.github.kasuganobot.stream.ui.StreamUiBridge
 import io.github.kasuganobot.stream.ui.webview.WebViewLoginActivity
 import io.github.kasuganobot.stream.ui.components.ExpressiveMorphChip
 import io.github.kasuganobot.stream.ui.components.PlatformBrandPill
+import io.github.kasuganobot.stream.ui.components.sheetSystemPadding
 import java.util.Base64
 import java.util.Locale
 import java.util.TreeMap
@@ -537,7 +537,7 @@ fun PlatformLoginSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .navigationBarsPadding()
+                .sheetSystemPadding()
                 .imePadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = if (isCompactHeight) 12.dp else 20.dp),

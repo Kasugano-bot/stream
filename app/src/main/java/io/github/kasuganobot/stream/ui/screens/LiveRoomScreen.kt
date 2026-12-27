@@ -179,6 +179,11 @@ import kotlin.math.roundToInt
 
 private const val CHAT_RING_BUFFER_CAPACITY = 300
 
+// Width here is after the navigation rail and side cutouts. In a short landscape
+// window, stacking a full-width 16:9 player would push chat off the bottom.
+internal fun useSideBySideRoom(widthDp: Float, heightDp: Float): Boolean =
+    widthDp >= 680f || (widthDp >= 560f && heightDp < 480f)
+
 internal data class GestureGuardZonesPx(
     val topGuardPx: Float,
     val bottomGuardPx: Float,
@@ -602,7 +607,7 @@ fun LiveRoomScreen(
             .fillMaxSize()
             .background(if (isFullscreen) Color.Black else MaterialTheme.colorScheme.background)
     ) {
-        val isWideWindow = maxWidth >= 680.dp
+        val isWideWindow = useSideBySideRoom(maxWidth.value, maxHeight.value)
 
         if (isFullscreen) {
             // Fullscreen Cinema Player (0 chat subscriptions & 0 chat recompositions/sec!)
@@ -645,7 +650,7 @@ fun LiveRoomScreen(
             Row(
                 modifier = Modifier
                     .fillMaxSize()
-                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top))
+                    .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))
             ) {
                 Column(
                     modifier = Modifier
@@ -1113,7 +1118,7 @@ private fun PlayerViewportWithGesturesAndChrome(
     }
 
     PlayerViewportLayers(
-        video = videoAndDanmakuContent.takeUnless { isExiting || liveState.isListening },
+        video = if (isExiting || liveState.isListening) null else videoAndDanmakuContent,
         isFullscreen = isFullscreen,
         modifier = modifier
             .background(Color.Black)
@@ -1571,7 +1576,7 @@ private fun PlayerViewportWithGesturesAndChrome(
             }
         }
 
-        // Lock immediately clears the picture. A tap or Back reveals just the unlock icon.
+        // Lock immediately hides the controls. A tap or Back reveals just the unlock icon.
         if (controlsVisible) {
             IconButton(
                 onClick = {

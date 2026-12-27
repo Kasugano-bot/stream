@@ -5,7 +5,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -48,6 +47,7 @@ import io.github.kasuganobot.stream.core.model.DanmakuFilters
 import io.github.kasuganobot.stream.core.model.DanmakuMessage
 import io.github.kasuganobot.stream.core.model.MutedNickname
 import io.github.kasuganobot.stream.core.model.Platform
+import io.github.kasuganobot.stream.ui.components.sheetSystemPadding
 import io.github.kasuganobot.stream.ui.StreamUiBridge
 import io.github.kasuganobot.stream.ui.components.ExpressiveMorphChip
 import io.github.kasuganobot.stream.ui.components.copyTextToClipboard
@@ -129,7 +129,7 @@ internal fun DanmakuFilterSheet(
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow
     ) {
         Column(
-            Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 20.dp).padding(bottom = 14.dp)
+            Modifier.fillMaxWidth().sheetSystemPadding().padding(horizontal = 20.dp).padding(bottom = 14.dp)
         ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text("弹幕屏蔽", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleLarge,
