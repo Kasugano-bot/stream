@@ -46,9 +46,16 @@ class PlayerCameraCutoutsTest {
     }
 
     @Test fun multipleHolesUseOnlyTheLargestOverlapOnEachSide() {
-        val layout = camera(IntRect(0, 0, 64, 82), IntRect(0, 0, 41, 36), IntRect(1196, 5, 1250, 60))
+        val layout = camera(IntRect(0, 0, 64, 82), IntRect(0, 0, 41, 36), IntRect(1196, 5, 1280, 60))
         assertEquals(CameraClearance(left = 54, right = 74), layout.clearance(header, 3))
         assertEquals(none, layout.clearance(footer, 3))
+    }
+
+    @Test fun offCenterTopCameraStaysOnTheLongEdge() {
+        val layout = camera(IntRect(270, 0, 314, 39))
+        assertEquals(CameraClearance(top = 29), layout.clearance(header, 3))
+        assertEquals(none, layout.clearance(footer, 3))
+        assertEquals(none, layout.clearance(lock, 3))
     }
 
     @Test fun aLongEdgeCameraNeverConsumesHalfTheAvailableWidth() {

@@ -54,15 +54,16 @@ internal fun PlayerCameraCutouts.clearance(target: IntRect, gap: Int): CameraCle
     var bottom = 0
     for (hole in holes) {
         if (hole.isEmpty || !target.overlaps(hole)) continue
-        // A side camera moves just the intersecting end of a row. Its weighted middle absorbs
-        // the difference. A tablet camera in the middle of a long edge must not eat half the row.
-        when {
-            hole.center.x < viewport.left + viewport.width / 4 ->
-                left = maxOf(left, hole.right + gap - target.left)
-            hole.center.x > viewport.right - viewport.width / 4 ->
-                right = maxOf(right, target.right - hole.left + gap)
-            hole.center.y < viewport.center.y ->
-                top = maxOf(top, hole.bottom + gap - target.top)
+        // Use the nearest physical edge. Prefer horizontal clearance at a corner so the
+        // weighted middle absorbs it without lowering the entire toolbar.
+        val toLeft = hole.left - viewport.left
+        val toRight = viewport.right - hole.right
+        val toTop = hole.top - viewport.top
+        val toBottom = viewport.bottom - hole.bottom
+        when (minOf(toLeft, toRight, toTop, toBottom)) {
+            toLeft -> left = maxOf(left, hole.right + gap - target.left)
+            toRight -> right = maxOf(right, target.right - hole.left + gap)
+            toTop -> top = maxOf(top, hole.bottom + gap - target.top)
             else -> bottom = maxOf(bottom, target.bottom - hole.top + gap)
         }
     }
@@ -79,13 +80,16 @@ internal fun Modifier.avoidCamera(
     anchor: Alignment,
     horizontalMargin: Dp,
     verticalMargin: Dp,
-    fullRow: Boolean = false
+    fullRow: Boolean = false,
+    initialHeight: Dp = 0.dp
 ): Modifier {
     val viewport = camera.viewport
     if (viewport.isEmpty || camera.holes.none { viewport.overlaps(it) }) return this
-    var measured by remember { mutableStateOf(IntSize.Zero) }
     val direction = LocalLayoutDirection.current
     val density = LocalDensity.current
+    // A square lock button has a known size even on its first frame after auto-hide.
+    val initialPx = with(density) { initialHeight.roundToPx() }
+    var measured by remember(initialPx) { mutableStateOf(IntSize(initialPx, initialPx)) }
     val padding = with(density) {
         val x = horizontalMargin.roundToPx()
         val y = verticalMargin.roundToPx()
