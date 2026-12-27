@@ -1598,6 +1598,12 @@ class LocalCiScriptTest {
         assertFalse("asset backup download must NOT run after remote tag drifted during build:\n$ghCalls", ghCalls.contains("releases/assets/"))
     }
 
+    // Fixed-name transport fixtures use the same simulated GitHub repo and tag across test runs.
+    // Only these fixtures should have local lock roots. Cross-clone tests use unique owners and
+    // exercise the production default location and contention without any override.
+    private fun stubReleaseLocks(env: IsolatedRepoEnv): String =
+        File(env.repoDir.parentFile, "stub-release-locks").absolutePath
+
     private fun createGitOriginTransportShim(env: IsolatedRepoEnv): File {
         val shimDir = tempFolder.newFolder("git_shim_${System.nanoTime()}")
         val realGit = runExec(env.repoDir, listOf("which", "git")).output.trim().ifBlank { "/usr/bin/git" }
@@ -1660,6 +1666,7 @@ class LocalCiScriptTest {
             "--confirm-exclusive-writer",
             extraEnv = mapOf(
                 "PATH" to "${gitShimDir.absolutePath}:${env.binDir.absolutePath}:$currentPath",
+                "PURESTREAM_RELEASE_LOCK_DIR" to stubReleaseLocks(env),
                 "GH_REPO" to "kasugano-bot/stream"
             )
         )
@@ -1790,6 +1797,7 @@ class LocalCiScriptTest {
                 "--allow-debug-sign",
                 extraEnv = mapOf(
                     "PATH" to "${gitShimDir.absolutePath}:${env.binDir.absolutePath}:$currentPath",
+                    "PURESTREAM_RELEASE_LOCK_DIR" to stubReleaseLocks(env),
                     "GH_REPO" to "kasugano-bot/stream"
                 )
             )
@@ -2279,6 +2287,7 @@ class LocalCiScriptTest {
             "--replace-assets",
             extraEnv = mapOf(
                 "PATH" to "${gitShimDir.absolutePath}:${env.binDir.absolutePath}:$currentPath",
+                "PURESTREAM_RELEASE_LOCK_DIR" to stubReleaseLocks(env),
                 "STUB_GH_RELEASE_ID" to "REL_201",
                 "STUB_GH_RELEASE_DB_ID" to "201",
                 "STUB_GH_ASSETS_STATE_FILE" to assetsStateFile.absolutePath,
@@ -2497,6 +2506,7 @@ class LocalCiScriptTest {
             "--allow-debug-sign",
             extraEnv = mapOf(
                 "PATH" to "${gitShimDir.absolutePath}:${env.binDir.absolutePath}:$currentPath",
+                "PURESTREAM_RELEASE_LOCK_DIR" to stubReleaseLocks(env),
                 "GH_HOST" to "GITHUB.COM",
                 "STUB_GH_HOST_LOG_FILE" to hostLog.absolutePath
             )
