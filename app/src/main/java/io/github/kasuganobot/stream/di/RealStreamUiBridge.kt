@@ -1276,7 +1276,7 @@ class RealStreamUiBridge(
         roomSessionJob = appScope.launch {
             if (token != activeRoomSessionToken) return@launch
             val extractor = registry.get(platform)
-            val detailResult = openingLookup(token, OpeningNetworkWait.ROOM, eligible = initialRoom == null) {
+            val detailResult = openingLookup(token, OpeningNetworkWait.ROOM, eligible = !canFastStart) {
                 extractor.getRoomDetail(cleanId)
             }
             if (token != activeRoomSessionToken) return@launch
@@ -1397,15 +1397,16 @@ class RealStreamUiBridge(
         eligible: Boolean,
         lookup: suspend () -> Result<T>
     ): Result<T> {
-        if (!eligible) return withContext(Dispatchers.IO) { lookup() }
+        if (!eligible || playbackIntent.openingRetryUsed) return withContext(Dispatchers.IO) { lookup() }
         return loadOnOpeningNetwork(
             validatedNetwork = playerController.validatedNetwork,
+            hostVisible = playerController.isHostInForeground,
             canRetry = {
-                token == activeRoomSessionToken && playbackIntent.requested &&
-                    playerController.isHostInForeground.value && _liveRoomState.value.stream == null
+                token == activeRoomSessionToken && playbackIntent.requested && _liveRoomState.value.stream == null
             },
             onWaiting = { waiting ->
                 if (token == activeRoomSessionToken) {
+                    if (waiting) playbackIntent.openingRetryUsed = true
                     _liveRoomState.update { state ->
                         when {
                             waiting -> state.copy(openingNetworkWait = phase)
@@ -2024,7 +2025,7 @@ class RealStreamUiBridge(
             room = currentRoom,
             preferredQualityId = if (upgradeToPreferredQuality) null else currentStream?.currentQuality?.id,
             preferredLineId = currentStream?.currentLine?.id,
-            applyRankPreference = upgradeToPreferredQuality,
+            applyRankPreference = upgradeToPreferredQuality || currentStream == null,
             token = token
         )
     }

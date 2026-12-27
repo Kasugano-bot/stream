@@ -8,12 +8,15 @@ package io.github.kasuganobot.stream.di
 internal class RoomPlaybackIntent {
     var requested = false
         private set
+    // A room lookup and its first stream lookup share one bounded wait per explicit play.
+    var openingRetryUsed = false
     private var resumePausedPlayer = false
     val willResumeOnForeground: Boolean get() = requested && resumePausedPlayer
     private var deferredLookup: (() -> Unit)? = null
 
     fun request() {
         requested = true
+        openingRetryUsed = false
         discardSource()
     }
 

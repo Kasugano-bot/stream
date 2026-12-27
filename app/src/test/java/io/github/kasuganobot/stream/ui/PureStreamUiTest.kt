@@ -109,6 +109,14 @@ class PureStreamUiTest {
         assertFalse(resolved.copy(isResolvingStream = true).canTapToResume)
         assertFalse(resolved.copy(roomRetryAtMs = 1000L).canTapToResume)
         assertFalse(resolved.copy(room = null).canTapToResume)
+        val cachedOffline = initial.copy(
+            room = initial.room!!.copy(status = LiveStatus.OFFLINE), isResolvingStream = false
+        )
+        assertTrue(cachedOffline.checkingOfflineRoom)
+        assertTrue(cachedOffline.hasPlaybackRequest())
+        assertTrue(cachedOffline.showPlaybackProgress)
+        assertTrue(cachedOffline.afterPlaybackStop().canTapToResume)
+        assertTrue(cachedOffline.afterPlaybackStop().canRecheckRoom(0))
     }
 
     @Test

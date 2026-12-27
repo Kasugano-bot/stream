@@ -173,7 +173,8 @@ data class LiveRoomUiState(
 
     val isListening: Boolean get() = videoTrackDisabled || stream?.currentQuality?.isAudioOnly == true
     fun hasPlaybackRequest(wantsPlayback: Boolean = this.wantsPlayback): Boolean =
-        isPlaying || isBuffering || isResolvingStream || (wantsPlayback && errorMessage == null)
+        isPlaying || isBuffering || isResolvingStream || openingNetworkWait != null ||
+            (wantsPlayback && errorMessage == null)
 
     val checkingOfflineRoom: Boolean
         get() = isLoadingRoom && stream == null && room?.status == LiveStatus.OFFLINE

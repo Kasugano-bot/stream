@@ -1823,7 +1823,7 @@ private fun PlayerViewportWithGesturesAndChrome(
                         interactionTick++
                         onTogglePlayStop()
                     },
-                    enabled = !liveState.checkingOfflineRoom,
+                    enabled = !liveState.checkingOfflineRoom || liveState.openingNetworkWait != null,
                     modifier = Modifier.size(38.dp)
                 ) {
                     Icon(

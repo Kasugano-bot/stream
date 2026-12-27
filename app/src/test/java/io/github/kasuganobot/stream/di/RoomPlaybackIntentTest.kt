@@ -9,6 +9,18 @@ class RoomPlaybackIntentTest {
     private val intent = RoomPlaybackIntent().apply { request() }
     private val actions = mutableListOf<String>()
 
+    @Test
+    fun onlyExplicitPlaybackRestoresTheRoomOpeningRetry() {
+        assertFalse(intent.openingRetryUsed)
+        intent.openingRetryUsed = true
+        intent.discardSource()
+        foreground()
+        assertTrue(intent.openingRetryUsed)
+        intent.stop()
+        intent.request()
+        assertFalse(intent.openingRetryUsed)
+    }
+
     private fun resolve(
         visible: Boolean, backgroundPlay: Boolean = false, selection: String = "initial", hasService: Boolean = false
     ) = intent.canStart(visible, backgroundPlay, hasService) { actions.add("lookup $selection") }
