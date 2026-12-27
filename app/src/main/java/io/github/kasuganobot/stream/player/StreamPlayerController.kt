@@ -100,6 +100,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Call
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /**
  * Typed stream-renewal outcome distinguishing live-stream replacement from confirmed room
@@ -344,8 +345,15 @@ class StreamPlayerController internal constructor(
     private var candidateListAtMs = -1L
     private var activeCandidates: List<StreamCandidateUrl> = emptyList()
         set(value) {
+            // A failed renewal, a manual line change or a reload can reorder the
+            // same signed URLs. Reusing one must not grant another freshness window.
+            val oldUrls = field.mapTo(HashSet()) { it.url }
+            candidateListAtMs = when {
+                value.isEmpty() -> -1L
+                value.any { it.url in oldUrls } -> candidateListAtMs
+                else -> clockMs()
+            }
             field = value
-            candidateListAtMs = if (value.isEmpty()) -1L else clockMs()
             resetFlvStallBurst()
         }
     private var activeFlvFactory: SeamlessFlvRenewalDataSource.Factory? = null
@@ -2433,9 +2441,13 @@ class StreamPlayerController internal constructor(
         if (next.line.id == current.line.id || next.line.videoCodec != current.line.videoCodec ||
             isHlsCandidate(next)
         ) return false
-        val expires = _currentStream.value?.expiresAtEpochSec
-        if (expires != null && expires <= (System.currentTimeMillis() + INITIAL_CONNECT_MAX_TIMEOUT_MS) / 1_000L) {
-            return false
+        val stream = _currentStream.value ?: return false
+        val needValidUntil = (System.currentTimeMillis() + INITIAL_CONNECT_MAX_TIMEOUT_MS) / 1_000L
+        if ((stream.expiresAtEpochSec ?: Long.MAX_VALUE) <= needValidUntil) return false
+        // Bilibili supplies an independent Unix-seconds deadline on each CDN URL.
+        if (stream.platform == Platform.BILIBILI) {
+            val deadline = next.url.toHttpUrlOrNull()?.queryParameter("expires")
+            if (deadline != null && (deadline.toLongOrNull() ?: 0L) <= needValidUntil) return false
         }
         return synchronized(tapLock) { activeFlvTapSubscription == null }
     }

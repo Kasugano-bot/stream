@@ -3845,13 +3845,30 @@ class StreamPlayerControllerTest {
         }
     }
 
+    @Test
+    fun delayedBurstCheckWithoutIncomingDataDoesNotRestartTheOrdinaryWait() {
+        checkRecurringRebuffer(
+            2_000, firstStallMs = 1_528, secondStallMs = 1_189, callbackDelayMs = 600, finalTransfer = false
+        ) { it.onRecordingChanged(true) }
+        checkRecurringRebuffer(
+            2_250, firstStallMs = 1_528, secondStallMs = 1_189, callbackDelayMs = 1_050, finalTransfer = false
+        ) { it.onRecordingChanged(true) }
+    }
+
+    @Test
+    fun expiredBackupAndFailedReloadOfAnOldListNeverQualifyForEarlyFlvRotation() {
+        checkRecurringRebuffer(4_500, firstStallMs = 1_528, secondStallMs = 1_189, backupSuffix = "?expires=1")
+        checkRecurringRebuffer(4_500, firstStallMs = 1_528, secondStallMs = 1_189, staleReload = true)
+    }
+
     private fun checkRecurringRebuffer(
         expectedDeadline: Long, firstStallMs: Long = 3_157, playMs: Long = 1_684,
         format: StreamFormat = StreamFormat.FLV, alternate: Boolean = true,
         sameLine: Boolean = false, fallback: StreamFormat = format,
         recording: Boolean = false, splicing: Boolean = false,
         secondStallMs: Long? = null, expiresAt: Long? = null,
-        otherCodec: Boolean = false, callbackDelayMs: Long = 0L,
+        otherCodec: Boolean = false, callbackDelayMs: Long = 0L, finalTransfer: Boolean = true,
+        backupSuffix: String = "", staleReload: Boolean = false,
         duringFinalStall: ((StreamPlayerController) -> Unit)? = null
     ) = runTest {
         var extraElapsedMs = 0L
@@ -3867,7 +3884,7 @@ class StreamPlayerControllerTest {
         val extension = if (format == StreamFormat.HLS) "m3u8" else "flv"
         val initial = sampleStream(url = "https://first.example/live.$extension", format = format, expiresAtEpochSec = expiresAt)
         val second = if (sameLine) initial.currentLine else StreamLine("line2", "线路 2", videoCodec = if (otherCodec) "hevc" else null)
-        val backup = if (fallback == StreamFormat.HLS) "https://second.example/live.m3u8" else "https://second.example/live.flv"
+        val backup = if (fallback == StreamFormat.HLS) "https://second.example/live.m3u8" else "https://second.example/live.flv$backupSuffix"
         val stream = if (!alternate) initial else initial.copy(
             lines = if (sameLine) initial.lines else initial.lines + second,
             candidateUrls = listOf(StreamCandidateUrl(
@@ -3880,11 +3897,11 @@ class StreamPlayerControllerTest {
             player.emitIsPlaying(true)
             runCurrent()
         }
-        fun rebuffer() {
+        fun rebuffer(transfer: Boolean = true) {
             player.emitIsPlaying(false)
             player.emitPlaybackState(Player.STATE_BUFFERING)
             runCurrent()
-            controller.recordSimulatedNetworkBytesForTest(64 * 1024L)
+            if (transfer) controller.recordSimulatedNetworkBytesForTest(64 * 1024L)
         }
         fun playBetweenStalls() {
             var remaining = playMs
@@ -3900,9 +3917,21 @@ class StreamPlayerControllerTest {
         try {
             controller.playStream(stream, onRenewStream = {
                 renewals++
-                if (priorRefreshes == 1 && controller.stallRecoveryCount.value == 1) pending.await() else stream
+                when {
+                    staleReload && renewals == 1 -> null
+                    priorRefreshes == 1 && controller.stallRecoveryCount.value == 1 -> pending.await()
+                    else -> stream
+                }
             })
             ready()
+            if (staleReload) {
+                advanceTimeBy(60_000)
+                controller.reload()
+                runCurrent()
+                assertEquals(1, renewals)
+                ready()
+            }
+            val initialPrepares = if (staleReload) 2 else 1
             if (secondStallMs != null) {
                 controller.onVideoFrameRendered()
                 runCurrent()
@@ -3913,14 +3942,14 @@ class StreamPlayerControllerTest {
             ready()
             pending.complete(stream)
             runCurrent()
-            assertEquals(1, player.prepareCount)
+            assertEquals(initialPrepares, player.prepareCount)
             playBetweenStalls()
             if (secondStallMs != null) {
                 rebuffer()
                 advanceTimeBy(secondStallMs)
                 ready()
                 playBetweenStalls()
-                assertEquals(1, player.prepareCount)
+                assertEquals(initialPrepares, player.prepareCount)
             }
             if (recording) {
                 val room = LiveRoom(stream.platform, stream.roomId, title = "Test", streamerName = "Test")
@@ -3929,7 +3958,7 @@ class StreamPlayerControllerTest {
                 assertNotNull(controller.attachFlvTap(room, stream, tap as FlvStreamTapListener))
             }
             controller.flvInPlaceRecoveryActive.set(splicing)
-            rebuffer()
+            rebuffer(transfer = finalTransfer)
             val startMs = testScheduler.currentTime
             if (duringFinalStall != null) {
                 advanceTimeBy(750)
@@ -3943,7 +3972,7 @@ class StreamPlayerControllerTest {
             advanceTimeBy(1)
             runCurrent()
             assertEquals(priorRefreshes + 1, controller.stallRecoveryCount.value)
-            assertEquals(2, player.prepareCount)
+            assertEquals(initialPrepares + 1, player.prepareCount)
             if (expectedDeadline == 1_200L) assertEquals(0, renewals)
             assertEquals(if (alternate) second else initial.currentLine, controller.activePlaybackLine.value)
             ready()
