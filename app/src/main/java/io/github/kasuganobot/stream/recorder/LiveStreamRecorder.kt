@@ -2539,6 +2539,15 @@ class LiveStreamRecorder private constructor(
         var lastProactiveHlsRenewMonoMs = recorderMonotonicMs()
         var hasWrittenAnySegments = false
         var standaloneBridgeLogged = false
+        var resumeTapAfterFailure = false
+        // A URL from the pre-outage playlist can expire while we wait. Give the resumed
+        // player first chance to supply data, even if that old URL now returns 404.
+        val resumeTapIfReady = {
+            resumeTapAfterFailure = provider != null && !tapIncompatibleExternalAudio &&
+                ((tapQueue?.currentQueuedMediaBytes ?: 0L) > 0 ||
+                    provider.isActivelyStreamingForTap(session.room, currentStream))
+            resumeTapAfterFailure
+        }
 
         fun ensureInitMapCached(
             initKey: String?,
@@ -2657,7 +2666,7 @@ class LiveStreamRecorder private constructor(
                 // Already verified & written to the open output sink in this scope.
                 return null to false
             }
-            val downloaded = fetchStagedHls(session) {
+            val downloaded = fetchStagedHls(session, resumeTapIfReady) {
                 downloadHlsBytesBounded(session, initMap.url, activeHeaders, initMap.byteRange)
             }
             if (downloaded == null || downloaded.isEmpty()) {
@@ -4001,7 +4010,7 @@ class LiveStreamRecorder private constructor(
                         }
                     }
 
-                    for (seq in allSeqs) {
+                    sequences@ for (seq in allSeqs) {
                         if (session.stopRequested.get()) break
                         if (provider != null && !tapIncompatibleExternalAudio && provider.isActivelyStreamingForTap(session.room, currentStream)) {
                             break
@@ -4077,6 +4086,7 @@ class LiveStreamRecorder private constructor(
                                     segmentUrl = fullSeg.url,
                                     needsInit = needsInit
                                 )
+                                if (resumeTapAfterFailure) break@sequences
                                 if (initMismatch) {
                                     recordContainerMismatchGap(incomingIsFmp4 = !outputIsFmp4)
                                     continue
@@ -4091,7 +4101,7 @@ class LiveStreamRecorder private constructor(
                             }
 
                             val downloaded = prefetchedStandaloneMediaSlabsByDedupKey.remove(dedupKey)
-                                ?: fetchStagedHls(session) {
+                                ?: fetchStagedHls(session, resumeTapIfReady) {
                                     downloadHlsSlabsBounded(session, fullSeg.url, activeHeaders, fullSeg.byteRange)
                                 } ?: break
 
@@ -4233,6 +4243,7 @@ class LiveStreamRecorder private constructor(
                                         segmentUrl = part.url,
                                         needsInit = needsInit
                                     )
+                                    if (resumeTapAfterFailure) break@sequences
                                     if (initMismatch) {
                                         recordContainerMismatchGap(incomingIsFmp4 = !outputIsFmp4)
                                         continue
@@ -4253,7 +4264,7 @@ class LiveStreamRecorder private constructor(
                                 }
 
                                 val downloaded = prefetchedStandaloneMediaSlabsByDedupKey.remove(partKey)
-                                    ?: fetchStagedHls(session) {
+                                    ?: fetchStagedHls(session, resumeTapIfReady) {
                                         downloadHlsSlabsBounded(session, part.url, activeHeaders, part.byteRange)
                                     }
                                 if (downloaded == null) {
@@ -4337,6 +4348,10 @@ class LiveStreamRecorder private constructor(
                 }
 
                 clearColdStartProbeCaches()
+                if (resumeTapAfterFailure) {
+                    resumeTapAfterFailure = false
+                    continue
+                }
 
                 if (mediaPlaylist.isEndList || session.stopRequested.get()) {
                     break
@@ -4574,22 +4589,26 @@ class LiveStreamRecorder private constructor(
 
     // Only retry isolated, uncommitted data. The cold-start probe already has its own
     // retry loop, and shared-tap, validation and sink errors must never replay media.
-    private suspend fun <T : Any> fetchStagedHls(session: ActiveRecordingSession, download: () -> T?): T? {
+    private suspend fun <T : Any> fetchStagedHls(
+        session: ActiveRecordingSession,
+        resumeTapIfReady: () -> Boolean,
+        download: () -> T?
+    ): T? {
         var attempt = 0
         while (coroutineContext.isActive && !session.stopRequested.get()) {
+            if (attempt > 0 && resumeTapIfReady()) return null
             try {
                 return download()
             } catch (e: IOException) {
-                if (session.stopRequested.get()) return null
+                if (session.stopRequested.get() || (attempt > 0 && resumeTapIfReady())) return null
+                // DNS may lag briefly after Android reports a new default network.
                 val transient = e is RetryableHlsDownload || e is EOFException ||
-                    e is SocketTimeoutException || e is SocketException
-                if (attempt >= 2) throw e
-                if ((transient || e is UnknownHostException) && awaitRecordingNetwork(session)) {
-                    attempt++
-                    continue
+                    e is SocketTimeoutException || e is SocketException || e is UnknownHostException
+                if (!transient || attempt >= 2) throw e
+                attempt++
+                if (!awaitRecordingNetwork(session)) {
+                    awaitSleepOrStop(session, if (attempt == 1) 200L else 500L)
                 }
-                if (!transient) throw e
-                awaitSleepOrStop(session, if (attempt++ == 0) 200L else 500L)
             }
         }
         return null

@@ -3761,6 +3761,7 @@ class RecorderIssue1RegressionTest {
             #EXT-X-ENDLIST
         """.trimIndent()
         var offline = true
+        var dnsReady = false
         val requested = mutableListOf<String>()
         var output: File? = null
         val recorder = LiveStreamRecorder(
@@ -3770,8 +3771,14 @@ class RecorderIssue1RegressionTest {
                 when (name) {
                     "index.m3u8" -> textResponse(req, playlist)
                     "a.ts" -> binaryResponse(req, "A".toByteArray())
-                    "b.ts" -> if (offline) throw java.net.UnknownHostException("offline")
-                        else binaryResponse(req, "B".toByteArray())
+                    "b.ts" -> {
+                        if (offline) throw java.net.UnknownHostException("offline")
+                        if (!dnsReady) {
+                            dnsReady = true
+                            throw java.net.UnknownHostException("DNS still starting")
+                        }
+                        binaryResponse(req, "B".toByteArray())
+                    }
                     else -> errorResponse(req, 404)
                 }
             },
@@ -3785,15 +3792,90 @@ class RecorderIssue1RegressionTest {
             assertTrue(recorder.isRecording)
             assertEquals(listOf("index.m3u8", "a.ts", "b.ts"), requested)
             offline = false
-            advanceTimeBy(1_000L)
+            advanceTimeBy(1_600L)
             runCurrent()
             val saved = recorder.state.value as RecordingState.Saved
             assertFalse(saved.isPartial)
             assertEquals("AB", output!!.readText())
-            assertEquals(listOf("index.m3u8", "a.ts", "b.ts", "b.ts"), requested)
+            assertEquals(listOf("index.m3u8", "a.ts", "b.ts", "b.ts", "b.ts"), requested)
         } finally {
             recorder.prepareStop()
             runCurrent()
+            recorder.release()
+        }
+    }
+
+    @Test
+    fun resumedHlsTapTakesOverBeforeRetryingAnExpiredStandaloneSegment() {
+        val (room, stream) = sampleHlsRoomAndStream("https://example.com/live.m3u8")
+        val playing = AtomicBoolean(true)
+        val offline = AtomicBoolean(true)
+        val waiting = CountDownLatch(1)
+        val staleRequests = AtomicInteger()
+        lateinit var tap: HlsStreamTapListener
+        val provider = object : LiveStreamTapProvider {
+            override fun isActivelyStreamingForTap(room: LiveRoom, stream: PlayableStream) = playing.get()
+            override fun attachFlvTap(room: LiveRoom, stream: PlayableStream, listener: FlvStreamTapListener) = null
+            override fun attachHlsTap(
+                room: LiveRoom, stream: PlayableStream, listener: HlsStreamTapListener
+            ): HlsTapAttachment {
+                tap = listener
+                return HlsTapAttachment(SimpleSubscription {}, HlsTapBootstrap(1, true, false, false, null, null, null, null))
+            }
+        }
+        fun send(seq: Long, payload: String) {
+            val bytes = payload.toByteArray()
+            tap.onMediaSegment(
+                HlsTappedSegment(
+                    sourceGeneration = 1, url = "https://example.com/$seq.ts", sequenceNumber = seq,
+                    byteRange = null, partIndex = null, usesFmp4InitMap = false, initMapCacheKey = null,
+                    initMapUrl = null, initMapByteRange = null, chunks = listOf(bytes),
+                    chunkLengths = intArrayOf(bytes.size), totalBytes = bytes.size,
+                    sourceScopeKey = "gen:1:${stream.url}", sourceScopeRevision = 1
+                )
+            )
+        }
+        val manifest = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:1
+            #EXT-X-MEDIA-SEQUENCE:101
+            #EXTINF:1,
+            101.ts
+        """.trimIndent()
+        var output: File? = null
+        val recorder = LiveStreamRecorder(
+            callFactory = fakeCallFactory { req ->
+                if (req.url.encodedPath == "/live.m3u8") textResponse(req, manifest)
+                else {
+                    staleRequests.incrementAndGet()
+                    if (offline.get()) throw java.net.UnknownHostException("offline")
+                    errorResponse(req, 404)
+                }
+            },
+            sinkFactory = createTempSinkFactory { output = it },
+            tapProvider = provider,
+            networkUnavailable = { offline.get().also { if (it) waiting.countDown() } }
+        )
+        try {
+            recorder.startRecording(room, stream)
+            send(100L, "A")
+            awaitCondition { recorder.activeBytesWritten >= 1L }
+            assertEquals(1L, recorder.activeBytesWritten)
+            playing.set(false)
+            assertTrue(waiting.await(6, TimeUnit.SECONDS))
+            playing.set(true)
+            send(102L, "C")
+            offline.set(false)
+            awaitCondition { recorder.activeBytesWritten >= 2L }
+            assertTrue(recorder.isRecording)
+            send(103L, "D")
+            awaitCondition { recorder.activeBytesWritten >= 3L }
+            val saved = checkNotNull(recorder.stopRecording())
+            assertEquals("ACD", output!!.readText())
+            assertTrue(saved.isPartial)
+            assertEquals(1, staleRequests.get())
+        } finally {
+            offline.set(false)
             recorder.release()
         }
     }
