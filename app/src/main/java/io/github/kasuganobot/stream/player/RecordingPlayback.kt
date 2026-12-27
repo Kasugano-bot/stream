@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.util.TimestampAdjuster
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.ContentDataSource
 import androidx.media3.datasource.DataSource
@@ -142,7 +143,10 @@ internal fun createRecordingPlayer(
     val media = ProgressiveMediaSource.Factory(content, ExtractorsFactory {
         when {
             info == null -> arrayOf(
-                FragmentedMp4Extractor(SubtitleParser.Factory.UNSUPPORTED),
+                // Legacy HLS recordings can retain the broadcaster's absolute clock.
+                FragmentedMp4Extractor(
+                    SubtitleParser.Factory.UNSUPPORTED, 0, TimestampAdjuster(0L), null, emptyList(), null
+                ),
                 TsExtractor(SubtitleParser.Factory.UNSUPPORTED)
             )
             info.hevc -> arrayOf(HevcFlvExtractor())

@@ -2536,6 +2536,8 @@ class LiveStreamRecorder private constructor(
             return
         }
         val outputIsFmp4 = isFmp4
+        val mp4Timeline = if (outputIsFmp4) Fmp4RecordingTimeline() else null
+        var warnedAboutMp4Clock = false
         var tapCurrentScopeIncompatibleContainer = false
         val probedIncompatibleInitKeys =
             object : LinkedHashMap<String, Boolean>(16, 0.75f, true) {
@@ -2848,11 +2850,20 @@ class LiveStreamRecorder private constructor(
                 tracker.markInitMapWritten(initKey)
                 session.clearRecoverableGapByInitKey(initKey)
             }
-            for (i in chunks.indices) {
-                val len = chunkLengths[i]
-                if (len > 0) {
-                    countingWriter.write(chunks[i], 0, len)
+            val adjusted = mp4Timeline?.write(resolvedInitToWrite, chunks, chunkLengths, totalBytes, countingWriter)
+            if (adjusted != true) {
+                if (mp4Timeline != null && mp4Timeline.normalizedFragments > 0 && !warnedAboutMp4Clock) {
+                    warnedAboutMp4Clock = true
+                    session.recordUnrecoverableGap("直播分片的时间格式发生变化，部分播放器可能显示错误的进度")
                 }
+                for (i in chunks.indices) {
+                    val len = chunkLengths[i]
+                    if (len > 0) {
+                        countingWriter.write(chunks[i], 0, len)
+                    }
+                }
+            } else if (!hasWrittenAnySegments && mp4Timeline != null) {
+                AppLog.i(LOG_TAG, "fMP4 recording clock reset, leading video runs skipped=${mp4Timeline.skippedLeadingRuns}")
             }
             session.committedMediaBytes.addAndGet(totalBytes.toLong())
             hasWrittenAnySegments = true
