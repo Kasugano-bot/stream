@@ -612,6 +612,11 @@ class FlvTagSplicer(
     private var deferredFlushBuffer: ByteArrayOutputStream? = null
 
     private var hasEmittedOutput: Boolean = false
+
+    // Only the loader reads this counter. Headers, metadata and discarded interframes
+    // must not reset the upstream renewal budget.
+    internal var emittedMediaTags = 0L
+        private set
     private var segmentTsOffsetMs: Long = 0L
     private var skippedOverlapKeyframes: Int = 0
 
@@ -1181,6 +1186,9 @@ class FlvTagSplicer(
         }
         telemetryCounters?.onMediaTagEmitted(type, length, timestampMs, isSequenceHeader)
         out.write(buffer, offset, length)
+        if (!isSequenceHeader && length > 15 && (type == FlvConstants.TAG_AUDIO || type == FlvConstants.TAG_VIDEO)) {
+            emittedMediaTags++
+        }
         hasEmittedOutput = true
         onTagSliceEmitted?.onTagSlice(
             buffer = buffer,

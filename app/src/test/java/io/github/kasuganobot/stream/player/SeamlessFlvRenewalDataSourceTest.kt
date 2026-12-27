@@ -104,6 +104,56 @@ class SeamlessFlvRenewalDataSourceTest {
     }
 
     @Test
+    fun `HTTP success and discarded FLV tags cannot keep an empty renewal loop alive`() {
+        val stream = buildStream(Platform.BILIBILI, "https://example.org/main.flv")
+        val requests = AtomicInteger()
+        val renewals = AtomicInteger()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val bytes = when (requests.getAndIncrement()) {
+                0 -> flvHeader() + makeAvcTag(100, keyframe = true)
+                1 -> byteArrayOf()
+                2 -> flvHeader()
+                3 -> flvHeader() + makeAvcTag(110, keyframe = true, seqHeader = true)
+                4 -> flvHeader() + makeFlvTag(FlvConstants.TAG_SCRIPT, 120, byteArrayOf(1, 2))
+                else -> flvHeader() + makeAvcTag(130, keyframe = false)
+            }
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                .code(200).message("OK").body(bytes.toResponseBody("video/x-flv".toMediaType())).build()
+        }.build()
+        val source = SeamlessFlvRenewalDataSource(
+            callFactory = client,
+            initialStream = stream,
+            onRenewStream = { stream.takeIf { renewals.incrementAndGet() <= 5 } }
+        )
+        try {
+            source.open(testDataSpec())
+            val buffer = ByteArray(4096)
+            assertTrue(source.read(buffer, 0, buffer.size) > 0)
+            while (source.read(buffer, 0, buffer.size) != C.RESULT_END_OF_INPUT) Unit
+            assertEquals(5, renewals.get())
+            assertEquals(6, requests.get())
+        } finally {
+            source.close()
+        }
+    }
+
+    @Test
+    fun `speculative FLV retries slow down independently and reset after a switch`() {
+        val backoff = FlvPrefetchBackoff()
+        var now = 0L
+        for (delay in listOf(2_000L, 4_000L, 8_000L, 16_000L, 30_000L, 30_000L)) {
+            assertTrue(backoff.permits(now))
+            backoff.failed(now)
+            now += delay
+            assertFalse(backoff.permits(now - 1))
+        }
+        backoff.reset()
+        assertTrue(backoff.permits(0))
+        backoff.failed(0)
+        assertTrue(backoff.permits(2_000))
+    }
+
+    @Test
     fun `FLV failover and renewal never feed an incompatible codec into the current extractor`() {
         val stream = buildStream(Platform.BILIBILI, "https://example.org/source.flv", "https://example.org/backup.flv")
         val primary = stream.currentLine.copy(videoCodec = "hevc")

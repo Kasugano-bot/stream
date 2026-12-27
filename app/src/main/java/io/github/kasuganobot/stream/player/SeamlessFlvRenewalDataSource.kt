@@ -260,7 +260,9 @@ class SeamlessFlvRenewalDataSource(
     @Volatile
     private var scope: CoroutineScope? = null
     private var prefetchJob: Deferred<OpenedUpstream?>? = null
-    private var consecutiveRenewFailures: Int = 0
+    private val prefetchBackoff = FlvPrefetchBackoff()
+    private var renewalAttempts = 0
+    private var lastRecoveryMediaCount = 0L
 
     private fun isCancelledOrInterrupted(): Boolean =
         closed || sourceJob?.isCancelled == true || Thread.currentThread().isInterrupted || isCancelled?.invoke() == true
@@ -298,7 +300,9 @@ class SeamlessFlvRenewalDataSource(
         if (closed) splicer = createSplicer()
         closed = false
         inPlaceRecoveryActive?.set(false)
-        consecutiveRenewFailures = 0
+        renewalAttempts = 0
+        lastRecoveryMediaCount = 0L
+        prefetchBackoff.reset()
         splicedReadPos = 0
         splicedBuffer.reset()
         baseDataSpecHeaders = dataSpec.httpRequestHeaders
@@ -399,7 +403,6 @@ class SeamlessFlvRenewalDataSource(
 
             if (bytesRead > 0) {
                 onNetworkBytesRead?.invoke(bytesRead)
-                consecutiveRenewFailures = 0
                 splicedReadPos = 0
                 splicedBuffer.reset()
                 splicer.processChunk(readScratch, 0, bytesRead, splicedBuffer)
@@ -493,8 +496,9 @@ class SeamlessFlvRenewalDataSource(
             prefetchJob != null ||
             isCancelledOrInterrupted()
         ) return
-        val elapsedMs = (elapsedClockMs() - active.startedAtMs).coerceAtLeast(0L)
-        if (elapsedMs < MIN_SEGMENT_DURATION_BEFORE_PREFETCH_MS) return
+        val nowMs = elapsedClockMs()
+        val elapsedMs = (nowMs - active.startedAtMs).coerceAtLeast(0L)
+        if (elapsedMs < MIN_SEGMENT_DURATION_BEFORE_PREFETCH_MS || !prefetchBackoff.permits(nowMs)) return
 
         val isAnonDouyu = isAnonymousDouyuStream(active.stream)
         val douyuSwitchReady = isAnonDouyu && elapsedMs >= DOUYU_PROACTIVE_SWITCH_MS
@@ -529,9 +533,7 @@ class SeamlessFlvRenewalDataSource(
         if (!job.isCompleted) return null
         prefetchJob = null
         val result = runCatching { job.getCompleted() }.getOrNull()
-        if (result == null) {
-            consecutiveRenewFailures += 1
-        }
+        if (result == null) prefetchBackoff.failed(elapsedClockMs())
         return result
     }
 
@@ -543,7 +545,7 @@ class SeamlessFlvRenewalDataSource(
         oldUpstream.closeQuietly()
         upstream = nextUpstream
         currentStream = nextUpstream.stream
-        consecutiveRenewFailures = 0
+        prefetchBackoff.reset()
         splicer.beginContinuationSegment()
         val waiting = splicer.waitingKeyframe
         inPlaceRecoveryActive?.set(waiting)
@@ -559,6 +561,11 @@ class SeamlessFlvRenewalDataSource(
         }
         inPlaceRecoveryActive?.set(true)
         onInPlaceRecoveryStarted?.invoke()
+
+        if (splicer.emittedMediaTags != lastRecoveryMediaCount) {
+            lastRecoveryMediaCount = splicer.emittedMediaTags
+            renewalAttempts = 0
+        }
 
         // 1. Check in-flight prefetch first
         val pendingJob = prefetchJob
@@ -653,8 +660,8 @@ class SeamlessFlvRenewalDataSource(
             inPlaceRecoveryActive?.set(false)
             return false
         }
-        while (!isCancelledOrInterrupted() && consecutiveRenewFailures < MAX_RENEW_FAILURES) {
-            if (consecutiveRenewFailures > 0) {
+        while (!isCancelledOrInterrupted() && renewalAttempts < MAX_RENEW_FAILURES) {
+            if (renewalAttempts > 0) {
                 try {
                     Thread.sleep(RENEW_RETRY_DELAY_MS)
                 } catch (_: InterruptedException) {
@@ -667,6 +674,11 @@ class SeamlessFlvRenewalDataSource(
                     return false
                 }
             }
+            if (shouldSuppressRecovery?.invoke() == true) {
+                inPlaceRecoveryActive?.set(false)
+                return false
+            }
+            renewalAttempts++
             val renewedUpstream = try {
                 val freshStream = runBlocking(openJob()) { renewer.invoke() }
                     ?: throw IOException("Stream renewal returned null")
@@ -697,14 +709,13 @@ class SeamlessFlvRenewalDataSource(
                 )
                 return true
             }
-            consecutiveRenewFailures += 1
         }
 
         if (!isCancelledOrInterrupted()) {
             AppLog.w(
                 "FlvRenewal",
                 "FLV stream recovery exhausted on ${failedUpstream.stream.platform.id}/${failedUpstream.stream.roomId} " +
-                    "(host=${hostOnly(failedUpstream.candidates[failedUpstream.candidateIndex].url)}, renewFailures=$consecutiveRenewFailures)"
+                    "(host=${hostOnly(failedUpstream.candidates[failedUpstream.candidateIndex].url)}, renewFailures=$renewalAttempts)"
             )
         }
         inPlaceRecoveryActive?.set(false)

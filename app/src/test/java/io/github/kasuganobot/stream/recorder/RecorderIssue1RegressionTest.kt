@@ -3439,44 +3439,43 @@ class RecorderIssue1RegressionTest {
     // =========================================================================
 
     @Test
-    fun round5_finding1_flvReadIoExceptionAndSharedFlvQueueOverflowMarkPartial() {
-        fun buildMinimalFlvBytes(): ByteArray {
-            fun makeTag(type: Int, ts: Long, data: ByteArray): ByteArray {
-                val out = ByteArray(11 + data.size + 4)
-                out[0] = type.toByte()
-                out[1] = ((data.size ushr 16) and 0xFF).toByte()
-                out[2] = ((data.size ushr 8) and 0xFF).toByte()
-                out[3] = (data.size and 0xFF).toByte()
-                out[4] = ((ts ushr 16) and 0xFF).toByte()
-                out[5] = ((ts ushr 8) and 0xFF).toByte()
-                out[6] = (ts and 0xFF).toByte()
-                out[7] = ((ts ushr 24) and 0xFF).toByte()
-                System.arraycopy(data, 0, out, 11, data.size)
-                val prev = 11 + data.size
-                out[11 + data.size] = ((prev ushr 24) and 0xFF).toByte()
-                out[11 + data.size + 1] = ((prev ushr 16) and 0xFF).toByte()
-                out[11 + data.size + 2] = ((prev ushr 8) and 0xFF).toByte()
-                out[11 + data.size + 3] = (prev and 0xFF).toByte()
-                return out
+    fun expiredFirstStandaloneFlvConnectionRenewsAndStopDiscardsLateRenewal() {
+        val (room, base) = sampleHlsRoomAndStream("https://cdn.example.com/expired.flv")
+        val stream = base.copy(format = StreamFormat.FLV)
+        val requests = Collections.synchronizedList(mutableListOf<String>())
+        val callFactory = fakeCallFactory { request ->
+            requests.add(request.url.encodedPath)
+            when (request.url.encodedPath) {
+                "/expired.flv" -> errorResponse(request, 403)
+                else -> binaryResponse(request, buildMinimalFlvBytes())
             }
-            val header = ByteBuffer.allocate(13).apply {
-                put('F'.code.toByte())
-                put('L'.code.toByte())
-                put('V'.code.toByte())
-                put(1)
-                put(5)
-                putInt(9)
-                putInt(0)
-            }.array()
-            return ByteArrayOutputStream().apply {
-                write(header)
-                write(makeTag(FlvConstants.TAG_VIDEO, 0L, byteArrayOf(0x17, 0x00, 0x01, 0x64)))
-                write(makeTag(FlvConstants.TAG_AUDIO, 0L, byteArrayOf(0xAF.toByte(), 0x00, 0x12, 0x10)))
-                write(makeTag(FlvConstants.TAG_VIDEO, 1000L, byteArrayOf(0x17, 0x01, 0, 0, 0, 0x11)))
-                write(makeTag(FlvConstants.TAG_AUDIO, 1020L, byteArrayOf(0xAF.toByte(), 0x01, 0x22)))
-            }.toByteArray()
         }
+        val renewals = AtomicInteger()
+        val reachedEof = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val recorder = LiveStreamRecorder(callFactory, createTempSinkFactory {})
+        try {
+            recorder.startRecording(room, stream, streamRenewer = {
+                if (renewals.incrementAndGet() > 1) {
+                    reachedEof.countDown()
+                    resume.await(4, TimeUnit.SECONDS)
+                }
+                stream.copy(url = "https://cdn.example.com/fresh.flv")
+            })
+            assertTrue(reachedEof.await(3, TimeUnit.SECONDS))
+            val id = checkNotNull(recorder.prepareStop())
+            resume.countDown()
+            val result = checkNotNull(recorder.stopRecording(id))
+            assertTrue(result.sizeBytes > 13)
+            assertEquals(listOf("/expired.flv", "/fresh.flv"), requests)
+        } finally {
+            resume.countDown()
+            recorder.release()
+        }
+    }
 
+    @Test
+    fun round5_finding1_flvReadIoExceptionAndSharedFlvQueueOverflowMarkPartial() {
         val validFlvPrefix = buildMinimalFlvBytes()
 
         fun failingFlvCallFactory(): Call.Factory = fakeCallFactory { req ->
@@ -18047,6 +18046,43 @@ class RecorderIssue1RegressionTest {
             if (predicate()) return
             Thread.sleep(20L)
         }
+    }
+
+    private fun buildMinimalFlvBytes(): ByteArray {
+        fun makeTag(type: Int, ts: Long, data: ByteArray): ByteArray {
+            val out = ByteArray(11 + data.size + 4)
+            out[0] = type.toByte()
+            out[1] = ((data.size ushr 16) and 0xFF).toByte()
+            out[2] = ((data.size ushr 8) and 0xFF).toByte()
+            out[3] = (data.size and 0xFF).toByte()
+            out[4] = ((ts ushr 16) and 0xFF).toByte()
+            out[5] = ((ts ushr 8) and 0xFF).toByte()
+            out[6] = (ts and 0xFF).toByte()
+            out[7] = ((ts ushr 24) and 0xFF).toByte()
+            System.arraycopy(data, 0, out, 11, data.size)
+            val prev = 11 + data.size
+            out[11 + data.size] = ((prev ushr 24) and 0xFF).toByte()
+            out[11 + data.size + 1] = ((prev ushr 16) and 0xFF).toByte()
+            out[11 + data.size + 2] = ((prev ushr 8) and 0xFF).toByte()
+            out[11 + data.size + 3] = (prev and 0xFF).toByte()
+            return out
+        }
+        val header = ByteBuffer.allocate(13).apply {
+            put('F'.code.toByte())
+            put('L'.code.toByte())
+            put('V'.code.toByte())
+            put(1)
+            put(5)
+            putInt(9)
+            putInt(0)
+        }.array()
+        return ByteArrayOutputStream().apply {
+            write(header)
+            write(makeTag(FlvConstants.TAG_VIDEO, 0L, byteArrayOf(0x17, 0x00, 0x01, 0x64)))
+            write(makeTag(FlvConstants.TAG_AUDIO, 0L, byteArrayOf(0xAF.toByte(), 0x00, 0x12, 0x10)))
+            write(makeTag(FlvConstants.TAG_VIDEO, 1000L, byteArrayOf(0x17, 0x01, 0, 0, 0, 0x11)))
+            write(makeTag(FlvConstants.TAG_AUDIO, 1020L, byteArrayOf(0xAF.toByte(), 0x01, 0x22)))
+        }.toByteArray()
     }
 
     private fun sampleHlsRoomAndStream(url: String): Pair<LiveRoom, PlayableStream> {

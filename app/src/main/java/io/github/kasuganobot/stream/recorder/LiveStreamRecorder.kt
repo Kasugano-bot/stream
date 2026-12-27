@@ -27,6 +27,7 @@ import io.github.kasuganobot.stream.core.platform.LiveStreamTapProvider
 import io.github.kasuganobot.stream.core.platform.LiveStreamTapSubscription
 import io.github.kasuganobot.stream.player.FlvConstants
 import io.github.kasuganobot.stream.player.FlvDemuxer
+import io.github.kasuganobot.stream.player.FlvPrefetchBackoff
 import io.github.kasuganobot.stream.player.FlvTagSplicer
 import io.github.kasuganobot.stream.player.HlsContainerAdjudication
 import io.github.kasuganobot.stream.player.HlsContainerKind
@@ -1017,12 +1018,14 @@ class LiveStreamRecorder private constructor(
         var currentStream = initialStream
         var opened: OpenedFlvConnection? = null
         var prefetchJob: Deferred<OpenedFlvConnection?>? = null
+        val prefetchBackoff = FlvPrefetchBackoff()
         var renewFailures = 0
         var lastFailure: IOException? = null
         var mediaBytesBeforeAttempt = committedMediaBytes()
         var committedMediaInCurrentAttempt = false
 
         fun beginAttemptMediaTracking() {
+            prefetchBackoff.reset()
             mediaBytesBeforeAttempt = committedMediaBytes()
             committedMediaInCurrentAttempt = false
         }
@@ -1039,8 +1042,50 @@ class LiveStreamRecorder private constructor(
         suspend fun shouldStop(): Boolean =
             !coroutineContext.isActive || isAborted() || session.stopRequested.get()
 
+        // A shared tap may have played through several URL expirations before the
+        // first standalone connection. Its initial URL needs the same recovery as EOF.
+        suspend fun renewConnection(): OpenedFlvConnection? {
+            val renewer = session.streamRenewer
+                ?: throw lastFailure ?: IOException("FLV 直播流意外中断")
+            while (!shouldStop() && renewFailures < MAX_RECORDER_RENEW_FAILURES) {
+                if (renewFailures > 0) awaitSleepOrStop(session, 500L)
+                if (shouldStop()) return null
+                val next = try {
+                    val fresh = renewer()
+                    if (fresh != null && !shouldStop()) openFlvCandidate(session, fresh, startIndex = 0) else null
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    lastFailure = e as? IOException ?: IOException(e.localizedMessage ?: e.javaClass.simpleName, e)
+                    null
+                }
+                if (shouldStop()) {
+                    next?.closeQuietly(session)
+                    return null
+                }
+                if (next != null) {
+                    // Reset the failure budget only once media reaches the sink.
+                    lastFailure = null
+                    return next
+                }
+                renewFailures++
+            }
+            if (!shouldStop()) throw lastFailure ?: IOException("FLV 直播流中断，重试续流已耗尽")
+            return null
+        }
+
         try {
-            opened = openFlvCandidate(session, currentStream, startIndex = 0)
+            if (shouldStop()) return
+            opened = try {
+                openFlvCandidate(session, currentStream, startIndex = 0)
+            } catch (e: IOException) {
+                if (shouldStop()) return
+                lastFailure = e
+                val renewed = renewConnection() ?: return
+                currentStream = renewed.stream
+                onStreamUpdated(currentStream)
+                renewed
+            }
             onConnectionChanged(opened)
             beginAttemptMediaTracking()
 
@@ -1052,7 +1097,10 @@ class LiveStreamRecorder private constructor(
                         startedAtMs = activeConn.startedAtMs
                     )
                     val triggerDelayMs = triggerAtWallMs?.let { (it - activeConn.startedAtMs).coerceAtLeast(0L) }
-                    if (triggerDelayMs != null && recorderMonotonicMs() - activeConn.startedMonoMs >= triggerDelayMs) {
+                    val nowMs = recorderMonotonicMs()
+                    if (triggerDelayMs != null && nowMs - activeConn.startedMonoMs >= triggerDelayMs &&
+                        prefetchBackoff.permits(nowMs)
+                    ) {
                         prefetchJob = recorderScope.async {
                             runCatchingCancellable {
                                 val renewed = session.streamRenewer.invoke() ?: return@runCatchingCancellable null
@@ -1087,7 +1135,7 @@ class LiveStreamRecorder private constructor(
                         beginAttemptMediaTracking()
                         continue
                     } else {
-                        renewFailures += 1
+                        prefetchBackoff.failed(recorderMonotonicMs())
                     }
                 }
 
@@ -1174,62 +1222,13 @@ class LiveStreamRecorder private constructor(
                     }
                 }
 
-                val renewer = session.streamRenewer
-                if (renewer == null) {
-                    if (!shouldStop()) {
-                        throw lastFailure ?: IOException("FLV 直播流意外中断")
-                    }
-                    break
-                }
-                var recovered = false
-                while (!shouldStop() && renewFailures < MAX_RECORDER_RENEW_FAILURES) {
-                    if (renewFailures > 0) awaitSleepOrStop(session, 500L)
-                    if (shouldStop()) break
-                    val fresh = try {
-                        renewer.invoke()
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (e: IOException) {
-                        lastFailure = e
-                        null
-                    } catch (t: Throwable) {
-                        lastFailure = IOException(t.localizedMessage ?: t.javaClass.simpleName, t)
-                        null
-                    }
-                    val reconnected = if (fresh != null && !shouldStop()) {
-                        try {
-                            openFlvCandidate(session, fresh, startIndex = 0)
-                        } catch (e: IOException) {
-                            lastFailure = e
-                            null
-                        }
-                    } else {
-                        null
-                    }
-                    if (shouldStop()) {
-                        reconnected?.closeQuietly(session)
-                        break
-                    }
-                    if (reconnected != null) {
-                        opened = reconnected
-                        onConnectionChanged(reconnected)
-                        currentStream = fresh!!
-                        onStreamUpdated(currentStream)
-                        // Do NOT reset renewFailures here: only committing new audio/video media tags resets it.
-                        lastFailure = null
-                        onContinuationSegment()
-                        beginAttemptMediaTracking()
-                        recovered = true
-                        break
-                    }
-                    renewFailures += 1
-                }
-                if (!recovered) {
-                    if (!shouldStop()) {
-                        throw lastFailure ?: IOException("FLV 直播流中断，重试续流已耗尽")
-                    }
-                    break
-                }
+                val next = renewConnection() ?: break
+                opened = next
+                onConnectionChanged(next)
+                currentStream = next.stream
+                onStreamUpdated(currentStream)
+                onContinuationSegment()
+                beginAttemptMediaTracking()
             }
         } finally {
             if (prefetchJob != null) {
@@ -4822,6 +4821,7 @@ class LiveStreamRecorder private constructor(
         stream: PlayableStream,
         startIndex: Int
     ): OpenedFlvConnection {
+        if (isHlsStream(stream)) throw IOException("续录线路格式已变更，无法接入 FLV 录像")
         val seen = LinkedHashSet<String>()
         val candidates = ArrayList<FlvCandidate>()
         if (stream.url.isNotBlank() && seen.add(stream.url.trim())) {
