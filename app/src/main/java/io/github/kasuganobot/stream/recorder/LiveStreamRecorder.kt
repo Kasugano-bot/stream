@@ -2781,6 +2781,15 @@ class LiveStreamRecorder private constructor(
             }
         }
 
+        // A player will never request an EXT-X-GAP segment. Only after all older
+        // PARTs have been flushed can a committed forward jump prove a missing parent.
+        fun noteSharedSequenceJump(seq: Long, ledgerScope: String) {
+            val last = tracker.lastFullSequence
+            if (last < 0L || seq <= last || seq - last <= 1L || ledgerScope != activeLedgerScopeKey()) return
+            if (parseTapSourceScopeKey(currentSourceScopeKey.orEmpty()) == null) return
+            session.recordUnrecoverableGap("共享 HLS 录像缺少 ${seq - last - 1L} 个分片，录像可能不完整")
+        }
+
         fun commitStagedSequence(
             seq: Long,
             reason: StagedCommitReason,
@@ -2898,6 +2907,7 @@ class LiveStreamRecorder private constructor(
                 }
                 val partLedgerScope = buildLedgerScopeKey(part.sourceScopeKey, part.sourceScopeRevision)
                     .ifEmpty { activeLedgerScopeKey() }
+                noteSharedSequenceJump(seq, partLedgerScope)
                 tracker.markPartSegmentWritten(
                     parentSequenceNumber = part.parentSequenceNumber,
                     partIndex = part.partIndex,
@@ -3306,6 +3316,7 @@ class LiveStreamRecorder private constructor(
                         return
                     }
                 }
+                if (seqNum != null) noteSharedSequenceJump(seqNum, ledgerScopeKey)
                 tracker.markFullSegmentWritten(seqNum, dedupKey, sourceScopeKey = ledgerScopeKey)
                 session.clearRecoverableGapBySegmentKey(dedupKey, ledgerScopeKey)
                 if (seqNum != null) {

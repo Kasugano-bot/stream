@@ -54,10 +54,13 @@ import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.PlayableStream
 import io.github.kasuganobot.stream.core.model.StreamCandidateUrl
 import io.github.kasuganobot.stream.core.model.StreamFormat
+import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.model.VideoAspectMode
 import io.github.kasuganobot.stream.core.network.IpRegion
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.network.OfflineRegions
+import io.github.kasuganobot.stream.core.network.PlaybackConnectionInterceptor
+import io.github.kasuganobot.stream.core.network.PlaybackEndpoint
 import io.github.kasuganobot.stream.core.network.runCatchingCancellable
 import io.github.kasuganobot.stream.core.platform.FlvStreamTapListener
 import io.github.kasuganobot.stream.core.platform.FlvTapAttachment
@@ -77,6 +80,7 @@ import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.Condition
 import java.util.concurrent.locks.ReentrantLock
 import kotlinx.coroutines.CoroutineDispatcher
@@ -301,6 +305,8 @@ class StreamPlayerController internal constructor(
     private val playbackGeneration = AtomicLong(0L)
     private val mediaSourceGeneration = AtomicLong(0L)
     @Volatile private var playbackRoutes: PlaybackRoutes? = null
+    private val _activePlaybackLine = MutableStateFlow<StreamLine?>(null)
+    internal val activePlaybackLine = _activePlaybackLine.asStateFlow()
     internal val currentPlaybackGeneration: Long
         get() = playbackGeneration.get()
     internal val currentMediaSourceGeneration: Long
@@ -721,6 +727,10 @@ class StreamPlayerController internal constructor(
             _videoFrameRate.value = format.frameRate.takeIf { it in 10f..240f } ?: 0f
         }
 
+        override fun onVideoDecoderReleased(eventTime: AnalyticsListener.EventTime, decoderName: String) {
+            _activeVideoDecoderName.compareAndSet(decoderName, "")
+        }
+
         override fun onVideoDecoderInitialized(
             eventTime: AnalyticsListener.EventTime,
             decoderName: String,
@@ -1121,7 +1131,9 @@ class StreamPlayerController internal constructor(
         onStreamUnavailableCallback = onStreamUnavailable
         networkRenewAttempts = 0
         _playerError.value = null
-        _activeVideoDecoderName.value = ""
+        // Media3 can keep the decoder across line/quality changes without another
+        // initialization event. Clear it on release or replacement of the player.
+        if (!isSameRoom || stream.currentQuality.isAudioOnly) _activeVideoDecoderName.value = ""
         _currentStream.value = stream
 
         // Restore user's preferred decode mode on fresh stream load if previously auto-degraded
@@ -2033,6 +2045,7 @@ class StreamPlayerController internal constructor(
     }
 
     private fun rebuildPlayerPreservingSurface(mode: DecodeMode): ExoPlayer {
+        _activeVideoDecoderName.value = ""
         monitor?.detach()
         cancelActiveFlvRequests()
         val surfaceView = attachedSurfaceView
@@ -3374,6 +3387,7 @@ class StreamPlayerController internal constructor(
             if (clearHlsCache) {
                 mediaSourceGeneration.incrementAndGet()
                 playbackRoutes = null
+                _activePlaybackLine.value = null
                 activeFlvSplicer = null
                 activeFlvSourceGeneration = 0L
                 hlsRegsToAwait.addAll(hlsTapHub.clearNoWait(detachActiveListener = true))
@@ -3477,13 +3491,22 @@ class StreamPlayerController internal constructor(
         sourceGen: Long,
         upstreamFactoryOverride: DataSource.Factory? = null
     ): DataSource.Factory {
-        val upstreamFactory = upstreamFactoryOverride ?: run {
+        val routes = playbackRoutes?.takeIf { it.generation == sourceGen }
+        val upstreamFactory = upstreamFactoryOverride ?: DataSource.Factory {
+            // Each DataSource opens one request at a time, even with simultaneous
+            // playlist, audio, video and init-map downloads on separate loaders.
+            val response = AtomicReference<PlaybackEndpoint?>()
             val userAgent = candidate.headers["User-Agent"]
                 ?: baseStream.headers["User-Agent"]
                 ?: NetworkClientFactory.DESKTOP_CHROME_UA
             val hlsTransferListener = object : TransferListener {
-                override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
-                override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
+                override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {
+                    response.set(null)
+                }
+
+                override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {
+                    response.getAndSet(null)?.let { routes?.remember(it, dataSpec) }
+                }
                 override fun onBytesTransferred(
                     source: DataSource,
                     dataSpec: DataSpec,
@@ -3497,11 +3520,12 @@ class StreamPlayerController internal constructor(
 
                 override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
             }
-            val routes = playbackRoutes?.takeIf { it.generation == sourceGen }
-            OkHttpDataSource.Factory(routes?.observe(callFactory) ?: callFactory)
+            val calls = if (routes == null) callFactory else PlaybackConnectionInterceptor.observe(callFactory, response::set)
+            OkHttpDataSource.Factory(calls)
                 .setUserAgent(userAgent)
                 .setDefaultRequestProperties(candidate.headers)
                 .setTransferListener(hlsTransferListener)
+                .createDataSource()
         }
         return TeeingHlsDataSource.Factory(
             delegateFactory = upstreamFactory,
@@ -3572,7 +3596,14 @@ class StreamPlayerController internal constructor(
         val routes = playbackRoutes?.takeIf { it.generation == sourceGen }
         return SeamlessFlvRenewalDataSource.Factory(
             callFactory = routes?.observe(callFactory) ?: callFactory,
-            onUpstreamActivated = { url, line -> routes?.activate(url, line = line) },
+            onUpstreamActivated = { url, line ->
+                routes?.activate(url, line = line)
+                if (line != _activePlaybackLine.value) controllerScope.launch {
+                    if (!released && routes != null && playbackRoutes === routes && routes.active.line == line) {
+                        _activePlaybackLine.value = line
+                    }
+                }
+            },
             initialStream = effectiveStream,
             onRenewStream = guardedRenewer,
             inPlaceRecoveryActive = flvInPlaceRecoveryActive,
@@ -3612,17 +3643,20 @@ class StreamPlayerController internal constructor(
     internal fun hlsLoadListener(): HlsLoadListener? {
         if (!activeCandidateIsHls) return null
         val sourceGen = mediaSourceGeneration.get()
-        return HlsLoadListener(monitor?.hlsLoads) { loadEventInfo, mediaLoadData ->
+        val routes = playbackRoutes?.takeIf { it.generation == sourceGen }
+        return HlsLoadListener(monitor?.hlsLoads, onDiscard = { routes?.discard(it.dataSpec) }) { loadEventInfo, mediaLoadData ->
             if (released || mediaSourceGeneration.get() != sourceGen) return@HlsLoadListener
             val isManifest = mediaLoadData.dataType == C.DATA_TYPE_MANIFEST
             val isVideoOrMuxed = mediaLoadData.trackType == C.TRACK_TYPE_VIDEO ||
                 mediaLoadData.trackType == C.TRACK_TYPE_DEFAULT || mediaLoadData.trackType == C.TRACK_TYPE_UNKNOWN
             // A missing URI in a synthetic load must not suppress the timing and byte counters.
             val resolvedUri: android.net.Uri? = loadEventInfo.uri
-            if (resolvedUri != null && loadEventInfo.bytesLoaded > 0L &&
-                (isVideoOrMuxed || (listening && mediaLoadData.trackType == C.TRACK_TYPE_AUDIO))
-            ) {
-                playbackRoutes?.takeIf { it.generation == sourceGen }?.activate(resolvedUri.toString(), isManifest)
+            val spec: DataSpec? = loadEventInfo.dataSpec
+            val selectedTrack = isVideoOrMuxed || (listening && mediaLoadData.trackType == C.TRACK_TYPE_AUDIO)
+            if (resolvedUri != null && loadEventInfo.bytesLoaded > 0L && selectedTrack) {
+                routes?.activateHls(resolvedUri.toString(), isManifest, spec, listening, hlsTapHub)
+            } else {
+                routes?.discard(spec)
             }
             if (isManifest && loadEventInfo.bytesLoaded > 0L) {
                 lastPlaylistLoadedAtMs = clockMs()
@@ -3661,6 +3695,7 @@ class StreamPlayerController internal constructor(
         kickStartupOffsetMs = 0L
         val sourceGen = mediaSourceGeneration.incrementAndGet()
         playbackRoutes = PlaybackRoutes(sourceGen, candidate.url, isHls, candidate.line)
+        _activePlaybackLine.value = candidate.line
         cancelActiveFlvRequests()
 
         if (isHls) {

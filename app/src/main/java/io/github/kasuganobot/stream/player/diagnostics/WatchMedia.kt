@@ -107,6 +107,7 @@ internal class WatchMedia(
 @OptIn(UnstableApi::class)
 internal class HlsLoadListener(
     private val loads: HlsLoads?,
+    private val onDiscard: (LoadEventInfo) -> Unit,
     private val onCompleted: (LoadEventInfo, MediaLoadData) -> Unit
 ) : MediaSourceEventListener {
     private fun accepts(data: MediaLoadData) =
@@ -116,7 +117,10 @@ internal class HlsLoadListener(
         windowIndex: Int, mediaPeriodId: MediaSource.MediaPeriodId?,
         loadEventInfo: LoadEventInfo, mediaLoadData: MediaLoadData
     ) {
-        if (!accepts(mediaLoadData)) return
+        if (!accepts(mediaLoadData)) {
+            onDiscard(loadEventInfo)
+            return
+        }
         val duration = if (mediaLoadData.mediaStartTimeMs != C.TIME_UNSET && mediaLoadData.mediaEndTimeMs != C.TIME_UNSET) {
             mediaLoadData.mediaEndTimeMs - mediaLoadData.mediaStartTimeMs
         } else 0L
@@ -131,6 +135,7 @@ internal class HlsLoadListener(
         windowIndex: Int, mediaPeriodId: MediaSource.MediaPeriodId?,
         loadEventInfo: LoadEventInfo, mediaLoadData: MediaLoadData
     ) {
+        onDiscard(loadEventInfo)
         if (accepts(mediaLoadData)) loads?.canceled()
     }
 
@@ -139,6 +144,7 @@ internal class HlsLoadListener(
         loadEventInfo: LoadEventInfo, mediaLoadData: MediaLoadData,
         error: IOException, wasCanceled: Boolean
     ) {
+        onDiscard(loadEventInfo)
         // Media3's wasCanceled also means "not retried". The callback itself is a load error.
         if (accepts(mediaLoadData)) loads?.failed(mediaLoadData.dataType == C.DATA_TYPE_MANIFEST)
     }

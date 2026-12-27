@@ -22,6 +22,8 @@ import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.PlayableStream
 import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.StreamLine
+import io.github.kasuganobot.stream.core.network.PlaybackEndpoint
+import io.github.kasuganobot.stream.player.diagnostics.PlaybackRoutes
 import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.core.platform.FlvStreamTapListener
 import io.github.kasuganobot.stream.core.platform.FlvTapBootstrap
@@ -197,6 +199,56 @@ class PlayerStreamTapTest {
         setLong("position", position)
         setLong("length", length)
         return spec
+    }
+
+    @Test
+    fun hlsDiagnosticsMatchParallelRangesAndRetriesWithoutLettingAudioReplaceTheVideoPlaylist() {
+        val base = "https://example.org/"
+        val url = base + "live.mp4"
+        val master = base + "master.m3u8"
+        val video = base + "video.m3u8"
+        val audio = base + "audio.m3u8"
+        val routes = PlaybackRoutes(1, master, true, StreamLine("line", "主线路"))
+        val hub = HlsStreamTapHub()
+        hub.ensureInitialSourceGeneration(1)
+        hub.onPlaylistLoaded(1, master, master, """
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="main",DEFAULT=YES,URI="audio.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=123456,AUDIO="aud"
+            video.m3u8
+        """.trimIndent())
+        routes.activateHls(video, true, buildTestDataSpec(video), false, hub)
+        val first = buildTestDataSpec(url, position = 0, length = 64)
+        val second = buildTestDataSpec(url, position = 64, length = 64)
+        val retry = buildTestDataSpec(url, position = 80, length = 48)
+        val a = PlaybackEndpoint(url, port = 101)
+        val b = PlaybackEndpoint(url, port = 102)
+        routes.remember(a, first)
+        routes.remember(b, second)
+        routes.activateHls(url, false, first, false, hub)
+        assertEquals(101, routes.active.media?.port)
+        routes.activateHls(audio, true, buildTestDataSpec(audio), false, hub)
+        assertEquals(video, routes.active.playback.url)
+        routes.activateHls(url, false, second, false, hub)
+        assertEquals(102, routes.active.media?.port)
+        // Two byte-identical requests complete out of order. A cancelled one cannot
+        // supply the apparent peer of a subsequent transfer.
+        val duplicate = buildTestDataSpec(url, 0, 64)
+        routes.remember(a, first)
+        routes.remember(b, duplicate)
+        routes.activateHls(url, false, duplicate, false, hub)
+        assertEquals(102, routes.active.media?.port)
+        routes.discard(first)
+        routes.activateHls(url, false, first, false, hub)
+        assertNull(routes.active.media?.address)
+        assertNull(routes.active.media?.port)
+        routes.remember(a, second)
+        routes.discard(second)
+        routes.remember(b, retry)
+        routes.activateHls(url, false, second, false, hub)
+        assertEquals(102, routes.active.media?.port)
+        routes.activateHls(audio, true, buildTestDataSpec(audio), true, hub)
+        assertEquals(audio, routes.active.playback.url)
     }
 
     private class FakeHlsResource(

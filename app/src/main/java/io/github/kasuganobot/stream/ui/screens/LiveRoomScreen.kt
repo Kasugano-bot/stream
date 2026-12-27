@@ -859,6 +859,7 @@ fun LiveRoomScreen(
         ActivePlayerSheet.LINE -> {
             LineSelectorSheet(
                 stream = liveState.stream,
+                currentLineId = liveState.displayedLine?.id,
                 onSelectLine = { bridge.selectLine(it) },
                 onDismiss = { activeSheet = ActivePlayerSheet.NONE }
             )
@@ -1880,7 +1881,7 @@ private fun PlayerViewportWithGesturesAndChrome(
 
                     // CDN Line Chip
                     OverlayControlChip(
-                        label = liveState.stream?.currentLine?.name ?: "线路 1",
+                        label = liveState.displayedLine?.name ?: "线路 1",
                         maxWidth = 104.dp,
                         onClick = {
                             interactionTick++

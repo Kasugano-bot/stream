@@ -100,8 +100,7 @@ class StreamPlayerControllerTest {
             ArrayList(listeners).forEach { it.onVideoSizeChanged(size) }
         }
 
-        fun emitVideoInputFormat(frameRate: Float) {
-            val eventTime = AnalyticsListener.EventTime(
+        fun eventTime() = AnalyticsListener.EventTime(
                 /* realtimeMs = */ 0L,
                 /* currentTimeline = */ Timeline.EMPTY,
                 /* windowIndex = */ 0,
@@ -113,6 +112,9 @@ class StreamPlayerControllerTest {
                 /* currentPlaybackPositionMs = */ 0L,
                 /* totalBufferedDurationMs = */ totalBufferedDurationMs
             )
+
+        fun emitVideoInputFormat(frameRate: Float) {
+            val eventTime = eventTime()
             val format = Format.Builder().setFrameRate(frameRate).build()
             ArrayList(analyticsListeners).forEach {
                 it.onVideoInputFormatChanged(eventTime, format, null)
@@ -380,6 +382,36 @@ class StreamPlayerControllerTest {
             format = format,
             expiresAtEpochSec = expiresAtEpochSec
         )
+    }
+
+    @Test
+    fun reuseOnLineSwitchKeepsTheSelectedDecoderUntilItsReleaseEvent() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null), callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher, ioDispatcher = dispatcher, exoPlayerFactory = { player.proxy },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() }
+        )
+        try {
+            controller.playStream(sampleStream())
+            val codec = "c2.example.avc.decoder"
+            player.analyticsListeners.forEach { it.onVideoDecoderInitialized(player.eventTime(), codec, 0, 0) }
+            val line = StreamLine("line2", "线路 2")
+            val next = sampleStream(url = "https://example.org/main.m3u8", format = StreamFormat.HLS)
+                .copy(lines = listOf(line), currentLine = line, candidateUrls = emptyList())
+            controller.playStream(next)
+            assertEquals(line, controller.activePlaybackLine.value)
+            assertEquals(codec, controller.activeVideoDecoderName.value)
+            player.analyticsListeners.forEach { it.onVideoDecoderReleased(player.eventTime(), "older") }
+            assertEquals(codec, controller.activeVideoDecoderName.value)
+            player.analyticsListeners.forEach { it.onVideoDecoderReleased(player.eventTime(), codec) }
+            assertEquals("", controller.activeVideoDecoderName.value)
+            controller.stop()
+            assertNull(controller.activePlaybackLine.value)
+        } finally {
+            controller.release()
+        }
     }
 
     @Test

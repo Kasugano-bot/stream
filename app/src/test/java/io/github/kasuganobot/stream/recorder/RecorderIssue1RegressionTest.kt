@@ -1830,6 +1830,51 @@ class RecorderIssue1RegressionTest {
     }
 
     @Test
+    fun sharedHlsReportsMissingParentOnlyWithinTheSameMediaSequenceScope() {
+        fun runCase(next: Long, generation: Long, revision: Long, expectedPartial: Boolean) {
+            val provider = object : LiveStreamTapProvider {
+                override fun isActivelyStreamingForTap(room: LiveRoom, stream: PlayableStream) = true
+                override fun attachFlvTap(room: LiveRoom, stream: PlayableStream, listener: FlvStreamTapListener) = null
+                override fun attachHlsTap(
+                    room: LiveRoom, stream: PlayableStream, listener: HlsStreamTapListener
+                ): HlsTapAttachment {
+                    fun send(gen: Long, rev: Long, seq: Long, value: String) {
+                        val bytes = value.toByteArray()
+                        listener.onMediaSegment(
+                            HlsTappedSegment(
+                                sourceGeneration = gen, url = "https://example.com/$gen/$rev/$seq.ts",
+                                sequenceNumber = seq, byteRange = null, partIndex = null,
+                                usesFmp4InitMap = false, initMapCacheKey = null, initMapUrl = null, initMapByteRange = null,
+                                chunks = listOf(bytes), chunkLengths = intArrayOf(bytes.size), totalBytes = bytes.size,
+                                sourceScopeKey = "gen:$gen", sourceScopeRevision = rev
+                            )
+                        )
+                    }
+                    send(1, 1, 100, "first")
+                    send(generation, revision, next, "next")
+                    return HlsTapAttachment(SimpleSubscription {}, HlsTapBootstrap(1, true, false, false, null, null, null, null))
+                }
+            }
+            var file: File? = null
+            val recorder = LiveStreamRecorder(
+                fakeCallFactory { error("no second pull") }, createTempSinkFactory { file = it }, provider
+            )
+            val (room, stream) = sampleHlsRoomAndStream("https://example.com/main.m3u8")
+            recorder.startRecording(room, stream)
+            awaitCondition(timeoutMs = 3_000L) { recorder.activeBytesWritten >= 9L }
+            recorder.prepareStop()
+            val saved = checkNotNull(recorder.stopRecording())
+            assertEquals("firstnext", file!!.readText())
+            assertEquals("seq=$next gen=$generation rev=$revision", expectedPartial, saved.isPartial)
+        }
+        runCase(102, 1, 1, true)
+        runCase(101, 1, 1, false)
+        runCase(205, 2, 2, false)
+        runCase(205, 1, 2, false)
+        runCase(1, 2, 2, false)
+    }
+
+    @Test
     fun round2_finding6_fastTapDetachAndImmediateReattachDrainsOldQueueSegmentsAndDropAlerts() {
         val attachCount = AtomicInteger(0)
         val listeners = Collections.synchronizedList(ArrayList<HlsStreamTapListener>())

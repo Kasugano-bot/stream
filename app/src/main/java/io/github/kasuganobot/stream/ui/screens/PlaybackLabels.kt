@@ -15,7 +15,8 @@ internal fun cdnAttribution(url: String, platform: Platform?, lineTag: String, n
         zone("ttvnw.net") -> "Twitch"
         zone("akamaized.net") || zone("akamaihd.net") || zone("akamaiedge.net") -> "Akamai"
         zone("cloudflarestream.com") || zone("videodelivery.net") -> "Cloudflare Stream"
-        zone("myqcloud.com") || zone("qcloudcdn.com") || zone("tencent-cloud.net") -> "腾讯云"
+        zone("myqcloud.com") || zone("qcloudcdn.com") || zone("tencent-cloud.net") ||
+            zone("smtcdns.net") -> "腾讯云"
         zone("alicdn.com") || zone("aliyuncs.com") || zone("alibabacloud.com") -> "阿里云"
         zone("volccdn.com") || zone("volces.com") -> "火山引擎"
         zone("bytefcdnrd.com") || zone("bytefcdn.com") || zone("bytecdn.com") ||

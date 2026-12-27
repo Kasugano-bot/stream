@@ -386,6 +386,7 @@ private fun BoundQualityAuthExpiredPromptCard(
 fun LineSelectorSheet(
     stream: PlayableStream?,
     onSelectLine: (StreamLine) -> Unit,
+    currentLineId: String? = stream?.currentLine?.id,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -467,7 +468,6 @@ fun LineSelectorSheet(
                     modifier = Modifier.padding(vertical = 12.dp)
                 )
             } else {
-                val currentLineId = stream?.currentLine?.id
                 val selectedIndex = if (currentLineId != null) {
                     lines.indexOfFirst { it.id == currentLineId }
                 } else {

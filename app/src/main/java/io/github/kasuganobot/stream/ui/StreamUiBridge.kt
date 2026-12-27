@@ -144,8 +144,12 @@ data class LiveRoomUiState(
     val unavailableMessage: String? = null,
     val resolveRetryAtMs: Long? = null,
     val isResolveError: Boolean = false,
-    val wantsPlayback: Boolean = false
+    val wantsPlayback: Boolean = false,
+    val activePlaybackLine: StreamLine? = null
 ) {
+    val displayedLine: StreamLine?
+        get() = stream?.let { activePlaybackLine ?: it.currentLine }
+
     fun canRecheckRoom(nowMs: Long): Boolean =
         !isLoadingRoom && !isResolvingStream && (roomRetryAtMs?.let { nowMs >= it } ?: roomDetailFailed)
 

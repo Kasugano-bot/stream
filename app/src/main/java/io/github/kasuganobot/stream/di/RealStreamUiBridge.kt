@@ -511,6 +511,11 @@ class RealStreamUiBridge(
             }
         }
         appScope.launch {
+            playerController.activePlaybackLine.collect { line ->
+                _liveRoomState.update { it.copy(activePlaybackLine = line) }
+            }
+        }
+        appScope.launch {
             playerController.activeVideoDecoderName.collect { codec ->
                 _liveRoomState.update { it.copy(activeVideoDecoderName = codec) }
             }
