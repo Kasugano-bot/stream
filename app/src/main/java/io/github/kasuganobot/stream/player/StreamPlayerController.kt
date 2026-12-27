@@ -1548,6 +1548,7 @@ class StreamPlayerController internal constructor(
 
     /** Clear the fast-start source and its renewer while keeping the room's monitor. */
     internal fun discardStream() {
+        monitor?.detach()
         _videoTrackDisabled.value = false
         playbackGeneration.incrementAndGet()
         cancelActiveFlvRequests()
