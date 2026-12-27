@@ -82,30 +82,14 @@ internal class UiFeedCacheCoordinator(
         return currentPlatformEpoch == snapshot.second
     }
 
-    fun cancelNonCriticalInFlightRefreshes() {
-        val toCancel = ArrayList<Deferred<*>>()
+    // Leaving the feed must cancel jobs before losing their handles. Memory trims alone
+    // still let callers finish loading what is visible on screen.
+    fun clearAll(cancelInFlight: Boolean = false) {
+        val toCancel = if (cancelInFlight) ArrayList<Deferred<*>>() else null
         synchronized(cacheLock) {
-            toCancel.addAll(inFlightExplorePage1.values)
-            inFlightExplorePage1.clear()
-            latestExploreSeq.clear()
-            toCancel.addAll(inFlightCategories.values)
-            inFlightCategories.clear()
-            latestCategoriesSeq.clear()
-            toCancel.addAll(inFlightCategoryRoomsPage1.values)
-            inFlightCategoryRoomsPage1.clear()
-            latestCategoryRoomsSeq.clear()
-        }
-        synchronized(followedRefreshLock) {
-            inFlightFollowedRefresh?.let { toCancel.add(it) }
-            inFlightFollowedRefresh = null
-        }
-        for (job in toCancel) {
-            job.cancel()
-        }
-    }
-
-    fun clearAll() {
-        synchronized(cacheLock) {
+            toCancel?.addAll(inFlightExplorePage1.values)
+            toCancel?.addAll(inFlightCategories.values)
+            toCancel?.addAll(inFlightCategoryRoomsPage1.values)
             globalEpoch += 1L
             anyPlatformEpoch += 1L
             explorePage1Cache.clear()
@@ -117,6 +101,14 @@ internal class UiFeedCacheCoordinator(
             categoryRoomsPage1Cache.clear()
             inFlightCategoryRoomsPage1.clear()
             latestCategoryRoomsSeq.clear()
+        }
+        if (toCancel != null) {
+            synchronized(followedRefreshLock) {
+                inFlightFollowedRefresh?.let { toCancel.add(it) }
+                inFlightFollowedRefresh = null
+            }
+            // Completion handlers may acquire these same locks.
+            for (job in toCancel) job.cancel()
         }
     }
 
@@ -193,7 +185,7 @@ internal class UiFeedCacheCoordinator(
             }
         } catch (ce: CancellationException) {
             currentCoroutineContext().ensureActive()
-            Result.failure(IOException("已切至后台，已中断列表加载", ce))
+            Result.failure(IOException("已取消列表加载", ce))
         }
     }
 
@@ -283,7 +275,7 @@ internal class UiFeedCacheCoordinator(
             deferred.await()
         } catch (ce: CancellationException) {
             currentCoroutineContext().ensureActive()
-            Result.failure(IOException("已切至后台，已中断分区加载", ce))
+            Result.failure(IOException("已取消分区加载", ce))
         }
     }
 
@@ -365,7 +357,7 @@ internal class UiFeedCacheCoordinator(
             }
         } catch (ce: CancellationException) {
             currentCoroutineContext().ensureActive()
-            Result.failure(IOException("已切至后台，已中断分区房间加载", ce))
+            Result.failure(IOException("已取消分区房间加载", ce))
         }
     }
 
@@ -468,10 +460,8 @@ internal class UiFeedCacheCoordinator(
                             res
                         } finally {
                             synchronized(followedRefreshLock) {
-                                if (completedNormally) {
-                                    lastFollowedRefreshCompletedAtMs = clockMs()
-                                }
                                 if (inFlightFollowedRefresh === created) {
+                                    if (completedNormally) lastFollowedRefreshCompletedAtMs = clockMs()
                                     inFlightFollowedRefresh = null
                                 }
                             }

@@ -804,7 +804,7 @@ class RealStreamUiBridge(
         playerController.setHostForegroundState(inForegroundOrPiP = true)
         _isDanmakuActivelyAnimating.value = false
         (appContext as? PureStreamApp)?.trimImageMemoryCache(0L)
-        feedCacheCoordinator.clearAll()
+        feedCacheCoordinator.clearAll(cancelInFlight = true)
         if (_liveRoomState.value.room != null && (activeDanmakuClient != null || danmakuSessionJob != null)) {
             danmakuSuspendedForPiP = true
             AppLog.i("Danmaku", "Entered PiP mode: hiding & suspending danmaku session")
@@ -931,9 +931,9 @@ class RealStreamUiBridge(
             _isAppInForeground.value = false
             foregroundAuthRecheckJob?.cancel()
             foregroundAuthRecheckJob = null
-            feedCacheCoordinator.cancelNonCriticalInFlightRefreshes()
+            _isDanmakuActivelyAnimating.value = false
             (appContext as? PureStreamApp)?.trimImageMemoryCache(0L)
-            feedCacheCoordinator.clearAll()
+            feedCacheCoordinator.clearAll(cancelInFlight = true)
             if (!preferences.value.backgroundPlay) {
                 if (playerController.wantsActivePlayback.value) {
                     autoPausedForBackground = true
@@ -1162,7 +1162,7 @@ class RealStreamUiBridge(
         AppLog.i("LiveRoom", "Opening live room: platform=${platform.id} roomId=$cleanId sessionToken=$token")
         // Proactively reclaim explore/category cover textures and cached feed pages on entering live playback
         (appContext as? PureStreamApp)?.trimImageMemoryCache(1L * 1024L * 1024L)
-        feedCacheCoordinator.clearAll()
+        feedCacheCoordinator.clearAll(cancelInFlight = true)
 
         // Stop any previous room playback, recording, and danmaku cleanly
         roomSessionJob?.cancel()
@@ -1797,12 +1797,21 @@ class RealStreamUiBridge(
             registry.sendDanmaku(room, trimmed)
         }
 
-        if (result is DanmakuSendResult.Success) {
-            emitOptimisticSelfDanmaku(room, trimmed)
-            AppLog.i("Danmaku", "Sent danmaku on ${room.platform.id}#${room.realRoomId} (len=${trimmed.length})")
-        } else {
-            AppLog.w("Danmaku", "Send danmaku failed on ${room.platform.id}: $result")
+        val outcome = when (result) {
+            is DanmakuSendResult.Success -> {
+                emitOptimisticSelfDanmaku(room, trimmed)
+                AppLog.i("Danmaku", "Sent danmaku on ${room.platform.id}#${room.realRoomId} (len=${trimmed.length})")
+                return result
+            }
+            is DanmakuSendResult.DeliveryUncertain -> "delivery_uncertain"
+            is DanmakuSendResult.RateLimited -> "rate_limited"
+            is DanmakuSendResult.AuthRequired -> "auth_required"
+            is DanmakuSendResult.AuthExpired -> "auth_expired"
+            is DanmakuSendResult.NetworkError -> "network_error"
+            is DanmakuSendResult.Unsupported -> "unsupported"
+            is DanmakuSendResult.Rejected -> "rejected"
         }
+        AppLog.w("Danmaku", "Send on ${room.platform.id}: $outcome")
         return result
     }
 

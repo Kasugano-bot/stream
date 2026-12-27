@@ -2,6 +2,11 @@ package io.github.kasuganobot.stream.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -73,6 +78,9 @@ internal data class DanmakuSendUiOutcome(
     val isDeliveryUncertain: Boolean = false
 )
 
+private val DanmakuSendCapability.Supported.sendCooldownSec: Int
+    get() = ((cooldownMs + 999L) / 1_000L).toInt().coerceAtLeast(1)
+
 internal fun resolveDanmakuSendOutcome(
     currentDraft: String,
     capability: DanmakuSendCapability.Supported,
@@ -81,7 +89,7 @@ internal fun resolveDanmakuSendOutcome(
     is DanmakuSendResult.Success -> DanmakuSendUiOutcome(
         nextDraft = "",
         errorNotice = null,
-        nextCooldownSec = ((capability.cooldownMs + 999L) / 1_000L).toInt().coerceAtLeast(1),
+        nextCooldownSec = capability.sendCooldownSec,
         shouldNotifySentSuccess = true,
         shouldRequestRelogin = false
     )
@@ -130,7 +138,7 @@ internal fun resolveDanmakuSendOutcome(
     is DanmakuSendResult.DeliveryUncertain -> DanmakuSendUiOutcome(
         nextDraft = currentDraft,
         errorNotice = result.message.trim().ifEmpty { "弹幕已发出但连接中断，送达状态未知，请勿重复发送" },
-        nextCooldownSec = 0,
+        nextCooldownSec = capability.sendCooldownSec,
         shouldNotifySentSuccess = false,
         shouldRequestRelogin = false,
         isDeliveryUncertain = true
@@ -554,6 +562,7 @@ internal fun FullscreenDanmakuInputSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
                 .navigationBarsPadding()
                 .imePadding()
                 .padding(top = 6.dp, bottom = 6.dp)

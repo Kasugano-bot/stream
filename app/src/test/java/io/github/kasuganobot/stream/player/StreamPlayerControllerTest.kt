@@ -1941,6 +1941,87 @@ class StreamPlayerControllerTest {
     }
 
     @Test
+    fun backgroundVideoRestoresStallBudgetOnlyAfterUninterruptedPlayback() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val limit = StreamPlayerController.MAX_CONSECUTIVE_STALL_RECOVERIES
+        val windowMs = StreamPlayerController.SMOOTH_PLAYBACK_RESET_MS
+        for (playingMs in listOf(windowMs - 1, windowMs)) {
+            val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+            val controller = StreamPlayerController(
+                ContextWrapper(null), dummyCallFactory, dispatcher, dispatcher,
+                exoPlayerFactory = { player.proxy },
+                mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+                clockMs = { testScheduler.currentTime }
+            )
+            try {
+                controller.playStream(sampleStream())
+                controller.setHostForegroundState(false)
+                repeat(limit + 1) { attempt ->
+                    player.emitPlaybackState(Player.STATE_READY)
+                    if (attempt > 0) {
+                        // READY alone cannot establish a successful recovery.
+                        advanceTimeBy(windowMs)
+                        runCurrent()
+                        assertNotNull(controller.stallRecoveryNotice.value)
+                    }
+                    player.emitIsPlaying(true)
+                    assertNull(controller.stallRecoveryNotice.value)
+                    advanceTimeBy(playingMs)
+                    runCurrent()
+                    player.emitIsPlaying(false)
+                    player.emitPlaybackState(Player.STATE_BUFFERING)
+                    advanceTimeBy(StreamPlayerController.STALL_AUTO_REFRESH_TIMEOUT_MS)
+                    runCurrent()
+                }
+                if (playingMs < windowMs) {
+                    assertEquals(limit, controller.stallRecoveryCount.value)
+                    assertNotNull(controller.playerError.value)
+                } else {
+                    assertEquals(limit + 1, controller.stallRecoveryCount.value)
+                    assertNull(controller.playerError.value)
+                }
+            } finally {
+                controller.release()
+            }
+        }
+    }
+
+    @Test
+    fun foregroundFrameWatchdogReplacesPendingBackgroundResetImmediately() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+        val controller = StreamPlayerController(
+            ContextWrapper(null), dummyCallFactory, dispatcher, dispatcher,
+            exoPlayerFactory = { player.proxy },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+        try {
+            controller.playStream(sampleStream())
+            advanceTimeBy(StreamPlayerController.INITIAL_CONNECT_STALL_TIMEOUT_MS)
+            runCurrent()
+            assertEquals(1, controller.stallRecoveryCount.value)
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            player.emitVideoSize(1920, 1080)
+            controller.onVideoFrameRendered()
+            runCurrent()
+            controller.setHostForegroundState(false)
+            assertNull(controller.stallRecoveryNotice.value)
+            advanceTimeBy(3_000L)
+            controller.onHostForegrounded()
+            advanceTimeBy(StreamPlayerController.STALL_AUTO_REFRESH_TIMEOUT_MS - 1)
+            runCurrent()
+            assertEquals(1, controller.stallRecoveryCount.value)
+            advanceTimeBy(1L)
+            runCurrent()
+            assertEquals(2, controller.stallRecoveryCount.value)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
     fun `os cgroup freeze clock jump resyncs live edge without incrementing stallRecoveryCount or rotating CDN line`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val createdPlayers = ArrayList<FakeExoPlayerHandle>()

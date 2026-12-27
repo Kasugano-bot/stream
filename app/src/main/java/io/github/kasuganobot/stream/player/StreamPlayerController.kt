@@ -793,11 +793,12 @@ class StreamPlayerController internal constructor(
     fun setHostForegroundState(inForegroundOrPiP: Boolean) {
         if (inForegroundOrPiP) {
             onHostForegrounded()
-        } else {
+        } else if (_isHostInForeground.value) {
             _isHostInForeground.value = false
-            if (released) return
+            if (released || listening) return
             stallWatchdogJob?.cancel()
             stallWatchdogJob = null
+            syncStallWatchdogState()
         }
     }
 
@@ -811,6 +812,13 @@ class StreamPlayerController internal constructor(
         if (released) return
         if (wasBackgrounded) {
             lastVideoFrameAtMs = clockMs()
+            if (!listening) {
+                // The one-shot background timer shares the frame watchdog's job slot.
+                // Resume checking frames immediately, with a fresh rendering baseline.
+                stallWatchdogJob?.cancel()
+                stallWatchdogJob = null
+                smoothRenderStartedAtMs = -1L
+            }
         }
         val awaitingRestore = pendingResyncAfterNetworkRestore
         if (!userWantsPlay && !awaitingRestore) return
@@ -2315,16 +2323,21 @@ class StreamPlayerController internal constructor(
         }
     }
 
+    private fun isPlayingWithoutExpectedFrames(): Boolean =
+        (listening || !_isHostInForeground.value) &&
+            currentPlaybackState == Player.STATE_READY && _isPlaying.value &&
+            !_isBuffering.value && shouldRunStallWatchdog()
+
     private fun syncStallWatchdogState() {
-        // No frames are expected while listening. Keep the regular buffering timer,
-        // clear a successful recovery on audio playback, and reset its retry budget once.
-        if (listening && _isPlaying.value && currentPlaybackState == Player.STATE_READY) {
+        // Ordinary video can keep playing in the background without a surface. Use
+        // the same uninterrupted READY + playing window as explicit listen mode.
+        if (isPlayingWithoutExpectedFrames()) {
             _stallRecoveryNotice.value = null
             if (consecutiveStallRecoveries > 0 && stallWatchdogJob?.isActive != true) {
                 val gen = playbackGeneration.get()
                 stallWatchdogJob = controllerScope.launch {
                     delay(SMOOTH_PLAYBACK_RESET_MS)
-                    if (!released && gen == playbackGeneration.get() && listening && _isPlaying.value) {
+                    if (gen == playbackGeneration.get() && isPlayingWithoutExpectedFrames()) {
                         consecutiveStallRecoveries = 0
                     }
                 }

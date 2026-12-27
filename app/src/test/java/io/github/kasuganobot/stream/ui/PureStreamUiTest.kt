@@ -2307,6 +2307,7 @@ class PureStreamUiTest {
         assertFalse(uncertainOutcome.shouldNotifySentSuccess)
         assertFalse(uncertainOutcome.shouldRequestRelogin)
         assertTrue(uncertainOutcome.isDeliveryUncertain)
+        assertEquals(2, uncertainOutcome.nextCooldownSec)
         assertEquals("弹幕已发出但连接中断，送达状态未知，请勿重复发送", uncertainOutcome.errorNotice)
 
         val successOutcome = resolveDanmakuSendOutcome(

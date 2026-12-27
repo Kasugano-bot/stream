@@ -336,7 +336,7 @@ class UiFeedCacheCoordinatorTest {
     }
 
     @Test
-    fun `cancelNonCriticalInFlightRefreshes aborts in-flight sockets without advancing followed refresh cooldown`() = runTest {
+    fun `leaving feeds aborts in-flight sockets without advancing followed refresh cooldown`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val coordinator = UiFeedCacheCoordinator(
             scope = backgroundScope,
@@ -378,7 +378,7 @@ class UiFeedCacheCoordinatorTest {
         assertEquals(1, followedAttempts.get())
 
         // App enters background -> cancels both in-flight network sweeps immediately!
-        coordinator.cancelNonCriticalInFlightRefreshes()
+        coordinator.clearAll(cancelInFlight = true)
         runCurrent()
 
         assertTrue("In-flight followed refresh must be cancelled on background", followedCancelled.get())
@@ -400,6 +400,28 @@ class UiFeedCacheCoordinatorTest {
         assertTrue(afterReturn.isSuccess)
         assertEquals(2, followedAttempts.get())
         assertTrue(coordinator.lastFollowedRefreshCompletedAtMs > 0L)
+    }
+
+    @Test
+    fun `entering playback cancels category jobs and allows fresh loads on return`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val coordinator = UiFeedCacheCoordinator(backgroundScope, dispatcher) { testScheduler.currentTime }
+        val category = LiveCategory(Platform.DOUYU, id = "lol", parentId = "game", name = "英雄联盟")
+        val groups = async {
+            coordinator.loadCategories(Platform.DOUYU, false) { kotlinx.coroutines.awaitCancellation() }
+        }
+        val rooms = async {
+            coordinator.loadCategoryRooms(category, 1, false, { it }) { kotlinx.coroutines.awaitCancellation() }
+        }
+        runCurrent()
+        coordinator.clearAll(cancelInFlight = true)
+        runCurrent()
+        assertTrue(groups.isCompleted && groups.await().isFailure)
+        assertTrue(rooms.isCompleted && rooms.await().isFailure)
+        val fresh = listOf(sampleRoom(Platform.DOUYU, "2"))
+        assertEquals(fresh, coordinator.loadCategoryRooms(category, 1, false, { it }) {
+            Result.success(fresh)
+        }.getOrThrow())
     }
 
     @Test
