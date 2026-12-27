@@ -221,6 +221,8 @@ class StreamPlayerController internal constructor(
     private var selectedAudioAndVideo = false
     private var recordingActive = false
     private var backgroundVideoJob: Job? = null
+    private var awaitingRestoredFrame = false
+    private var restoredFrameJob: Job? = null
     internal val videoDisabled: Boolean
         get() = backgroundVideoSuspended || _videoTrackDisabled.value
     private val listening: Boolean
@@ -445,6 +447,7 @@ class StreamPlayerController internal constructor(
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
+            if (isPlaying && reconcileSleepTimer()) return
             val effectivePlaying = isPlaying && !isAudioFocusSuppressed()
             val wasPlaying = _isPlaying.value
             _isPlaying.value = effectivePlaying
@@ -605,7 +608,7 @@ class StreamPlayerController internal constructor(
                 }
                 currentSuppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_NONE
                 setAudioFocusInterrupted(false)
-                if (!wasSuppressed) return
+                if (!wasSuppressed || reconcileSleepTimer()) return
 
                 if (userWantsPlay && _currentStream.value != null) {
                     pausedOrInterruptedSinceMs = -1L
@@ -650,6 +653,7 @@ class StreamPlayerController internal constructor(
                 AppLog.i("Player", "Playback paused by system or external control (reason=$reason)")
                 return
             }
+            if (playWhenReady && reconcileSleepTimer()) return
             if (liveEdgeResyncInFlight) return
             if (!playWhenReady) {
                 resetCatchUpPlaybackSpeed(cancelPollJob = true)
@@ -849,6 +853,7 @@ class StreamPlayerController internal constructor(
             onHostForegrounded()
         } else if (_isHostInForeground.value) {
             _isHostInForeground.value = false
+            cancelRestoredFrameCheck()
             syncBackgroundVideo()
             if (released || listening) return
             stallWatchdogJob?.cancel()
@@ -867,8 +872,7 @@ class StreamPlayerController internal constructor(
         if (released) return
         if (wasBackgrounded) {
             syncBackgroundVideo()
-            // Android's delayed callbacks can be deferred by deep sleep.
-            _sleepTimer.value?.let { scheduleSleepTimer(it) }
+            if (reconcileSleepTimer()) return
             lastVideoFrameAtMs = clockMs()
             if (!listening) {
                 // The one-shot background timer shares the frame watchdog's job slot.
@@ -929,7 +933,7 @@ class StreamPlayerController internal constructor(
     }
 
     private fun handleNetworkRestoredOnMain() {
-        if (released || _currentStream.value == null) return
+        if (released || reconcileSleepTimer() || _currentStream.value == null) return
         val awaitingRestore = pendingResyncAfterNetworkRestore
         if (!userWantsPlay && !awaitingRestore) return
         if (isAudioFocusSuppressed()) {
@@ -1731,6 +1735,7 @@ class StreamPlayerController internal constructor(
             setVideoTrackDisabled(false)
         }
         syncBackgroundVideo()
+        syncRestoredFrameCheck()
     }
 
     internal fun onRecordingChanged(active: Boolean) {
@@ -1779,6 +1784,9 @@ class StreamPlayerController internal constructor(
     internal fun setVideoTrackDisabled(disabled: Boolean) {
         if (released || (disabled == _videoTrackDisabled.value && !backgroundVideoSuspended)) return
         val wasDisabled = videoDisabled
+        cancelRestoredFrameCheck()
+        awaitingRestoredFrame = !disabled && backgroundVideoSuspended && _isHostInForeground.value &&
+            userWantsPlay && renderedVideoFrames.get() > 0L
         backgroundVideoSuspended = false
         val exo = _exoPlayer.value
         if (exo == null) {
@@ -1831,19 +1839,28 @@ class StreamPlayerController internal constructor(
         scheduleSleepTimer(_sleepTimer.value)
     }
 
-    private fun scheduleSleepTimer(timer: PlaybackSleepTimer?) {
+    // Handler delays use uptime, but the user's deadline includes deep sleep.
+    // Re-arm on a wake/resume edge even when the Activity is still invisible.
+    // Expiry must cancel pending auto-resume before it can reopen a live source.
+    private fun reconcileSleepTimer(): Boolean {
+        val timer = _sleepTimer.value ?: return false
+        return scheduleSleepTimer(timer)
+    }
+
+    private fun scheduleSleepTimer(timer: PlaybackSleepTimer?): Boolean {
         sleepTimerJob?.cancel()
         sleepTimerJob = null
-        if (timer == null) return
+        if (timer == null) return false
         val remaining = timer.deadlineMs - clockMs()
         if (remaining <= 0L) {
             expireSleepTimer(timer)
-            return
+            return true
         }
         sleepTimerJob = controllerScope.launch {
             delay(remaining)
             expireSleepTimer(timer)
         }
+        return false
     }
 
     private fun expireSleepTimer(timer: PlaybackSleepTimer) {
@@ -2145,6 +2162,11 @@ class StreamPlayerController internal constructor(
     }
 
     private fun prepareCurrentCandidate(baseStream: PlayableStream) {
+        cancelRestoredFrameCheck()
+        if (reconcileSleepTimer()) {
+            requiresPrepareAfterPause = true
+            return
+        }
         val candidate = activeCandidates.getOrNull(activeCandidateIndex) ?: return
         requiresPrepareAfterPause = false
         val exo = ensurePlayer()
@@ -2301,7 +2323,42 @@ class StreamPlayerController internal constructor(
             (_videoSize.value.first > 0 || _stallRecoveryNotice.value != null || consecutiveStallRecoveries > 0)
     }
 
+    private fun cancelRestoredFrameCheck() {
+        awaitingRestoredFrame = false
+        restoredFrameJob?.cancel()
+        restoredFrameJob = null
+    }
+
+    private fun shouldExpectRestoredFrame() =
+        awaitingRestoredFrame && !hasRenderedFirstFrameForAttempt.get() &&
+            _isHostInForeground.value && !listening && selectedAudioAndVideo &&
+            currentPlaybackState == Player.STATE_READY && _isPlaying.value && !_isBuffering.value &&
+            shouldRunStallWatchdog() && hasValidRenderSurfaceForWatchdog()
+
+    // The ordinary freeze watchdog needs a first frame. After a successful video
+    // session returns from background audio, also catch READY + audio but no picture.
+    private fun syncRestoredFrameCheck() {
+        if (!awaitingRestoredFrame) return
+        if (hasRenderedFirstFrameForAttempt.get()) {
+            cancelRestoredFrameCheck()
+        } else if (!shouldExpectRestoredFrame()) {
+            restoredFrameJob?.cancel()
+            restoredFrameJob = null
+        } else if (restoredFrameJob?.isActive != true) {
+            val generation = playbackGeneration.get()
+            restoredFrameJob = controllerScope.launch {
+                delay(RESTORED_FRAME_TIMEOUT_MS)
+                restoredFrameJob = null
+                if (generation == playbackGeneration.get() && shouldExpectRestoredFrame()) {
+                    awaitingRestoredFrame = false
+                    triggerStallAutoRefresh("missing_restored_frame", StallType.FROZEN)
+                }
+            }
+        }
+    }
+
     private fun cancelStallWatchdogJobs() {
+        cancelRestoredFrameCheck()
         lastSlowFlvRecoveryAtMs = -1L
         bufferingStallJob?.cancel()
         bufferingStallJob = null
@@ -2474,6 +2531,7 @@ class StreamPlayerController internal constructor(
             !_isBuffering.value && shouldRunStallWatchdog()
 
     private fun syncStallWatchdogState() {
+        syncRestoredFrameCheck()
         // Ordinary video can keep playing in the background without a surface. Use
         // the same uninterrupted READY + playing window as explicit listen mode.
         if (isPlayingWithoutExpectedFrames()) {
@@ -2779,6 +2837,8 @@ class StreamPlayerController internal constructor(
 
                 val nowMs = clockMs()
                 val deltaWallMs = (nowMs - windowStartMs).coerceAtLeast(1L)
+                // Long suspension can leave the player READY without an edge.
+                if (deltaWallMs > intervalMs + 1_000L && reconcileSleepTimer()) break
                 windowStartMs = nowMs
 
                 val curNetBytes = networkBytesReceived.get()
@@ -4315,6 +4375,7 @@ class StreamPlayerController internal constructor(
 
     companion object {
         internal const val BACKGROUND_VIDEO_GRACE_MS = 5_000L
+        internal const val RESTORED_FRAME_TIMEOUT_MS = 8_000L
         internal const val MEDIA_RESUME_WINDOW_MS = 120_000L
         private val flvTapCallbackDepth = ThreadLocal<Int>()
         private const val MAX_CONTROLLER_RENEW_ATTEMPTS = 2

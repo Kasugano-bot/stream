@@ -3189,6 +3189,44 @@ class StreamPlayerControllerTest {
     }
 
     @Test
+    fun restoredVideoGetsOneGraceWindowForItsFirstFrameWhileAudioKeepsPlaying() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        for (outcome in listOf("no-frame", "late-frame", "pause", "hidden", "no-video")) {
+            val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+            val controller = StreamPlayerController(
+                ContextWrapper(null), dummyCallFactory, dispatcher, dispatcher,
+                exoPlayerFactory = { player.proxy }, mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+                clockMs = { testScheduler.currentTime }
+            )
+            try {
+                controller.playStream(sampleStream())
+                player.emitPlaybackState(Player.STATE_READY)
+                player.emitIsPlaying(true)
+                player.emitVideoSize(1920, 1080)
+                controller.onSelectedTracksChanged(true, true, true)
+                controller.onVideoFrameRendered(1000L)
+                controller.setHostForegroundState(false)
+                advanceTimeBy(StreamPlayerController.BACKGROUND_VIDEO_GRACE_MS + 1)
+                controller.onSelectedTracksChanged(true, false, true)
+                controller.onHostForegrounded()
+                assertFalse(controller.videoDisabled)
+                if (outcome != "no-video") controller.onSelectedTracksChanged(true, true, true)
+                advanceTimeBy(StreamPlayerController.RESTORED_FRAME_TIMEOUT_MS - 1)
+                assertEquals(0, controller.stallRecoveryCount.value)
+                when (outcome) {
+                    "late-frame" -> controller.onVideoFrameRendered(2000L)
+                    "pause" -> controller.pause()
+                    "hidden" -> controller.setHostForegroundState(false)
+                }
+                advanceTimeBy(100)
+                assertEquals(outcome, if (outcome == "no-frame") 1 else 0, controller.stallRecoveryCount.value)
+            } finally {
+                controller.release()
+            }
+        }
+    }
+
+    @Test
     fun backgroundGraceRespectsMissingAudioRecordingAndExplicitListeningOrStop() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
@@ -3357,6 +3395,89 @@ class StreamPlayerControllerTest {
             assertFalse(C.TRACK_TYPE_VIDEO in players.last().proxy.trackSelectionParameters.disabledTrackTypes)
             controller.onVideoFrameRendered()
             assertTrue(controller.isFirstFrameRendered.value)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
+    fun backgroundSleepDeadlinePreventsNetworkOrFocusAutoResumeBeforeUnlock() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        for (network in listOf(true, false)) {
+            val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+            var suspended = 0L
+            var expired = 0
+            var renewals = 0
+            val controller = StreamPlayerController(
+                ContextWrapper(null), dummyCallFactory, dispatcher, dispatcher,
+                exoPlayerFactory = { player.proxy }, mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+                clockMs = { testScheduler.currentTime + suspended }
+            )
+            controller.onSleepTimerExpired = { expired++ }
+            try {
+                val stream = sampleStream(url = "https://example.com/live/bg.m3u8", format = StreamFormat.HLS)
+                controller.playStream(stream, onRenewStreamResult = {
+                    renewals++
+                    StreamRenewResult.TransientError(message = "offline", isNetworkError = true)
+                })
+                player.emitPlaybackState(Player.STATE_READY)
+                player.emitIsPlaying(true)
+                controller.setHostForegroundState(false)
+                if (network) {
+                    player.emitIsPlaying(false)
+                    player.emitPlaybackState(Player.STATE_ENDED)
+                    advanceUntilIdle()
+                    assertTrue(controller.isAwaitingNetworkRestore.value)
+                } else {
+                    player.emitPlaybackSuppressionReason(Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS)
+                }
+                val attempts = renewals
+                controller.setSleepTimer(1)
+                runCurrent()
+                suspended = 65_000L
+                if (network) controller.onNetworkRestored()
+                else player.emitPlaybackSuppressionReason(Player.PLAYBACK_SUPPRESSION_REASON_NONE)
+                runCurrent()
+                assertEquals(1, expired)
+                assertFalse(player.playWhenReady)
+                assertFalse(controller.wantsActivePlayback.value)
+                assertFalse(controller.isAwaitingNetworkRestore.value)
+                controller.onHostForegrounded()
+                advanceTimeBy(65_000)
+                assertEquals(1, expired)
+                assertEquals(attempts, renewals)
+                assertEquals(1, player.prepareCount)
+            } finally {
+                controller.release()
+            }
+        }
+    }
+
+    @Test
+    fun wakeWithoutForegroundOnlySchedulesTheRemainingSleepTime() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+        var suspended = 0L
+        val controller = StreamPlayerController(
+            ContextWrapper(null), dummyCallFactory, dispatcher, dispatcher,
+            exoPlayerFactory = { player.proxy }, mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime + suspended }
+        )
+        try {
+            controller.playStream(sampleStream())
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            controller.setHostForegroundState(false)
+            controller.setSleepTimer(1)
+            runCurrent()
+            suspended = 58_000L
+            controller.onNetworkRestored()
+            advanceTimeBy(1_999)
+            assertTrue(player.playWhenReady)
+            advanceTimeBy(1)
+            runCurrent()
+            assertFalse(player.playWhenReady)
+            assertNull(controller.sleepTimer.value)
         } finally {
             controller.release()
         }
