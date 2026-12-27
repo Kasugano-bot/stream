@@ -40,6 +40,18 @@ interface FlvStreamTapListener {
         isSequenceHeader: Boolean,
         segmentIndex: Int = 0
     )
+    /**
+     * The loader owns [buffer] until this call returns. Legacy listeners receive an owned copy.
+     * Bounded queues may reject excess data before copying it off the playback thread.
+     */
+    fun onFlvTagSlice(
+        sourceGeneration: Long, buffer: ByteArray, offset: Int, length: Int,
+        type: Int, timestampMs: Long, ptsMs: Long, isKeyframe: Boolean,
+        isSequenceHeader: Boolean, segmentIndex: Int
+    ) {
+        onFlvTag(sourceGeneration, buffer.copyOfRange(offset, offset + length), type,
+            timestampMs, ptsMs, isKeyframe, isSequenceHeader, segmentIndex)
+    }
     fun onTapDetached(reason: String)
 }
 

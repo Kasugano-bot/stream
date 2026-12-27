@@ -584,11 +584,8 @@ class LiveStreamRecorder private constructor(
                 session.recordUnrecoverableGap("共享 FLV 分流队列溢出，录制存在画面/音频丢帧")
                 AppLog.w(
                     LOG_TAG,
-                    "FLV tap queue overflow drop: session=${session.sessionId} (resyncing at next keyframe)"
+                    "FLV tap queue overflow drop: session=${session.sessionId} (video recovery handled in send order)"
                 )
-                if (standaloneBridge == null) {
-                    muxer.onOverflowDrop()
-                }
             }
             if (queue.consumeUndeliveredDropped()) {
                 session.recordUnrecoverableGap("共享 FLV 分流队列事件未送达，录制存在画面/音频丢帧")

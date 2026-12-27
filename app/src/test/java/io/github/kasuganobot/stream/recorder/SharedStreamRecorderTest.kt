@@ -69,6 +69,55 @@ class SharedStreamRecorderTest {
     val tempFolder = TemporaryFolder()
 
     @Test
+    fun slowDiskKeepsTheGoodPrefixAndAudioButOnlyRestartsVideoOnAnAcceptedKeyframe() {
+        for (limitTags in listOf(false, true)) {
+            val queue = if (limitTags) FlvTapEventQueue(maxMediaTags = 2)
+                else FlvTapEventQueue(maxMediaBytes = 40)
+            val scratch = ByteArray(64)
+            fun video(t: Long, key: Boolean = false, config: Boolean = false) {
+                scratch.fill(t.toByte())
+                queue.onFlvTagSlice(9, scratch, 3, 20, FlvConstants.TAG_VIDEO, t, t, key, config, 3)
+                // The loader reuses its entire buffer as soon as the callback returns.
+                scratch.fill(0)
+            }
+            fun receive(t: Long): FlvTapEvent.Tag {
+                val event = queue.channel.tryReceive().getOrThrow() as FlvTapEvent.Tag
+                assertEquals(t, event.timestampMs)
+                if (event.type == FlvConstants.TAG_VIDEO) {
+                    assertEquals(3, event.segmentIndex)
+                    assertArrayEquals(ByteArray(20) { t.toByte() }, event.raw)
+                }
+                queue.onEventConsumed(event)
+                return event
+            }
+            video(1, key = true)
+            video(2)
+            video(3)
+            video(4, key = true) // Still full. This key cannot anchor subsequent pictures.
+            assertTrue(queue.consumeOverflowDropped())
+            assertTrue(receive(1).isKeyframe)
+            video(5)
+            video(6, key = true, config = true)
+            video(7)
+            queue.onFlvTag(9, ByteArray(16), FlvConstants.TAG_AUDIO, 8, 8, false, false)
+            receive(2)
+            assertTrue(receive(6).isSequenceHeader)
+            assertEquals(FlvConstants.TAG_AUDIO, receive(8).type)
+            video(9, key = true)
+            video(10)
+            queue.onFlvTag(9, ByteArray(16), FlvConstants.TAG_AUDIO, 11, 11, false, false)
+            assertTrue(queue.consumeOverflowDropped())
+            receive(9)
+            video(12) // An audio-only loss must not throw away a healthy GOP.
+            receive(10)
+            receive(12)
+            assertEquals(0L, queue.currentQueuedMediaBytes)
+            assertEquals(0, queue.currentQueuedMediaTags)
+            assertFalse(queue.channel.tryReceive().isSuccess)
+        }
+    }
+
+    @Test
     fun midStreamFlvSharedTapRebasesToZeroPatchesHeaderSkipsPreKeyframeAndNeverMutatesRaw() {
         val recorderHttpCalls = AtomicInteger(0)
         val failIfCalledFactory = fakeCallFactory { req ->

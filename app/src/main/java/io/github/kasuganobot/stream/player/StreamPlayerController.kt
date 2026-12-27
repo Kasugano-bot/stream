@@ -3489,19 +3489,19 @@ class StreamPlayerController internal constructor(
         if (activeFlvTapListener == null) return
         if (released || activeCandidateIsHls || mediaSourceGeneration.get() != sourceGen) return
         val reg: FlvTapListenerRegistration
-        val copiedRaw: ByteArray
         synchronized(tapLock) {
             if (released || activeCandidateIsHls || mediaSourceGeneration.get() != sourceGen) return
             val active = activeFlvTapRegistration ?: return
             if (active.closed.get()) return
-            copiedRaw = buffer.copyOfRange(offset, offset + length)
             active.inFlightCount.incrementAndGet()
             reg = active
         }
         dispatchFlvWithBarrier(reg) { listener ->
-            listener.onFlvTag(
+            listener.onFlvTagSlice(
                 sourceGeneration = sourceGen,
-                raw = copiedRaw,
+                buffer = buffer,
+                offset = offset,
+                length = length,
                 type = type,
                 timestampMs = timestampMs,
                 ptsMs = ptsMs,

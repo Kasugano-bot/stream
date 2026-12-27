@@ -77,6 +77,9 @@ internal class FlvTapEventQueue(
     private val closed = AtomicBoolean(false)
     private val queuedMediaBytes = AtomicLong(0L)
     private val queuedMediaTags = AtomicInteger(0)
+    // Producer order is significant. A consumer-side flag can invalidate good tags
+    // still queued before the drop, then unlock on a keyframe *before* the hole.
+    private var videoNeedsKeyframe = false
     private val overflowDropped = AtomicBoolean(false)
     private val undeliveredDropped = AtomicBoolean(false)
     val detached = AtomicBoolean(false)
@@ -155,7 +158,22 @@ internal class FlvTapEventQueue(
         isKeyframe: Boolean,
         isSequenceHeader: Boolean,
         segmentIndex: Int
+    ) = enqueueTag(sourceGeneration, raw.size, type, timestampMs, ptsMs, isKeyframe,
+        isSequenceHeader, segmentIndex) { raw }
+
+    override fun onFlvTagSlice(
+        sourceGeneration: Long, buffer: ByteArray, offset: Int, length: Int,
+        type: Int, timestampMs: Long, ptsMs: Long, isKeyframe: Boolean,
+        isSequenceHeader: Boolean, segmentIndex: Int
+    ) = enqueueTag(sourceGeneration, length, type, timestampMs, ptsMs, isKeyframe,
+        isSequenceHeader, segmentIndex) { buffer.copyOfRange(offset, offset + length) }
+
+    private inline fun enqueueTag(
+        sourceGeneration: Long, byteLen: Int, type: Int, timestampMs: Long,
+        ptsMs: Long, isKeyframe: Boolean, isSequenceHeader: Boolean, segmentIndex: Int,
+        ownedBytes: () -> ByteArray
     ) {
+        if (byteLen <= 0) return
         val isControlTag = isSequenceHeader || type == FlvConstants.TAG_SCRIPT
         var lateAfterClose = false
         synchronized(closeLock) {
@@ -165,7 +183,7 @@ internal class FlvTapEventQueue(
                 channel.trySend(
                     FlvTapEvent.Tag(
                         sourceGeneration = sourceGeneration,
-                        raw = raw,
+                        raw = ownedBytes(),
                         segmentIndex = segmentIndex,
                         type = type,
                         timestampMs = timestampMs,
@@ -176,17 +194,19 @@ internal class FlvTapEventQueue(
                     )
                 )
             } else {
-                val byteLen = raw.size.coerceAtLeast(0)
+                val video = type == FlvConstants.TAG_VIDEO
+                if (video && videoNeedsKeyframe && !isKeyframe) return
                 val afterBytes = queuedMediaBytes.addAndGet(byteLen.toLong())
                 val afterTags = queuedMediaTags.incrementAndGet()
                 if (afterBytes > maxMediaBytes || afterTags > maxMediaTags) {
                     queuedMediaBytes.addAndGet(-byteLen.toLong())
                     queuedMediaTags.decrementAndGet()
                     overflowDropped.set(true)
+                    if (video) videoNeedsKeyframe = true
                 } else {
                     val event = FlvTapEvent.Tag(
                         sourceGeneration = sourceGeneration,
-                        raw = raw,
+                        raw = ownedBytes(),
                         segmentIndex = segmentIndex,
                         type = type,
                         timestampMs = timestampMs,
@@ -198,6 +218,7 @@ internal class FlvTapEventQueue(
                     if (!channel.trySend(event).isSuccess) {
                         releaseEventAccounting(event)
                     } else {
+                        if (video) videoNeedsKeyframe = false
                         lastMediaArrivalAtMs.set(recorderMonotonicMs())
                     }
                 }
