@@ -2,7 +2,7 @@
 
 <p align="center">
   <strong>面向 Android 17 (API 37.2) 原生打造的超轻量、高刷、零广告七合一聚合直播客户端</strong><br/>
-  <sub>哔哩哔哩 (Bilibili) · 虎牙直播 (Huya) · 斗鱼直播 (Douyu) · 抖音直播 (Douyin) · 快手直播 (Kuaishou) · Twitch · Kick ｜ Material 3 Expressive 1.5.0 ｜ 约 6.6 MiB 纯 Kotlin R8 架构</sub>
+  <sub>哔哩哔哩 (Bilibili) · 虎牙直播 (Huya) · 斗鱼直播 (Douyu) · 抖音直播 (Douyin) · 快手直播 (Kuaishou) · Twitch · Kick ｜ Material 3 Expressive 1.5.0 ｜ Kotlin 与 R8</sub>
 </p>
 
 <p align="center">
@@ -11,7 +11,7 @@
   <img alt="Kotlin 2.5" src="https://img.shields.io/badge/Kotlin-2.5.0-7F52FF?logo=kotlin&logoColor=white" />
   <img alt="Compose M3 Expressive" src="https://img.shields.io/badge/Material_3_Expressive-1.5.0-0061A4?logo=jetpackcompose&logoColor=white" />
   <img alt="Media3 1.11.1" src="https://img.shields.io/badge/Media3-1.11.1-FF6F00" />
-  <img alt="APK Size 约 6.6 MiB" src="https://img.shields.io/badge/Release_APK-~6.6_MiB-00BFA5" />
+  <img alt="APK Size 约 9.9 MiB" src="https://img.shields.io/badge/Release_APK-~9.9_MiB-00BFA5" />
   <img alt="16KB Page Size" src="https://img.shields.io/badge/Page_Size-16_KB_Compliant-6200EA" />
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-blue.svg" /></a>
 </p>
@@ -22,7 +22,7 @@
 
 **PureStream (`流光直播`)** 是一款专为现代 Android 设备设计的开源多平台直播聚合播放器。项目直接面向最新的 **Android 17 (API 37.2)** 与 **Jetpack Compose Material 3 Expressive (`1.5.0`)** 规范构建，在 **零广告、零后台追踪、零臃肿原生依赖** 的前提下，将 **哔哩哔哩、虎牙直播、斗鱼直播、抖音直播、快手直播、Twitch、Kick** 海内外七大主流直播平台的实时看播、120Hz 满帧精灵弹幕、多线路无感切换、长时不断流续期与无损直播录像融于一体。
 
-得益于纯 Kotlin 零依赖实现的 Protobuf 线格式编解码器、抖音国密 SM3 `ABogusV2` 与 40 行 WebSocket 签名、快手双引擎弹幕与平衡括号 SSR 解析、Twitch 免 `Client-Integrity` GQL + `usher/v2` 多编码原画与 IRCv3 弹幕、Kick AWS IVS 无损原画与 2026 动态协商 Pusher 弹幕、腾讯 JCE/Tars 编解码器、斗鱼 2026 白盒密钥 MD5 签名链、B 站动态 WBI/`w_webid` 令牌绑定以及进程内 FLV 标签关键帧拼接器，开启 R8 混淆与资源压缩后的七平台全功能 Release 安装包体积仅 **约 6.6 MiB**。
+七个平台共用一套原生播放器。正式 APK 约 **9.9 MiB**，其中约 **2.95 MiB** 用于离线查询播放连接的 IPv4 和 IPv6 属地与运营商。查询在设备上完成。
 
 > 深入阅读底层协议与多媒体管线设计请参阅：[**架构设计与 2026 协议工程白皮书 (`docs/ARCHITECTURE.md`)**](docs/ARCHITECTURE.md) ｜ 版本演进记录请参阅：[**更新日志 (`CHANGELOG.md`)**](CHANGELOG.md)。
 
@@ -40,8 +40,8 @@
 | 过滤弹幕和聊天 | 长按聊天消息即可按昵称或关键词屏蔽。也可从直播间弹幕设置或「我的」进入「弹幕屏蔽」。关键词按普通文本匹配，昵称按完整显示名匹配，可限定平台。同平台同昵称的用户会同时受影响。关闭屏蔽会保留规则。 |
 | 防止观看时误触 | 点画面右侧的锁形按钮即可收起操作栏。轻点画面或按返回键会短暂显示解锁图标，点它恢复操作。 |
 | 在画中画中停播或继续观看 | 轻点小窗，选择「停止播放」保留小窗。再次轻点，选择「开始播放」回到直播进度。关闭小窗会退出直播间。 |
-| 放大局部画面 | 双指向外滑动放大，最高 4 倍。放大后双指同向拖动，捏合缩小。点击「还原画面」恢复尺寸，按钮消失后轻点画面可再次显示。 |
-| 查看实时播放详情 | 点画面上的网速或「更多 → 详细信息」。在面板内上下滑动查看连接、编码、缓冲和丢帧数据。默认只显示地址的域名和端口，展开后的完整地址可能含临时凭证，请勿分享。 |
+| 放大局部画面 | 双指向外滑动放大，最高 4 倍。放大后双指同向拖动，捏合缩小。到达画面边缘或最大倍率后，反向移动即可回退。点击「还原画面」恢复尺寸，按钮消失后轻点画面可再次显示。 |
+| 查看实时播放详情 | 播放时点画面上的网速或「更多 → 详细信息」。在面板内上下滑动查看连接、编码、缓冲和丢帧数据。默认只显示地址的域名和端口，展开后的完整地址可能含临时凭证，请勿分享。 |
 | 锁屏听直播 | 在直播间「更多」打开「只听声音」和「后台播放」。听播时不弹出小窗，点「恢复画面」可切回视频。Twitch 和 Kick 提供「独立音频」时只拉音频流，「原线路」会停止视频解码，网络仍传输原始音视频。录制中使用原线路，可继续录下画面。 |
 | 反馈卡顿、耗电或锁屏中断 | 正常退房后，在「我的 → 运行日志」点「复制播放摘要」。若应用意外退出，先重开。摘要保留设备型号、版本、平台与时间，省略房间号和请求地址。完整日志另用「导出为文件」。详见[实测方法和字段说明](docs/PLAYBACK_DIAGNOSTICS.md)。 |
 | 从旧设备导入 | 在「我的」点「恢复备份」并选择 JSON 文件，先预览数据数量。默认「合并」会保留本机的主题和播放设置，并合并置顶、同名分组及屏蔽规则。历史记录超出上限时优先保留本机最近的记录。选择「覆盖」后，文件中包含的列表会替换本机对应数据，空列表也会生效。 |
@@ -50,7 +50,7 @@
 
 - **Android 17 (API 37.2) & Material 3 Expressive 1.5.0 视觉体系**
   采用 `MotionScheme.expressive()` 物理弹性过渡曲线、Android 12–17 动态壁纸取色（Dynamic Color）与 `#000000` **纯黑省电 (AMOLED)** 模式。基于 `NavigationSuiteScaffold` 自适应手机底栏（`< 680.dp`）与平板/折叠屏侧边导航双栏布局（`>= 680.dp`），支持卡片共享元素过渡（`SharedTransitionLayout`）、预测性返回手势（Predictive Back）以及无缝缩放 **自动画中画 (Auto-PiP)**。
-- **约 6.6 MiB 极致轻量级 R8 安装包**
+- **约 9.9 MiB 的 R8 安装包**
   彻底摒弃嵌入式 JavaScript 引擎（QuickJS / V8）、重型 Protobuf 运行库与数十 MB 的第三方播放器 SDK，全套签名与二进制协议栈均由纯 Kotlin 编写，启动迅速、内存占用极低。
 - **16 KB 内存页大小 & 120Hz LTPO 高刷原生支持**
   支持 **16 KB 内存页**和 **120 / 144 / 165 Hz 高刷**。开启高刷后，竖屏、全屏或小窗静看普通帧率视频时会尝试回落至 60 Hz。触摸、滚动弹幕和高帧率视频优先高刷，实际刷新率由设备决定。
@@ -205,15 +205,15 @@ adb shell am start -n io.github.kasuganobot.stream/.MainActivity \
   ```
 - **仅编译并校验安装包**
   ```bash
-  ./scripts/local-ci.sh build v1.4.8
+  ./scripts/local-ci.sh build v1.4.9
   ```
 - **发布至 GitHub Releases** 前，请配置正式签名，登录 GitHub CLI（`gh`），更新版本名、版本码和 `CHANGELOG.md`，并确保本机与远端 `main` 同步。以下两种模式按需选择一种。
   ```bash
   # 默认模式将打标签并上传 APK 和校验文件，保留为草稿
-  ./scripts/local-ci.sh release v1.4.8
+  ./scripts/local-ci.sh release v1.4.9
 
   # 仅在确认发布期间目标仓库只有一个写入方时使用此模式直接公开
-  ./scripts/local-ci.sh release v1.4.8 --publish --confirm-exclusive-writer
+  ./scripts/local-ci.sh release v1.4.9 --publish --confirm-exclusive-writer
   ```
 - **一键清理已合并入 `main` 的本地/远端遗留分支**（分支生命周期规范详见 [`docs/BRANCH_MANAGEMENT.md`](docs/BRANCH_MANAGEMENT.md)）：
   ```bash

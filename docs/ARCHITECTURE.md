@@ -6,7 +6,7 @@
 
 ## 1. 总体分层与模块化架构
 
-PureStream 面向 **Android 17 (API 37.2)** 原生构建，采用 **纯 Kotlin + Jetpack Compose (Material 3 Expressive 1.5.0) + Media3 (1.11.1) + OkHttp (5.5.1)** 单模块清晰分包（Clean Package Boundaries）架构。全工程摒弃反射式依赖注入框架、笨重的嵌入式 JS 引擎（QuickJS / V8）、重型 Protobuf 运行库与 FFmpeg 原生动态库，将 WebView 登录严格隔离于按需即焚的独立 `:login` 进程，使开启 R8 资源压缩与代码混淆后的七平台 V3 签名 Release APK 体积控制在 **~6.6 MiB**，并原生满足 Android 17 **16 KB 内存页对齐 (`useLegacyPackaging = false`)** 规范。
+PureStream 面向 **Android 17 (API 37.2)** 原生构建，采用 **纯 Kotlin + Jetpack Compose (Material 3 Expressive 1.5.0) + Media3 (1.11.1) + OkHttp (5.5.1)** 单模块清晰分包（Clean Package Boundaries）架构。全工程摒弃反射式依赖注入框架、笨重的嵌入式 JS 引擎（QuickJS / V8）、重型 Protobuf 运行库与 FFmpeg 原生动态库，将 WebView 登录严格隔离于按需即焚的独立 `:login` 进程，使开启 R8 资源压缩与代码混淆后的七平台 V3 签名 Release APK 体积控制在 **约 9.9 MiB**（含离线 IP 数据），并原生满足 Android 17 **16 KB 内存页对齐 (`useLegacyPackaging = false`)** 规范。
 
 ```mermaid
 flowchart TD
@@ -351,10 +351,10 @@ sequenceDiagram
 
 ### 4.5 视频缩放与实时播放详情
 
-- `VideoZoomState` 跟随当前房间。第二根手指按下后，播放器接管这次手势，直到最后一根手指抬起。用两指间距计算 1 至 4 倍缩放，按中点移动画面。平移量以视口尺寸的比例存储，按当前宽高比和视频边界裁剪。锁定、只听声音、画中画和打开面板时不接受双指变换。
+- `VideoZoomState` 跟随当前房间。第二根手指按下后，播放器接管这次手势，直到最后一根手指抬起。用两指间距计算 1 至 4 倍缩放，按中点移动画面。每次更新基于上次裁剪后的画面，手指反向移动时立即响应。平移量以视口尺寸的比例存储，按当前宽高比和视频边界裁剪。锁定、只听声音、画中画和打开面板时不接受双指变换。
 - `LiveVideoSurface` 仅对视频应用变换。放大或使用覆盖模式时使用 `TextureView` 和可裁剪的图层，其余模式恢复 `SurfaceView`。弹幕与操作区不跟随缩放。进入画中画时显示正常尺寸，切换画幅、停播或离开房间会清空缩放。
-- `PlaybackConnectionInterceptor` 只观测带有播放标识的成功响应。每个媒体源的 `PlaybackRoutes` 最多暂存 16 条连接信息。FLV 切到预取连接时才更新地址，HLS 分开保留列表和所选媒体分片，避免列表刷新替换分片连接信息。
-- `playbackDetails()` 仅在面板订阅期间采样。应用线程读取 Media3 状态，连接 IP 改变时在 IO 线程分块查询离线索引。新数据不经过全局房间状态。详细信息的展示和反馈注意事项见[播放实测与反馈](PLAYBACK_DIAGNOSTICS.md)。
+- `PlaybackConnectionInterceptor` 只观测带有播放标识的成功响应。每个媒体源的 `PlaybackRoutes` 最多暂存 16 条连接信息。FLV 切到预取连接时才更新地址。实际连接显示重定向后的地址，线路轮换依据原始请求地址和线路标识，原地续接成功后保留更新的候选与请求头。HLS 分开保留列表和所选媒体分片，避免列表刷新替换分片连接信息。短暂停时，已到期的主动续期任务会等待恢复。切源、停止和错误恢复都会取消旧任务。
+- `playbackDetails()` 仅在面板订阅期间采样。应用线程读取 Media3 状态，连接 IP 改变时在 IO 线程分块查询离线索引。`PSI2` 索引将地址按 4096 条分块，用相邻地址差表示区间起点。地区和网络名称分别按 512 条分块存放。一次查询读取目录、一个地址块及至多两个名称块，解压后的每块上限为 128 KiB。每秒采样数据不经过全局房间状态。详细信息的展示和反馈注意事项见[播放实测与反馈](PLAYBACK_DIAGNOSTICS.md)。
 
 ## 5. 120Hz LTPO 高刷无碰撞弹幕引擎与零 CPU 休眠 (`danmaku/`)
 
@@ -406,11 +406,13 @@ sequenceDiagram
 2. **HLS (`.m3u8` TS / CMAF fMP4 `#EXT-X-MAP` / LL-HLS `#EXT-X-PART`) 零额外请求分片复用 (`HlsStreamTapHub` + `TeeingHlsDataSource`)**：
    - 未开启录制时媒体分片 `read()` 100% 零拷贝直通；观看期间仅在内存中轻量缓存最新子播放列表元数据与 `#EXT-X-MAP` 初始化头字节（单份上限 `<= 512 KiB`）。
    - 开启录制后直接从内存写出 `init.mp4`，并按 `64 KiB` 内存块暂存 ExoPlayer 正在读取的媒体分片或低延迟 `#EXT-X-PART` 子分片，严格仅在到达完整 `C.RESULT_END_OF_INPUT`（且过滤 `DataSpec.subrange` 断点子区间重试与网络中断残片）时投递至录制队列，由 `HlsSegmentTracker` 统一完成全分片与子分片单调去重落盘。
+   - 在同一条时间线上，按媒体序号和 PART 位置识别分片，允许直播源循环使用文件名。已有媒体写入后，独立续录中的完整直播分片返回 404 或 410 时，优先恢复播放端共享。无法恢复共享且服务端未要求等待时，同一写入进度最多重载一次清单。
 3. **非阻塞有界背压与停止 / 来电独立连接无缝桥接 (`SharedStreamTapQueues` + `LiveStreamRecorder`)**：
    - 播放器 `Loader` 线程通过非阻塞原子字节预算队列（FLV `6 MiB` / `512` 帧，HLS `8 MiB`，控制帧永不丢弃，极端闪存卡顿溢出后自动重锁关键帧）投递数据，确保播放器解码 `0.00 ms` 磁盘阻塞。
    - 若录制期间用户点击停止播放或因来电通话丢失 `AudioFocus`，录制器自动启动临时独立拉流（HLS 独立下载同样采用整片缓冲原子落盘，杜绝停止时尾部半片损坏）无缝续写至**同一输出文件**，并在恢复播放收到新流数据的瞬间关闭独立连接、重放新序列头切回单连接共享模式。
 4. **崩溃安全周期落盘与双存储后端**：
    - `PeriodicFlushCountingStream` 在写入过程中按字节阈值与时间间隔自动高频 `flush()`，并提供每秒更新的 `RecordingState.Recording(bytesWritten, durationSec)` 实时进度流。
+   - 保存时，HLS 时长按实际提交的完整媒体段或 PART 累加，缺少时长数据时回退到录制耗时。保留原媒体时间戳，跨断档的播放器显示时长可能不同。文件保存成功后通过回调提交给 `RecordingIndexWriter`，手动停止和自然结束按同一会话 ID 去重。
    - **主存储（Android 10–17 免权限系统相册可见）**：通过 `MediaStore.Video.Media` 写入 `Movies/PureStream/`，录制期间标记 `IS_PENDING = 1`，停止时更新实际文件大小与时长并置 `IS_PENDING = 0`。
    - **自动降级兜底**：在无 `MediaStore` 提供程序或沙盒受限设备上，自动回退至应用专属外部目录 `getExternalFilesDir(Environment.DIRECTORY_MOVIES)/PureStream` 并执行底层 `FileDescriptor.sync()` 强制刷盘。
 

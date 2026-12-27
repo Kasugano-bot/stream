@@ -39,11 +39,13 @@ import sun.misc.Unsafe
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Request
 import org.junit.Assert.assertEquals
@@ -679,6 +681,7 @@ class StreamPlayerControllerTest {
             val retry = CompletableDeferred<StreamRenewResult>()
             var requests = 0
             var cancelled = false
+            var oldReturned = false
             try {
                 controller.setAutoRefreshOnStall(false)
                 controller.playStream(initial, onRenewStreamResult = {
@@ -687,8 +690,8 @@ class StreamPlayerControllerTest {
                             proactive.await()
                         } catch (_: CancellationException) {
                             cancelled = true
-                            // An extractor may already have its result when cancellation arrives.
-                            StreamRenewResult.Unavailable(LiveStatus.OFFLINE)
+                            // Simulate a provider whose reply races cancellation in either order.
+                            withContext(NonCancellable) { proactive.await() }.also { oldReturned = true }
                         }
                     } else retry.await()
                 })
@@ -707,19 +710,25 @@ class StreamPlayerControllerTest {
                 runCurrent()
                 assertEquals(2, requests)
                 assertTrue(cancelled)
+                assertFalse(oldReturned)
                 if (oldFirst) {
                     proactive.complete(StreamRenewResult.Success(initial))
                     runCurrent()
+                    assertTrue(oldReturned)
                     assertEquals(1, player.prepareCount)
                 }
                 retry.complete(StreamRenewResult.Success(renewed))
                 runCurrent()
+                assertEquals(renewed, controller.currentStream.value)
+                assertEquals(oldFirst, oldReturned)
                 if (!oldFirst) proactive.complete(StreamRenewResult.Unavailable(LiveStatus.OFFLINE))
                 runCurrent()
+                assertTrue(oldReturned)
                 assertEquals(renewed, controller.currentStream.value)
                 assertNull(controller.playerError.value)
                 assertEquals(2, player.prepareCount)
             } finally {
+                proactive.cancel()
                 controller.release()
             }
         }
