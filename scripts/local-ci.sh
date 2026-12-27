@@ -2,7 +2,7 @@
 # ==============================================================================
 # PureStream 本机 CI 验证与本机 Release 编译/发布脚本
 #
-# 所有单元测试（含三大平台实网探测）、R8 Release 编译签名与产物打包均在本机执行，
+# 所有单元测试（含国内五平台实网探测）、R8 Release 编译签名与产物打包均在本机执行，
 # 不依赖、不触发任何 GitHub Actions 云端 CI。
 #
 # 用法：
@@ -67,20 +67,22 @@ read_default_version_name() {
   sed -n 's/.*versionName *= *.*?: *"\([^"]*\)".*/\1/p' "$PROJECT_ROOT/app/build.gradle.kts" | head -n 1
 }
 
-has_formal_release_keystore() {
-  if [[ -n "${KEYSTORE_PATH:-}" && -f "${KEYSTORE_PATH}" ]]; then
-    return 0
+configured_keystore_path() {
+  if [[ -n "${KEYSTORE_PATH:-}" ]]; then
+    printf '%s' "$KEYSTORE_PATH"
+    return
   fi
   if [[ -f "$PROJECT_ROOT/keystore.properties" ]]; then
-    local sf
-    sf="$(grep -E '^storeFile=' "$PROJECT_ROOT/keystore.properties" | head -n 1 | cut -d'=' -f2- | tr -d '\r' || true)"
-    if [[ -n "$sf" ]]; then
-      if [[ "$sf" = /* && -f "$sf" ]] || [[ -f "$PROJECT_ROOT/$sf" ]]; then
-        return 0
-      fi
-    fi
+    awk '/^[[:space:]]*storeFile[[:space:]]*[:=]/ {
+      sub(/^[[:space:]]*storeFile[[:space:]]*[:=][[:space:]]*/, "")
+      sub(/\r$/, "")
+      path=$0
+    } END { printf "%s", path }' "$PROJECT_ROOT/keystore.properties"
   fi
-  return 1
+}
+
+has_formal_release_keystore() {
+  [[ "$FORMAL_SIGNING" == true ]]
 }
 
 extract_changelog_notes() {
@@ -90,7 +92,7 @@ extract_changelog_notes() {
     return 1
   fi
   awk -v ver="$ver" '
-    $0 ~ "^## \\[" ver "\\]" { found=1; next }
+    index($0, "## [" ver "]") == 1 { found=1; next }
     found && $0 ~ "^## \\[" { exit }
     found { print }
   ' "$changelog" | sed -e '/^---[[:space:]]*$/d'
@@ -147,7 +149,7 @@ verify_staged_sha256() {
   fi
 }
 
-verify_and_stage_apk() {
+verify_and_stage_apk() (
   local version_tag="$1"
   local stage_dir="${2:-}"
   local build_dir="${3:-$PROJECT_ROOT/app/build}"
@@ -156,16 +158,26 @@ verify_and_stage_apk() {
     echo "错误：未在 ${release_apk_dir} 下找到编译产物目录" >&2
     exit 1
   fi
-  local raw_apk
-  raw_apk="$(find "$release_apk_dir" -maxdepth 2 -name "*.apk" ! -name "*unsigned*" | sort | head -n 1)"
-  if [[ -z "$raw_apk" || ! -f "$raw_apk" ]]; then
+  local raw_apk="" candidate_apk
+  while IFS= read -r -d '' candidate_apk; do
+    if [[ -n "$raw_apk" ]]; then
+      echo "错误：Release 目录存在多个 APK，无法确认唯一发布产物" >&2
+      exit 1
+    fi
+    raw_apk="$candidate_apk"
+  done < <(find "$release_apk_dir" -maxdepth 2 -type f -name "*.apk" ! -name "*unsigned*" -print0)
+  if [[ -z "$raw_apk" ]]; then
     echo "错误：未在 ${release_apk_dir} 下找到编译产物 APK" >&2
     exit 1
   fi
 
   local out_name="PureStream-${version_tag}-universal-release.apk"
-  local target_dir="${stage_dir:-$PROJECT_ROOT/dist}"
-  mkdir -p "$target_dir"
+  local destination="${stage_dir:-$PROJECT_ROOT/dist}"
+  mkdir -p "$destination"
+  # Validate a private copy before replacing a previously good dist package.
+  local target_dir
+  target_dir="$(mktemp -d "$destination/.verify.XXXXXXXX")"
+  trap 'rm -rf -- "$target_dir"' EXIT
   local out_apk="${target_dir}/${out_name}"
   local out_sha="${target_dir}/${out_name}.sha256"
   cp -f "$raw_apk" "$out_apk"
@@ -188,8 +200,14 @@ verify_and_stage_apk() {
   local tools_version tools_dir signature_report
   tools_version="$(sed -n 's/.*buildToolsVersion = "\([^"]*\)".*/\1/p' "$PROJECT_ROOT/app/build.gradle.kts" | head -n 1)"
   tools_dir="${ANDROID_SDK_ROOT}/build-tools/${tools_version}"
-  if [[ ! -x "$tools_dir/apksigner" || ! -x "$tools_dir/zipalign" ]]; then
-    echo "错误：缺少 Android Build Tools ${tools_version} 的 apksigner 或 zipalign" >&2
+  if [[ ! -x "$tools_dir/apksigner" || ! -x "$tools_dir/zipalign" || ! -x "$tools_dir/aapt" ]]; then
+    echo "错误：缺少 Android Build Tools ${tools_version} 的 aapt、apksigner 或 zipalign" >&2
+    exit 1
+  fi
+  local package_row
+  package_row="$("$tools_dir/aapt" dump badging "$out_apk" | sed -n '1p')"
+  if [[ "$package_row" != "package: name='io.github.kasuganobot.stream' versionCode='${EXPECTED_VERSION_CODE}' versionName='${version_tag#v}'"* ]]; then
+    echo "错误：APK 包名、版本号或版本码与本次构建不一致" >&2
     exit 1
   fi
   "$tools_dir/zipalign" -c -P 16 -v 4 "$out_apk" | tail -n 1
@@ -206,6 +224,12 @@ verify_and_stage_apk() {
     echo "警告：未检测到正式 keystore.properties / KEYSTORE_PATH，当前产物使用了本机 Debug 签名回退！" >&2
   fi
 
+  verify_staged_sha256 "本机校验" "$out_apk" "$out_sha"
+  mv -f "$out_apk" "$destination/$out_name"
+  mv -f "$out_sha" "$destination/$out_name.sha256"
+  out_apk="$destination/$out_name"
+  out_sha="$destination/$out_name.sha256"
+
   # 当使用私有发布暂存目录时，先同步一份副本至 dist/ 供本地查阅，再将暂存产物设为只读（上传绝不回读 dist/）
   if [[ -n "$stage_dir" ]]; then
     mkdir -p "$PROJECT_ROOT/dist"
@@ -218,7 +242,7 @@ verify_and_stage_apk() {
   echo "产物已就绪："
   ls -lh "$out_apk" "$out_sha"
   cat "$out_sha"
-}
+)
 
 usage() {
   sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
@@ -4347,23 +4371,27 @@ prune_merged_branches() {
       echo "  [跳过] 本地分支 '$br' 当前挂载于活跃 worktree"
       continue
     fi
-    git branch -d "$br"
+    git branch -d -- "$br"
     deleted_local=$((deleted_local + 1))
   done < <(git for-each-ref --format='%(refname:short)' --merged=main refs/heads/)
 
   local deleted_remote=0
   if [[ "$local_only" != "true" ]] && git remote get-url origin >/dev/null 2>&1; then
     git fetch --prune origin
-    local remote_to_delete=()
-    while IFS= read -r rbr; do
-      [[ -z "$rbr" || "$rbr" == "origin" || "$rbr" == "origin/main" || "$rbr" == "origin/HEAD" ]] && continue
-      local short_name="${rbr#origin/}"
+    local remote_to_delete=() leases=()
+    local expected_oid short_name
+    while IFS=' ' read -r expected_oid short_name; do
       [[ -z "$short_name" || "$short_name" == "main" || "$short_name" == "HEAD" ]] && continue
-      remote_to_delete+=("$short_name")
-    done < <(git for-each-ref --format='%(refname:short)' --merged=origin/main refs/remotes/origin/)
+      if printf "%s\n" "$active_wt_branches" | grep -Fxq -- "$short_name"; then
+        continue
+      fi
+      # Delete only the exact merged revision. A branch advanced since fetch must survive.
+      leases+=("--force-with-lease=refs/heads/${short_name}:${expected_oid}")
+      remote_to_delete+=(":refs/heads/${short_name}")
+    done < <(git for-each-ref --format='%(objectname) %(refname:strip=3)' --merged=refs/remotes/origin/main refs/remotes/origin/)
 
     if [[ ${#remote_to_delete[@]} -gt 0 ]]; then
-      git push origin --delete "${remote_to_delete[@]}"
+      git push "${leases[@]}" origin "${remote_to_delete[@]}"
       git fetch --prune origin
       deleted_remote=${#remote_to_delete[@]}
     fi
@@ -4413,6 +4441,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --version-code)
       VERSION_CODE_ARG="${2:-}"
+      if [[ ! "$VERSION_CODE_ARG" =~ ^[1-9][0-9]{0,9}$ ]] || (( VERSION_CODE_ARG > 2100000000 )); then
+        echo "错误：--version-code 必须是 1 到 2100000000 的整数" >&2
+        exit 1
+      fi
       shift 2
       ;;
     --notes-file)
@@ -4443,9 +4475,28 @@ else
 fi
 TAG_NAME="v${RAW_VER}"
 
+if [[ ! "$RAW_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+  echo "错误：版本号应为 vX.Y.Z 或带预发布标识的版本" >&2
+  exit 1
+fi
+FORMAL_SIGNING=false
 GRADLE_VER_ARGS=("-PappVersionName=${RAW_VER}")
-if [[ -n "$VERSION_CODE_ARG" ]]; then
-  GRADLE_VER_ARGS+=("-PappVersionCode=${VERSION_CODE_ARG}")
+if [[ "$CMD" == "build" || "$CMD" == "ci" || "$CMD" == "release" ]]; then
+  EXPECTED_VERSION_CODE="${VERSION_CODE_ARG:-$(sed -n 's/^[[:space:]]*versionCode *= *.*?: *\([0-9][0-9]*\) *$/\1/p' "$PROJECT_ROOT/app/build.gradle.kts")}"
+  if [[ ! "$EXPECTED_VERSION_CODE" =~ ^[1-9][0-9]{0,9}$ ]] || (( EXPECTED_VERSION_CODE > 2100000000 )); then
+    echo "错误：无法确认构建使用的版本码" >&2
+    exit 1
+  fi
+  GRADLE_VER_ARGS+=("-PappVersionCode=${EXPECTED_VERSION_CODE}")
+  STORE_PATH="$(configured_keystore_path)"
+  if [[ -n "$STORE_PATH" ]]; then
+    if [[ ! -f "$STORE_PATH" && ( "$STORE_PATH" == /* || ! -f "$PROJECT_ROOT/app/$STORE_PATH" ) ]]; then
+      echo "错误：指定的签名文件不存在，已停止构建" >&2
+      exit 1
+    fi
+    FORMAL_SIGNING=true
+    GRADLE_VER_ARGS+=("-PpureStreamRequireReleaseSigning=true")
+  fi
 fi
 
 echo "==> 本机环境: JAVA_HOME=${JAVA_HOME:-system} | ANDROID_HOME=${ANDROID_HOME:-unset} | 目标版本=${TAG_NAME}"

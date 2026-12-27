@@ -98,6 +98,7 @@ class LocalCiScriptTest {
                 android {
                     buildToolsVersion = "test-tools"
                     defaultConfig {
+                        versionCode = requestedVersionCode ?: 100
                         versionName = (project.findProperty("appVersionName") as? String) ?: "1.0.0"
                     }
                 }
@@ -138,6 +139,22 @@ class LocalCiScriptTest {
         }
         assertTrue(gradlewStub.canExecute())
 
+        // Stub package metadata using the version arguments captured at assembly time.
+        File(toolsDir, "aapt").apply {
+            writeText(
+                """
+                #!/usr/bin/env bash
+                set -eu
+                args="${'$'}(tail -1 "${gradlewLog.absolutePath}")"
+                version="${'$'}{args#*-PappVersionName=}"
+                version="${'$'}{version%% *}"
+                code="${'$'}{args#*-PappVersionCode=}"
+                code="${'$'}{code%% *}"
+                echo "package: name='io.github.kasuganobot.stream' versionCode='${'$'}{STUB_APK_VERSION_CODE:-${'$'}code}' versionName='${'$'}version'"
+                """.trimIndent()
+            )
+            setExecutable(true)
+        }
         // Stub zipalign & apksigner inside fake Android SDK build-tools
         File(toolsDir, "zipalign").apply {
             writeText(
@@ -1205,6 +1222,81 @@ class LocalCiScriptTest {
             ghLog = ghLog,
             commitA = commitA
         )
+    }
+
+    @Test
+    fun qualifiedReleaseInputsAndMetadataAreCheckedBeforeReplacingAGoodApk() {
+        val env = createIsolatedRepo()
+        val sdk = env.fakeAndroidSdkDir.absolutePath
+        fun build(vararg args: String, extra: Map<String, String> = emptyMap()) = runExec(
+            env.repoDir, listOf("bash", "./scripts/local-ci.sh", "build") + args,
+            mapOf("ANDROID_HOME" to sdk, "ANDROID_SDK_ROOT" to sdk, "KEYSTORE_PATH" to "") + extra
+        )
+        for (code in listOf("", "0", "-3", "2147483647", "123oops", "1.4.8")) {
+            assertTrue(build("v1.0.0", "--version-code", code).exitCode != 0)
+        }
+        assertTrue(build("v1.2").exitCode != 0)
+        assertFalse(env.gradlewLog.exists())
+
+        File(env.repoDir, "app/local.jks").writeText("placeholder")
+        File(env.repoDir, "keystore.properties").writeText("storeFile=local.jks\n")
+        assertTrue(build("v1.0.0", extra = mapOf("KEYSTORE_PATH" to "missing.jks")).exitCode != 0)
+        assertFalse(env.gradlewLog.exists())
+        val success = build("v1.0.0", "--version-code", "155")
+        assertEquals(success.output, 0, success.exitCode)
+        assertTrue(env.gradlewLog.readText().contains("-PpureStreamRequireReleaseSigning=true"))
+        assertTrue(env.gradlewLog.readText().contains("-PappVersionCode=155"))
+
+        val apk = File(env.repoDir, "dist/PureStream-v1.0.0-universal-release.apk")
+        val sha = File(apk.absolutePath + ".sha256")
+        apk.writeText("previous apk")
+        sha.writeText("previous hash")
+        val mismatch = build("v1.0.0", extra = mapOf("STUB_APK_VERSION_CODE" to "99"))
+        assertTrue(mismatch.output, mismatch.exitCode != 0 && mismatch.output.contains("版本码"))
+        assertEquals("previous apk", apk.readText())
+        assertEquals("previous hash", sha.readText())
+        File(env.repoDir, "app/build/outputs/apk/release/old.apk").writeText("stale file")
+        val ambiguous = build("v1.0.0")
+        assertTrue(ambiguous.output, ambiguous.exitCode != 0 && ambiguous.output.contains("多个 APK"))
+        assertEquals("previous apk", apk.readText())
+        assertEquals("previous hash", sha.readText())
+        assertFalse(apk.parentFile!!.listFiles().orEmpty().any { it.name.startsWith(".verify.") })
+    }
+
+    @Test
+    fun pruningOnlyRemovesMergedRemoteBranchesAndPreservesAConcurrentUpdate() {
+        val env = createIsolatedRepo()
+        git(env.repoDir, "push", "origin", "HEAD:refs/heads/merged")
+        fun prune() = runExec(
+            env.repoDir, listOf("bash", "./scripts/local-ci.sh", "prune-branches"),
+            mapOf("PATH" to "${env.binDir}:${System.getenv("PATH")}")
+        )
+        val first = prune()
+        assertEquals(first.output, 0, first.exitCode)
+        assertEquals("", git(env.bareOriginDir, "branch", "--list", "merged"))
+
+        git(env.repoDir, "push", "origin", "HEAD:refs/heads/raced")
+        val next = git(env.repoDir, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "New work")
+        git(env.repoDir, "push", "origin", "$next:refs/heads/unmerged")
+        // Simulate a second contributor advancing the target between fetch and push.
+        val gitPath = runExec(env.repoDir, listOf("sh", "-c", "command -v git")).output.trim()
+        File(env.binDir, "git").apply {
+            writeText(
+                """
+                #!/bin/sh
+                set -eu
+                if [ "${'$'}1" = push ]; then
+                  '$gitPath' -C '${env.bareOriginDir}' update-ref refs/heads/raced $next
+                fi
+                exec '$gitPath' "${'$'}@"
+                """.trimIndent()
+            )
+            setExecutable(true)
+        }
+        val raced = prune()
+        assertTrue(raced.output, raced.exitCode != 0)
+        assertEquals(next, git(env.bareOriginDir, "rev-parse", "refs/heads/raced"))
+        assertEquals(next, git(env.bareOriginDir, "rev-parse", "refs/heads/unmerged"))
     }
 
     private fun runLocalCiRelease(

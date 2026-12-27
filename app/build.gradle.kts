@@ -18,6 +18,23 @@ val keystoreProps = Properties().apply {
     }
 }
 
+val formalSigningRequired = providers.gradleProperty("pureStreamRequireReleaseSigning").orNull == "true"
+val releaseStorePath = System.getenv("KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+    ?: keystoreProps.getProperty("storeFile")
+val releaseStoreFile = releaseStorePath?.takeIf { it.isNotBlank() }?.let { path ->
+    // Both local-ci and Gradle prefer the repository root and support the original app-relative form.
+    val rootFile = rootProject.file(path)
+    val appFile = file(path)
+    check(!rootFile.isFile || !appFile.isFile || rootFile.canonicalFile == appFile.canonicalFile) {
+        "签名文件路径同时指向两个不同文件，请使用绝对路径"
+    }
+    rootFile.takeIf { it.isFile } ?: appFile.takeIf { it.isFile }
+}
+check(!formalSigningRequired || releaseStoreFile != null) { "正式签名文件不可用，已停止构建" }
+val requestedVersionCode = providers.gradleProperty("appVersionCode").orNull?.let {
+    requireNotNull(it.toIntOrNull()?.takeIf { n -> n in 1..2_100_000_000 }) { "appVersionCode 无效" }
+}
+
 android {
     namespace = "io.github.kasuganobot.stream"
     compileSdk {
@@ -33,8 +50,8 @@ android {
         applicationId = "io.github.kasuganobot.stream"
         minSdk = 28
         targetSdk = 37
-        versionCode = (project.findProperty("appVersionCode") as? String)?.toIntOrNull() ?: 147
-        versionName = (project.findProperty("appVersionName") as? String) ?: "1.4.7"
+        versionCode = requestedVersionCode ?: 148
+        versionName = (project.findProperty("appVersionName") as? String) ?: "1.4.8"
 
         buildConfigField("String", "GITHUB_OWNER", "\"Kasugano-bot\"")
         buildConfigField("String", "GITHUB_REPO", "\"stream\"")
@@ -46,10 +63,8 @@ android {
 
     signingConfigs {
         create("release") {
-            val storePath = System.getenv("KEYSTORE_PATH")
-                ?: keystoreProps.getProperty("storeFile")
-            if (!storePath.isNullOrBlank() && file(storePath).exists()) {
-                storeFile = file(storePath)
+            if (releaseStoreFile != null) {
+                storeFile = releaseStoreFile
                 storePassword = System.getenv("KEYSTORE_PASSWORD")
                     ?: keystoreProps.getProperty("storePassword")
                 keyAlias = System.getenv("KEY_ALIAS")
