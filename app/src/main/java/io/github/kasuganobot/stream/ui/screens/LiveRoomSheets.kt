@@ -62,6 +62,7 @@ import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.github.kasuganobot.stream.core.model.PlaybackSleepTimer
 import io.github.kasuganobot.stream.core.model.DanmakuConfig
 import io.github.kasuganobot.stream.core.model.DanmakuFilters
 import io.github.kasuganobot.stream.core.model.DecodeMode
@@ -78,6 +79,10 @@ import io.github.kasuganobot.stream.ui.snapshotMapped
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 
@@ -823,6 +828,7 @@ private fun DanmakuSliderRow(
 @Composable
 fun PlayerMoreSheet(
     liveState: LiveRoomUiState,
+    timerState: StateFlow<PlaybackSleepTimer?>,
     backgroundPlay: Boolean,
     onSetBackgroundPlay: (Boolean) -> Unit,
     onSetListenOnly: (Boolean) -> Unit,
@@ -975,7 +981,8 @@ fun PlayerMoreSheet(
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
             }
 
-            // 3. 定时关闭 (Sleep Timer)
+            // Only this sheet needs the timer, and only the label updates every second.
+            val timer by timerState.collectAsStateWithLifecycle()
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -998,14 +1005,7 @@ fun PlayerMoreSheet(
                             fontWeight = FontWeight.SemiBold
                         )
                     }
-                    liveState.sleepTimerRemainingSec?.takeIf { it > 0L }?.let { rem ->
-                        Text(
-                            text = "剩余 ${UiFormatters.formatDurationClock(rem)}",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
+                    timer?.let { SleepTimerCountdown(it) }
                 }
 
                 val timerOptions = listOf(
@@ -1015,18 +1015,12 @@ fun PlayerMoreSheet(
                     "60 分钟" to 60,
                     "90 分钟" to 90
                 )
-                val activeMin = liveState.sleepTimerRemainingSec?.takeIf { it > 0L }?.let { ((it + 59) / 60).toInt() }
-
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     timerOptions.forEach { (label, mins) ->
-                        val selected = if (mins == null) {
-                            activeMin == null
-                        } else {
-                            activeMin != null && abs(activeMin - mins) <= 3
-                        }
+                        val selected = timer?.minutes == mins
                         ExpressiveMorphChip(
                             selected = selected,
                             label = label,
@@ -1037,4 +1031,28 @@ fun PlayerMoreSheet(
             }
         }
     }
+}
+
+@Composable
+private fun SleepTimerCountdown(timer: PlaybackSleepTimer) {
+    val countdown = remember(timer) {
+        flow {
+            while (true) {
+                val now = android.os.SystemClock.elapsedRealtime()
+                val seconds = timer.remainingSeconds(now)
+                emit(seconds)
+                if (seconds == 0L) break
+                delay(timer.deadlineMs - now - (seconds - 1L) * 1_000L)
+            }
+        }
+    }
+    val remaining by countdown.collectAsStateWithLifecycle(
+        initialValue = timer.remainingSeconds(android.os.SystemClock.elapsedRealtime())
+    )
+    Text(
+        text = "剩余 ${UiFormatters.formatDurationClock(remaining)}",
+        style = MaterialTheme.typography.labelLarge,
+        color = MaterialTheme.colorScheme.primary,
+        fontWeight = FontWeight.Bold
+    )
 }

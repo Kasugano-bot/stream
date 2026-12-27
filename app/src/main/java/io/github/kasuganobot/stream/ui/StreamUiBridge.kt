@@ -7,6 +7,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
 import androidx.compose.ui.Modifier
 import io.github.kasuganobot.stream.BuildConfig
+import io.github.kasuganobot.stream.core.model.PlaybackSleepTimer
 import io.github.kasuganobot.stream.core.model.AppPreferences
 import io.github.kasuganobot.stream.core.model.BackupPreview
 import io.github.kasuganobot.stream.core.model.DanmakuConfig
@@ -134,7 +135,7 @@ data class LiveRoomUiState(
     val activeVideoDecoderName: String = "",
     val isSoftwareDecodingActive: Boolean = false,
     val aspectMode: VideoAspectMode = VideoAspectMode.CONTAIN,
-    val sleepTimerRemainingSec: Long? = null,
+    /** Session transitions only. Read live counters from [StreamUiBridge.recordingProgress]. */
     val recordingState: RecordingState = RecordingState.Idle,
     val danmakuConnected: Boolean = false,
     val livePopularity: Long = 0L,
@@ -151,6 +152,14 @@ data class LiveRoomUiState(
     val hasPlayer: Boolean = false,
     val openingNetworkWait: OpeningNetworkWait? = null
 ) {
+    internal fun withRecordingTransition(next: RecordingState): LiveRoomUiState {
+        val current = recordingState
+        if (current is RecordingState.Recording && next is RecordingState.Recording &&
+            current.startedAtMs == next.startedAtMs && current.fileName == next.fileName
+        ) return this
+        return if (current == next) this else copy(recordingState = next)
+    }
+
     val displayedLine: StreamLine?
         get() = stream?.let { activePlaybackLine ?: it.currentLine }
 
@@ -291,6 +300,8 @@ interface StreamUiBridge {
 
     // --- Live Room Player, Danmaku & Recording Slot ---
     val liveRoomState: StateFlow<LiveRoomUiState>
+    val recordingProgress: StateFlow<RecordingState>
+    val sleepTimer: StateFlow<PlaybackSleepTimer?>
 
     /**
      * Coalesced, 200-capacity live chat history stream decoupled from [liveRoomState]

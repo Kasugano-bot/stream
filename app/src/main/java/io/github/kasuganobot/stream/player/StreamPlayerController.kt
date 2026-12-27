@@ -44,6 +44,7 @@ import androidx.media3.exoplayer.video.VideoFrameMetadataListener
 import androidx.media3.extractor.ExtractorsFactory
 import androidx.media3.extractor.flv.FlvExtractor
 import io.github.kasuganobot.stream.core.log.AppLog
+import io.github.kasuganobot.stream.core.model.PlaybackSleepTimer
 import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.LiveStatus
@@ -239,8 +240,8 @@ class StreamPlayerController internal constructor(
     private val _aspectMode = MutableStateFlow(VideoAspectMode.CONTAIN)
     val aspectMode: StateFlow<VideoAspectMode> = _aspectMode.asStateFlow()
 
-    private val _sleepTimerRemainingSec = MutableStateFlow<Long?>(null)
-    val sleepTimerRemainingSec: StateFlow<Long?> = _sleepTimerRemainingSec.asStateFlow()
+    private val _sleepTimer = MutableStateFlow<PlaybackSleepTimer?>(null)
+    val sleepTimer: StateFlow<PlaybackSleepTimer?> = _sleepTimer.asStateFlow()
     /** Runs on the controller's main dispatcher after a natural expiry, even if already paused. */
     internal var onSleepTimerExpired: (() -> Unit)? = null
     internal var onMediaPlaybackRequest: ((Boolean) -> Unit)? = null
@@ -855,6 +856,8 @@ class StreamPlayerController internal constructor(
         _isHostInForeground.value = true
         if (released) return
         if (wasBackgrounded) {
+            // Android's delayed callbacks can be deferred by deep sleep.
+            _sleepTimer.value?.let { scheduleSleepTimer(it) }
             lastVideoFrameAtMs = clockMs()
             if (!listening) {
                 // The one-shot background timer shares the frame watchdog's job slot.
@@ -1749,33 +1752,33 @@ class StreamPlayerController internal constructor(
      * without terminating the app or releasing user context.
      */
     fun setSleepTimer(minutes: Int) {
+        if (released) return
+        val timer = if (minutes > 0) PlaybackSleepTimer(minutes, clockMs() + minutes * 60_000L) else null
+        _sleepTimer.value = timer
+        scheduleSleepTimer(_sleepTimer.value)
+    }
+
+    private fun scheduleSleepTimer(timer: PlaybackSleepTimer?) {
         sleepTimerJob?.cancel()
         sleepTimerJob = null
-        if (minutes <= 0) {
-            _sleepTimerRemainingSec.value = null
+        if (timer == null) return
+        val remaining = timer.deadlineMs - clockMs()
+        if (remaining <= 0L) {
+            expireSleepTimer(timer)
             return
         }
-
-        val totalSeconds = minutes * 60L
-        _sleepTimerRemainingSec.value = totalSeconds
-        val endAtMs = clockMs() + totalSeconds * 1_000L
-
         sleepTimerJob = controllerScope.launch {
-            while (isActive) {
-                delay(1_000L)
-                val remainingMs = endAtMs - clockMs()
-                val remainingSec = ((remainingMs + 999L) / 1_000L).coerceAtLeast(0L)
-                if (remainingSec <= 0L) {
-                    sleepTimerJob = null
-                    _sleepTimerRemainingSec.value = null
-                    pause()
-                    onSleepTimerExpired?.invoke()
-                    break
-                } else {
-                    _sleepTimerRemainingSec.value = remainingSec
-                }
-            }
+            delay(remaining)
+            expireSleepTimer(timer)
         }
+    }
+
+    private fun expireSleepTimer(timer: PlaybackSleepTimer) {
+        if (released || _sleepTimer.value !== timer) return
+        sleepTimerJob = null
+        _sleepTimer.value = null
+        pause()
+        onSleepTimerExpired?.invoke()
     }
 
     fun cancelSleepTimer() = setSleepTimer(0)
@@ -1887,6 +1890,7 @@ class StreamPlayerController internal constructor(
         lastBufferingStateAtMs = -1L
         sleepTimerJob?.cancel()
         sleepTimerJob = null
+        _sleepTimer.value = null
         onSleepTimerExpired = null
         onMediaPlaybackRequest = null
         cancelStallWatchdogJobs()

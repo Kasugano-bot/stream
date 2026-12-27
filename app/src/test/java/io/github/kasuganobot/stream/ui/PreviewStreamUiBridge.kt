@@ -9,6 +9,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import io.github.kasuganobot.stream.core.model.PlaybackSleepTimer
 import io.github.kasuganobot.stream.core.model.AppPreferences
 import io.github.kasuganobot.stream.core.model.BackupPreview
 import io.github.kasuganobot.stream.core.model.DanmakuConfig
@@ -59,6 +60,8 @@ class PreviewStreamUiBridge(
     override val searchHistory = MutableStateFlow<List<String>>(emptyList())
     override val recordings = MutableStateFlow<List<RecordedVideoItem>>(emptyList())
     override val liveRoomState = MutableStateFlow(LiveRoomUiState())
+    override val recordingProgress = MutableStateFlow<RecordingState>(RecordingState.Idle)
+    override val sleepTimer = MutableStateFlow<PlaybackSleepTimer?>(null)
     override val liveChatMessages = MutableStateFlow<List<DanmakuMessage>>(emptyList())
     override val streamTelemetry = MutableStateFlow(LiveStreamTelemetryUi())
     override val updateState = MutableStateFlow<UiUpdateState>(UiUpdateState.Idle)
@@ -252,9 +255,9 @@ class PreviewStreamUiBridge(
     }
 
     override fun setSleepTimer(minutes: Int?) {
-        liveRoomState.value = liveRoomState.value.copy(
-            sleepTimerRemainingSec = minutes?.takeIf { it > 0 }?.let { it * 60L }
-        )
+        sleepTimer.value = minutes?.takeIf { it > 0 }?.let {
+            PlaybackSleepTimer(it, System.nanoTime() / 1_000_000L + it * 60_000L)
+        }
     }
 
     override fun toggleRecording() {
@@ -271,6 +274,7 @@ class PreviewStreamUiBridge(
                 )
             }
         )
+        recordingProgress.value = liveRoomState.value.recordingState
     }
 
     override fun enterPictureInPicture() {}

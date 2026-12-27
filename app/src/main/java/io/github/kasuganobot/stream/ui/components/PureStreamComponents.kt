@@ -5,13 +5,8 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -482,23 +477,6 @@ fun LiveStatusBadge(
     modifier: Modifier = Modifier,
     isPinned: Boolean = false
 ) {
-    // Allocate infinite animation ONLY for active LIVE badges, and read its animated alpha
-    // strictly inside GraphicsLayer (Draw phase) so feed grids and live rooms incur 0 idle recompositions.
-    val pulseAlphaState = if (status == LiveStatus.LIVE) {
-        val pulseTransition = rememberInfiniteTransition(label = "liveDotPulse")
-        pulseTransition.animateFloat(
-            initialValue = 1f,
-            targetValue = 0.35f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(900),
-                repeatMode = RepeatMode.Reverse
-            ),
-            label = "liveDotAlpha"
-        )
-    } else {
-        null
-    }
-
     Row(
         modifier = modifier,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -551,9 +529,6 @@ fun LiveStatusBadge(
                 Box(
                     modifier = Modifier
                         .size(6.dp)
-                        .graphicsLayer {
-                            alpha = pulseAlphaState?.value ?: 1f
-                        }
                         .clip(CircleShape)
                         .background(dotColor)
                 )

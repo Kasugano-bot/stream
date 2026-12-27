@@ -11,10 +11,6 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.AnimatedVisibilityScope
 import androidx.compose.animation.EnterExitState
 import androidx.compose.animation.ExperimentalAnimationApi
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -118,7 +114,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -879,6 +875,7 @@ fun LiveRoomScreen(
         ActivePlayerSheet.MORE -> {
             PlayerMoreSheet(
                 liveState = liveState,
+                timerState = bridge.sleepTimer,
                 backgroundPlay = preferences.backgroundPlay,
                 onSetBackgroundPlay = { value -> bridge.updatePreferences { it.copy(backgroundPlay = value) } },
                 onSetListenOnly = { enabled ->
@@ -1548,6 +1545,7 @@ private fun PlayerViewportWithGesturesAndChrome(
         val recState = liveState.recordingState
         if ((!controlsVisible || isTouchLocked) && recState is RecordingState.Recording) {
             RecordingStatusPill(
+                bridge = bridge,
                 recordingState = recState,
                 onClick = {
                     controlsVisible = true
@@ -1743,8 +1741,8 @@ private fun PlayerViewportWithGesturesAndChrome(
                     }
 
                     if (liveState.stream?.currentQuality?.isAudioOnly != true) {
-                        // Live Recording Button (● 录像 -> pulsing ● 01:24 · 18.4 MB)
                         RecordingStatusPill(
+                            bridge = bridge,
                             recordingState = liveState.recordingState,
                             onClick = {
                                 interactionTick++
@@ -2096,20 +2094,12 @@ private fun ListenOnlyPanel(
 
 @Composable
 private fun RecordingStatusPill(
+    bridge: StreamUiBridge,
     recordingState: RecordingState,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val isRecording = recordingState is RecordingState.Recording
-    val dotAlpha = if (isRecording) {
-        rememberInfiniteTransition(label = "recPulse").animateFloat(
-            initialValue = 1f,
-            targetValue = 0.22f,
-            animationSpec = infiniteRepeatable(animation = tween(650), repeatMode = RepeatMode.Reverse),
-            label = "recDotAlpha"
-        )
-    } else null
-
     val redColor = Color(0xFFFF4D4F)
     Surface(
         shape = RoundedCornerShape(999.dp),
@@ -2131,12 +2121,14 @@ private fun RecordingStatusPill(
                 imageVector = if (isRecording) Icons.Filled.StopCircle else Icons.Filled.FiberManualRecord,
                 contentDescription = null,
                 tint = redColor,
-                modifier = Modifier
-                    .size(13.dp)
-                    .graphicsLayer { alpha = dotAlpha?.value ?: 1f }
+                modifier = Modifier.size(13.dp)
             )
             val text = if (recordingState is RecordingState.Recording) {
-                "${UiFormatters.formatDurationClock(recordingState.durationSec)} · ${UiFormatters.formatByteSize(recordingState.bytesWritten)}"
+                val latest by bridge.recordingProgress.collectAsStateWithLifecycle()
+                val progress = (latest as? RecordingState.Recording)?.takeIf {
+                    it.startedAtMs == recordingState.startedAtMs && it.fileName == recordingState.fileName
+                } ?: recordingState
+                "${UiFormatters.formatDurationClock(progress.durationSec)} · ${UiFormatters.formatByteSize(progress.bytesWritten)}"
             } else {
                 "录像"
             }
@@ -2301,7 +2293,7 @@ private fun BoundLiveChatPanel(
     selectedMessage?.let { message ->
         DanmakuFilterSheet(bridge, platform, message) { selectedMessage = null }
     }
-    val messages by bridge.liveChatMessages.collectAsState()
+    val messages by bridge.liveChatMessages.collectAsStateWithLifecycle()
     val currentMessages = rememberUpdatedState(messages)
 
     val listState = rememberLazyListState()

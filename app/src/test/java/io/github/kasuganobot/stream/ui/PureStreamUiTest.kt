@@ -86,6 +86,22 @@ import org.junit.Test
 
 class PureStreamUiTest {
     @Test
+    fun recordingCountersDoNotReplaceTheRoomButSessionChangesAndFailuresDo() {
+        val recording = RecordingState.Recording("a.flv", 123L, 0, 0)
+        val opened = LiveRoomUiState().withRecordingTransition(recording)
+        repeat(3_600) { second ->
+            val update = recording.copy(bytesWritten = second * 2_500_000L, durationSec = second.toLong())
+            assertTrue(opened === opened.withRecordingTransition(update))
+        }
+        val next = recording.copy(startedAtMs = 456)
+        val changed = opened.withRecordingTransition(next)
+        assertEquals(next, changed.recordingState)
+        assertEquals(RecordingState.Idle, changed.withRecordingTransition(RecordingState.Idle).recordingState)
+        val failure = RecordingState.Failed("存储空间不足")
+        assertEquals(failure, changed.withRecordingTransition(failure).recordingState)
+    }
+
+    @Test
     fun stopDuringNetworkWaitKeepsTheCorrectOneTapRestartPath() {
         val initial = LiveRoomUiState(
             room = LiveRoom(Platform.HUYA, "3", title = "Live", streamerName = "Test"),

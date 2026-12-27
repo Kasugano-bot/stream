@@ -350,6 +350,11 @@ data class RecordedVideoItem(
     val warning: String? = null
 )
 
+/** Session timer uses elapsed realtime. Only the visible settings label needs a ticking clock. */
+data class PlaybackSleepTimer(val minutes: Int, val deadlineMs: Long) {
+    fun remainingSeconds(nowMs: Long): Long = ((deadlineMs - nowMs).coerceAtLeast(0L) + 999L) / 1_000L
+}
+
 sealed interface RecordingState {
     data object Idle : RecordingState
     data class Recording(

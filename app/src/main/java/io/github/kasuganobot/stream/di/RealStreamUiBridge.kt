@@ -235,6 +235,9 @@ class RealStreamUiBridge(
     )
     override val liveRoomState: StateFlow<LiveRoomUiState> = _liveRoomState.asStateFlow()
 
+    override val recordingProgress = streamRecorder.state
+    override val sleepTimer = playerController.sleepTimer
+
     private val chatSequence = ChatSequence()
     private val chatGeneration = MutableStateFlow(0L)
     private val _liveChatMessages = MutableStateFlow<List<DanmakuMessage>>(emptyList())
@@ -533,11 +536,6 @@ class RealStreamUiBridge(
             }
         }
         appScope.launch {
-            playerController.sleepTimerRemainingSec.collect { rem ->
-                _liveRoomState.update { it.copy(sleepTimerRemainingSec = rem) }
-            }
-        }
-        appScope.launch {
             playerController.streamTelemetry.collect { sample ->
                 _streamTelemetry.value = LiveStreamTelemetryUi(
                     mediaBitrateBps = sample.mediaBitrateBps,
@@ -640,7 +638,7 @@ class RealStreamUiBridge(
                     ) {
                         state
                     } else {
-                        state.copy(recordingState = recState)
+                        state.withRecordingTransition(recState)
                     }
                 }
             }
@@ -1248,7 +1246,6 @@ class RealStreamUiBridge(
             isResolvingStream = initialRoom?.status != LiveStatus.OFFLINE,
             decodeMode = prefDecode,
             aspectMode = playerController.aspectMode.value,
-            sleepTimerRemainingSec = playerController.sleepTimerRemainingSec.value,
             isInPictureInPicture = preservePiP
         )
 

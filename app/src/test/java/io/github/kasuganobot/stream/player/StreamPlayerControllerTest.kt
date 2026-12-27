@@ -3243,6 +3243,43 @@ class StreamPlayerControllerTest {
     }
 
     @Test
+    fun sleepTimerUsesElapsedTimeAfterDeepSleepWithoutResumingOrFiringTwice() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+        var suspendedMs = 0L
+        val controller = StreamPlayerController(
+            ContextWrapper(null), dummyCallFactory, dispatcher, dispatcher,
+            exoPlayerFactory = { player.proxy },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime + suspendedMs }
+        )
+        var expired = 0
+        controller.onSleepTimerExpired = { expired++ }
+        try {
+            controller.playStream(sampleStream())
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            repeat(2) { controller.setSleepTimer(30) }
+            controller.setHostForegroundState(false)
+            runCurrent()
+            suspendedMs = 29 * 60_000L + 59_999L
+            controller.onHostForegrounded()
+            assertEquals(1L, controller.sleepTimer.value!!.remainingSeconds(suspendedMs))
+            assertTrue(controller.wantsActivePlayback.value)
+            controller.setHostForegroundState(false)
+            suspendedMs += 2
+            controller.onHostForegrounded()
+            assertNull(controller.sleepTimer.value)
+            assertFalse(controller.wantsActivePlayback.value)
+            assertEquals(1, expired)
+            advanceTimeBy(31 * 60_000L)
+            assertEquals(1, expired)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
     fun sleepTimerNotifiesOnlyOnExpiryEvenWhenAlreadyPausedInBackground() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
@@ -3254,7 +3291,7 @@ class StreamPlayerControllerTest {
         )
         var expirations = 0
         controller.onSleepTimerExpired = {
-            assertNull(controller.sleepTimerRemainingSec.value)
+            assertNull(controller.sleepTimer.value)
             assertFalse(controller.wantsActivePlayback.value)
             expirations++
         }
@@ -3263,9 +3300,14 @@ class StreamPlayerControllerTest {
             player.emitPlaybackState(Player.STATE_READY)
             player.emitIsPlaying(true)
             controller.setSleepTimer(1)
+            val timer = checkNotNull(controller.sleepTimer.value)
+            assertEquals(1, timer.minutes)
+            assertEquals(60L, timer.remainingSeconds(testScheduler.currentTime))
             controller.setHostForegroundState(false)
             controller.pause()
             advanceTimeBy(30_000L)
+            assertSame(timer, controller.sleepTimer.value)
+            assertEquals(30L, timer.remainingSeconds(testScheduler.currentTime))
             controller.setSleepTimer(1)
             advanceTimeBy(59_999L)
             assertEquals(0, expirations)
