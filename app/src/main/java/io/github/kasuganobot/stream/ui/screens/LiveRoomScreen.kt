@@ -1288,17 +1288,13 @@ private fun PlayerViewportWithGesturesAndChrome(
             ListenOnlyPanel(
                 nativeAudio = liveState.stream?.currentQuality?.isAudioOnly == true,
                 showAction = !isTouchLocked && liveState.canToggleListening,
-                showStatus = !liveState.isLoadingRoom && !liveState.isResolvingStream &&
-                    !liveState.isBuffering && liveState.errorMessage == null,
+                showStatus = !liveState.showPlaybackProgress && liveState.errorMessage == null,
                 onRestore = { bridge.setListenOnly(false) }
             )
         }
 
         // 2. Buffering / Stream Resolving Center Indicator
-        if (!isExiting &&
-            (liveState.isLoadingRoom || liveState.isResolvingStream || liveState.isBuffering) &&
-            liveState.errorMessage == null
-        ) {
+        if (!isExiting && liveState.showPlaybackProgress) {
             Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = Color.Black.copy(alpha = 0.52f),
@@ -1320,11 +1316,10 @@ private fun PlayerViewportWithGesturesAndChrome(
         }
 
         // 2b. Explicit Stopped State Center Pill (one-tap resume)
-        val isPlaybackActive = liveState.isPlaying || liveState.isBuffering || liveState.isResolvingStream
+        val isPlaybackActive = liveState.hasPlaybackRequest()
         if (!isExiting && !isTouchLocked &&
             !liveState.isListening &&
             liveState.stream != null &&
-            !liveState.isLoadingRoom &&
             !isPlaybackActive &&
             liveState.errorMessage == null &&
             liveState.roomRetryAtMs == null

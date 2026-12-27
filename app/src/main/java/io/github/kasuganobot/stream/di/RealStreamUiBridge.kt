@@ -389,6 +389,7 @@ class RealStreamUiBridge(
         val isDanmakuPaused by isDanmakuPausedFlow.collectAsState(
             initial = remember { _liveRoomState.snapshotMapped { !it.isPlaying } }
         )
+        val wantsPlayback by playerController.wantsActivePlayback.collectAsState()
         val isInPiP by isInPiPFlow.collectAsState(
             initial = remember { _liveRoomState.snapshotMapped { it.isInPictureInPicture } }
         )
@@ -401,7 +402,9 @@ class RealStreamUiBridge(
             val filters by danmakuFiltersFlow.collectAsState(
                 initial = remember { preferences.snapshotMapped { it.danmakuFilters } }
             )
-            if (!isInPiP) key(filters) {
+            // A deliberate stop releases the stage and its frozen sprites. Transient
+            // buffering or a phone call only pauses the existing animation.
+            if (!isInPiP && wantsPlayback) key(filters) {
                 DanmakuStage(
                     messages = incomingDanmakuFlow,
                     config = danmakuConfig,
@@ -444,6 +447,11 @@ class RealStreamUiBridge(
         }
 
         // Mirror player controller reactive state into LiveRoomUiState
+        appScope.launch {
+            playerController.wantsActivePlayback.collect { wants ->
+                _liveRoomState.update { it.copy(wantsPlayback = wants) }
+            }
+        }
         appScope.launch {
             playerController.isPlaying.collect { playing ->
                 _liveRoomState.update { it.copy(isPlaying = playing) }
@@ -919,7 +927,10 @@ class RealStreamUiBridge(
             (appContext as? PureStreamApp)?.trimImageMemoryCache(0L)
             feedCacheCoordinator.clearAll(cancelInFlight = true)
             if (!preferences.value.backgroundPlay) {
-                playbackIntent.pauseForBackground(playerController.wantsActivePlayback.value)
+                playbackIntent.pauseForBackground(
+                    wantsPlayback = playerController.wantsActivePlayback.value,
+                    awaitingNetwork = playerController.isAwaitingNetworkRestore.value
+                )
                 playerController.pause()
             }
             if (!playerController.wantsActivePlayback.value &&
@@ -1454,6 +1465,7 @@ class RealStreamUiBridge(
         fun canStart() = playbackIntent.canStart(
             hostVisible = playerController.isHostInForeground.value,
             backgroundPlay = preferences.value.backgroundPlay,
+            hasPlaybackService = playbackServiceController.ownsBackgroundPlayback(),
             retry = retry
         )
         _liveRoomState.update {
@@ -2033,7 +2045,8 @@ class RealStreamUiBridge(
             candidate != null &&
             currentRoom.platform != Platform.DOUYU &&
             currentRoom.platform != Platform.HUYA &&
-            (playerController.isHostInForeground.value || preferences.value.backgroundPlay)
+            (playerController.isHostInForeground.value ||
+                (preferences.value.backgroundPlay && playbackServiceController.ownsBackgroundPlayback()))
         ) {
             streamResolveJob?.cancel()
             streamResolveJob = null

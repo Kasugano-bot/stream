@@ -7,7 +7,6 @@ internal enum class PiPPlaybackAction { PLAY, STOP }
 // Entering PiP requires active video. Once inside, a stopped stream can still be restarted.
 internal fun LiveRoomUiState.pipPlaybackAction(wantsPlayback: Boolean): PiPPlaybackAction? = when {
     !canResumeRoom || isListening || (isLoadingRoom && stream == null) -> null
-    errorMessage != null && !hasPlaybackRequest(false) -> PiPPlaybackAction.PLAY
     hasPlaybackRequest(wantsPlayback) -> PiPPlaybackAction.STOP
     else -> PiPPlaybackAction.PLAY
 }

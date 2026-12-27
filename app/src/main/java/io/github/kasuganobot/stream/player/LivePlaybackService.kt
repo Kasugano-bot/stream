@@ -172,8 +172,8 @@ class LiveSessionForwardingPlayer(
  *   AND `playerController.isHostInForeground.value == true` (never calls `startForegroundService()` from background!).
  * - Keeps an already-started FGS & [MediaSession] alive across transient audio-focus interruptions
  *   (`isAudioFocusInterrupted`) and background pauses (`!isHostInForeground`) per [shouldKeepServiceRunning],
- *   while immediately stopping [LivePlaybackService] on foreground user pause, room close,
- *   `backgroundPlay = false`, or `onTaskRemoved()`.
+ *   including a short foreground resume window for headset controls. Explicit stop, leaving the
+ *   room, disabling background playback, and task removal do not retain the service.
  */
 class LivePlaybackServiceController(
     context: Context,
@@ -215,7 +215,9 @@ class LivePlaybackServiceController(
 
         controllerScope.launch {
             combine(
-                combine(_backgroundPlayEnabled, _roomActive) { bg, room -> bg to room },
+                combine(_backgroundPlayEnabled, _roomActive, playerController.mediaResumeWindow) { bg, room, _ ->
+                    bg to room
+                },
                 combine(
                     playerController.exoPlayer,
                     playerController.wantsActivePlayback,
@@ -260,8 +262,6 @@ class LivePlaybackServiceController(
                     hasExo = exo != null,
                     wantsPlay = focus.wantsPlay,
                     interrupted = focus.interrupted,
-                    awaitingFocusResume = awaitingFocusResume,
-                    awaitingNetworkRestore = awaitingNetworkRestore,
                     hostInForeground = runtime.hostInForeground,
                     hasError = runtime.hasError,
                     isEndedWithoutRecovery = isEndedWithoutRecovery
@@ -293,8 +293,6 @@ class LivePlaybackServiceController(
         val hasExo: Boolean,
         val wantsPlay: Boolean,
         val interrupted: Boolean,
-        val awaitingFocusResume: Boolean,
-        val awaitingNetworkRestore: Boolean,
         val hostInForeground: Boolean,
         val hasError: Boolean,
         val isEndedWithoutRecovery: Boolean
@@ -340,6 +338,7 @@ class LivePlaybackServiceController(
         // lockscreen/Bluetooth headset pauses so post-call / post-outage / Bluetooth resume works
         // while screen-off under Android 16/17 FGS rules.
         return playerController.wantsActivePlayback.value ||
+            playerController.mediaResumeWindow.value ||
             playerController.isAudioFocusInterrupted.value ||
             playerController.isAwaitingAudioFocusResume.value ||
             keepForBackgroundNetworkRestore ||
@@ -365,14 +364,9 @@ class LivePlaybackServiceController(
         if (released) return
         val isActiveOrStarting = serviceRunning || serviceStartInFlight
         if (isActiveOrStarting) {
-            val keepForBackgroundNetworkRestore = snap.awaitingNetworkRestore && !snap.hostInForeground
-            val keepAlive = snap.bg &&
-                snap.room &&
-                snap.hasExo &&
-                (!snap.hasError || keepForBackgroundNetworkRestore) &&
-                !snap.isEndedWithoutRecovery &&
-                (snap.wantsPlay || snap.interrupted || snap.awaitingFocusResume || keepForBackgroundNetworkRestore || !snap.hostInForeground)
-            if (keepAlive) {
+            // Use the same current values as the service observer. Pausing updates several
+            // flows together, and an intermediate combined snapshot can otherwise stop it.
+            if (shouldKeepServiceRunning()) {
                 LivePlaybackService.activeInstance?.refreshSessionAndNotification()
             } else {
                 stopServiceIfActive()

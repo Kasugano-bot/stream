@@ -29,6 +29,20 @@ class PiPLifecycleTrackerTest {
 
 
     @Test
+    fun focusPauseAndMetadataRefreshDoNotShowAStalePlayActionOrSpinner() {
+        val room = LiveRoom(Platform.HUYA, "1", title = "Test", streamerName = "Test")
+        val pausedByCall = LiveRoomUiState(room = room, wantsPlayback = true, isLoadingRoom = true)
+        assertTrue(pausedByCall.hasPlaybackRequest())
+        assertEquals(PiPPlaybackAction.STOP, pausedByCall.copy(isLoadingRoom = false).pipPlaybackAction(true))
+        assertFalse(pausedByCall.showPlaybackProgress)
+        assertFalse(pausedByCall.copy(wantsPlayback = false).hasPlaybackRequest())
+        assertFalse(pausedByCall.copy(errorMessage = "network").hasPlaybackRequest())
+        assertFalse(pausedByCall.copy(isPlaying = true, isResolvingStream = true).showPlaybackProgress)
+        assertTrue(pausedByCall.copy(isResolvingStream = true).showPlaybackProgress)
+        assertTrue(pausedByCall.copy(isBuffering = true).showPlaybackProgress)
+    }
+
+    @Test
     fun aospStandardPiPCloseResolvesToDismissedAfterOnStop() {
         val tracker = PiPLifecycleTracker()
 

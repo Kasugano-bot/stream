@@ -9,8 +9,19 @@ class RoomPlaybackIntentTest {
     private val intent = RoomPlaybackIntent().apply { request() }
     private val actions = mutableListOf<String>()
 
-    private fun resolve(visible: Boolean, backgroundPlay: Boolean = false, selection: String = "initial") =
-        intent.canStart(visible, backgroundPlay) { actions.add("lookup $selection") }
+    private fun resolve(
+        visible: Boolean, backgroundPlay: Boolean = false, selection: String = "initial", hasService: Boolean = false
+    ) = intent.canStart(visible, backgroundPlay, hasService) { actions.add("lookup $selection") }
+
+    @Test
+    fun backgroundPreferenceAloneCannotStartAColdStreamAfterHome() {
+        assertTrue(resolve(visible = true, backgroundPlay = true))
+        assertFalse(resolve(visible = false, backgroundPlay = true))
+        foreground()
+        foreground()
+        assertEquals(listOf("lookup initial"), actions)
+        assertFalse(resolve(visible = false, backgroundPlay = false, hasService = true))
+    }
 
     private fun foreground() = intent.onForeground { actions.add("resume") }
 
@@ -61,9 +72,22 @@ class RoomPlaybackIntentTest {
     @Test
     fun visiblePipAndEnabledBackgroundPlaybackDoNotScheduleDuplicateLookups() {
         assertTrue(resolve(visible = true))
-        assertTrue(resolve(visible = false, backgroundPlay = true))
+        assertTrue(resolve(visible = false, backgroundPlay = true, hasService = true))
         foreground()
         assertTrue(actions.isEmpty())
+    }
+
+    @Test
+    fun backgroundPausingKeepsANetworkRetryWithoutRevivingAStoppedPlayer() {
+        intent.pauseForBackground(wantsPlayback = false, awaitingNetwork = true)
+        foreground()
+        foreground()
+        assertEquals(listOf("resume"), actions)
+        intent.stop()
+        intent.pauseForBackground(wantsPlayback = false, awaitingNetwork = true)
+        foreground()
+        assertFalse(intent.requested)
+        assertEquals(listOf("resume"), actions)
     }
 
     @Test

@@ -27,17 +27,25 @@ internal class RoomPlaybackIntent {
         deferredLookup = null
     }
 
-    fun pauseForBackground(wantsPlayback: Boolean) {
-        // A repeated onStop sees a paused player. Preserve the first pause until it is consumed.
-        if (wantsPlayback) {
+    fun pauseForBackground(wantsPlayback: Boolean, awaitingNetwork: Boolean = false) {
+        // Preserve the first automatic pause, including a player waiting for connectivity.
+        // An explicit stop always wins over a late network callback.
+        if (wantsPlayback || (requested && awaitingNetwork)) {
             requested = true
             resumePausedPlayer = true
         }
     }
 
-    fun canStart(hostVisible: Boolean, backgroundPlay: Boolean, retry: () -> Unit): Boolean {
+    fun canStart(
+        hostVisible: Boolean,
+        backgroundPlay: Boolean,
+        hasPlaybackService: Boolean,
+        retry: () -> Unit
+    ): Boolean {
         if (!requested) return false
-        if (hostVisible || backgroundPlay) {
+        // The first media service can only start while visible. A cold lookup completed
+        // after Home must not start unowned background audio.
+        if (hostVisible || (backgroundPlay && hasPlaybackService)) {
             deferredLookup = null
             return true
         }

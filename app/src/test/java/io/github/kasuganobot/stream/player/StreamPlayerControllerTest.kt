@@ -1827,6 +1827,8 @@ class StreamPlayerControllerTest {
         runCurrent()
         assertTrue(controller.wantsActivePlayback.value)
 
+        val commands = mutableListOf<Boolean>()
+        controller.onMediaPlaybackRequest = { commands.add(it) }
         // 1. Another media app takes permanent AUDIOFOCUS_LOSS
         player.emitPlayWhenReadyChanged(false, Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS)
         runCurrent()
@@ -1865,8 +1867,94 @@ class StreamPlayerControllerTest {
         runCurrent()
         assertEquals(1, renewInvocations)
         assertEquals(0, controller.stallRecoveryCount.value)
-
+        assertEquals(listOf(false, true, false), commands)
         controller.release()
+    }
+
+    @Test
+    fun externalPauseCancelsPendingResyncAndRoomLookupWithoutBlockingExplicitReplay() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+        val renew = CompletableDeferred<PlayableStream>()
+        val controller = StreamPlayerController(
+            ContextWrapper(null), dummyCallFactory, dispatcher, dispatcher,
+            exoPlayerFactory = { player.proxy },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+        val commands = mutableListOf<Boolean>()
+        controller.onMediaPlaybackRequest = { commands.add(it) }
+        try {
+            controller.playStream(sampleStream(), onRenewStream = { renew.await() })
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            player.emitPlaybackSuppressionReason(Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS)
+            player.emitPlaybackSuppressionReason(Player.PLAYBACK_SUPPRESSION_REASON_NONE)
+            controller.resyncLiveEdgePreservingSelection("test")
+            runCurrent()
+            player.emitPlayWhenReadyChanged(false, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+            assertTrue(commands.isEmpty())
+            assertTrue(controller.isBuffering.value)
+            player.emitPlayWhenReadyChanged(false, Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY)
+            renew.complete(sampleStream(url = "https://example.com/renewed.flv"))
+            runCurrent()
+            player.emitPlaybackState(Player.STATE_BUFFERING)
+            assertFalse(controller.isBuffering.value)
+            assertFalse(controller.wantsActivePlayback.value)
+            assertEquals(1, player.setMediaSourceCount)
+            assertEquals(listOf(false), commands)
+            controller.setPlaybackFromMediaControl(true)
+            assertTrue(controller.wantsActivePlayback.value)
+            assertTrue(controller.isBuffering.value)
+            assertEquals(listOf(false, true), commands)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
+    fun foregroundHeadsetPauseRetainsMediaControlsOnlyUntilTimeoutOrStop() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+        val controller = StreamPlayerController(
+            ContextWrapper(null), dummyCallFactory, dispatcher, dispatcher,
+            exoPlayerFactory = { player.proxy },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+        val service = LivePlaybackServiceController(
+            ContextWrapper(null), controller, initialBackgroundPlay = true,
+            initialRoomActive = true, scope = backgroundScope
+        )
+        try {
+            controller.playStream(sampleStream())
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            runCurrent()
+            controller.setPlaybackFromMediaControl(false)
+            assertTrue(service.shouldKeepServiceRunning())
+            assertFalse(LivePlaybackService.computeNotificationPlaybackActive(controller))
+            advanceTimeBy(1_000L)
+            controller.setPlaybackFromMediaControl(true)
+            assertTrue(player.playWhenReady)
+            assertFalse(controller.mediaResumeWindow.value)
+            controller.setPlaybackFromMediaControl(false)
+            advanceTimeBy(StreamPlayerController.MEDIA_RESUME_WINDOW_MS - 1)
+            assertTrue(service.shouldKeepServiceRunning())
+            advanceTimeBy(1L)
+            runCurrent()
+            assertFalse(service.shouldKeepServiceRunning())
+            controller.setPlaybackFromMediaControl(true)
+            player.emitPlaybackState(Player.STATE_READY)
+            controller.setPlaybackFromMediaControl(false)
+            assertTrue(service.shouldKeepServiceRunning())
+            controller.stopPlayback()
+            assertFalse(service.shouldKeepServiceRunning())
+            assertFalse(controller.mediaResumeWindow.value)
+        } finally {
+            service.release()
+            controller.release()
+        }
     }
 
     @Test
@@ -2756,6 +2844,17 @@ class StreamPlayerControllerTest {
             assertEquals(8_000_000L, playlistSample.mediaBitrateBps)
             assertEquals(3_000L, playlistSample.networkBytesPerSec)
 
+            // Listen mode keeps the previous video size. The audio now provides the only timeline.
+            controller.setVideoTrackDisabled(true)
+            emitHlsMediaLoadCompleted(controller.hlsLoadListener()!!,
+                bytesLoaded = 32_000L, mediaStartTimeMs = 2_000L, mediaEndTimeMs = 4_000L,
+                trackType = C.TRACK_TYPE_AUDIO
+            )
+            advanceTimeBy(5_000L)
+            runCurrent()
+            assertEquals(128_000L, controller.streamTelemetry.value.mediaBitrateBps)
+            assertEquals(0f, controller.streamTelemetry.value.renderedFps, 0.001f)
+
             // 2. Pure audio HLS stream (videoSize == 0x0): C.TRACK_TYPE_AUDIO must still accumulate duration & bitrate
             controller.stop()
             controller.playStream(
@@ -2861,7 +2960,11 @@ class StreamPlayerControllerTest {
             assertEquals(1, player.setMediaSourceCount)
             assertTrue(player.playWhenReady)
             controller.onVideoFrameRendered()
-            advanceTimeBy(12_000L)
+            controller.recordSimulatedNetworkBytesForTest(48_000L)
+            advanceTimeBy(1_500L)
+            runCurrent()
+            assertEquals(256_000L, controller.streamTelemetry.value.mediaBitrateBps)
+            advanceTimeBy(10_500L)
             assertFalse(controller.isFirstFrameRendered.value)
             assertEquals(0, controller.stallRecoveryCount.value)
             player.emitPlaybackState(Player.STATE_BUFFERING)

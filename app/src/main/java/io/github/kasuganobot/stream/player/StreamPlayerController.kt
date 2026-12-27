@@ -234,10 +234,29 @@ class StreamPlayerController internal constructor(
     internal var onSleepTimerExpired: (() -> Unit)? = null
     internal var onMediaPlaybackRequest: ((Boolean) -> Unit)? = null
 
+    // An explicit headset / system transport pause must leave a route for the next Play command.
+    // Do not start a service on pause or extend this window on transient focus changes.
+    private val _mediaResumeWindow = MutableStateFlow(false)
+    internal val mediaResumeWindow: StateFlow<Boolean> = _mediaResumeWindow.asStateFlow()
+    private var mediaResumeTimeout: Job? = null
+
+    private fun setMediaResumeWindow(enabled: Boolean) {
+        mediaResumeTimeout?.cancel()
+        mediaResumeTimeout = null
+        _mediaResumeWindow.value = enabled
+        if (enabled) {
+            mediaResumeTimeout = controllerScope.launch {
+                delay(MEDIA_RESUME_WINDOW_MS)
+                _mediaResumeWindow.value = false
+                mediaResumeTimeout = null
+            }
+        }
+    }
+
     internal fun setPlaybackFromMediaControl(playing: Boolean) {
         if (released || _currentStream.value == null) return
         onMediaPlaybackRequest?.invoke(playing)
-        if (playing) play() else pause()
+        if (playing) play() else pauseInternal(fromMediaControl = true)
     }
 
     private val _autoRefreshOnStall = MutableStateFlow(true)
@@ -336,6 +355,7 @@ class StreamPlayerController internal constructor(
         set(value) {
             field = value
             _wantsActivePlayback.value = value
+            if (value) setMediaResumeWindow(false)
             syncAwaitingAudioFocusResumeState()
             syncAwaitingNetworkRestoreState()
         }
@@ -418,7 +438,7 @@ class StreamPlayerController internal constructor(
                 checkAndResetStablePlaybackBudget()
             }
             currentPlaybackState = playbackState
-            if (isAudioFocusSuppressed()) {
+            if (!userWantsPlay || isAudioFocusSuppressed()) {
                 _isBuffering.value = false
             } else if (!liveEdgeResyncInFlight) {
                 _isBuffering.value = playbackState == Player.STATE_BUFFERING
@@ -575,49 +595,28 @@ class StreamPlayerController internal constructor(
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
             lastKnownExoPlayWhenReady = playWhenReady
-            if (released || liveEdgeResyncInFlight) return
+            if (released) return
+            // A resync stops ExoPlayer itself (USER_REQUEST). A simultaneous external stop
+            // still wins over the pending renewal and any asynchronous room/quality lookup.
+            if (!playWhenReady && _currentStream.value != null &&
+                (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS ||
+                    reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY ||
+                    reason == Player.PLAY_WHEN_READY_CHANGE_REASON_SUPPRESSED_TOO_LONG ||
+                    reason == Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE)
+            ) {
+                onMediaPlaybackRequest?.invoke(false)
+                pauseInternal(fromMediaControl = reason == Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE)
+                AppLog.i("Player", "Playback paused by system or external control (reason=$reason)")
+                return
+            }
+            if (liveEdgeResyncInFlight) return
             if (!playWhenReady) {
                 resetCatchUpPlaybackSpeed(cancelPollJob = true)
-                val isSystemOrExternalPause =
-                    reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS ||
-                        reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY ||
-                        reason == Player.PLAY_WHEN_READY_CHANGE_REASON_SUPPRESSED_TOO_LONG ||
-                        reason == Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE
-                if (isSystemOrExternalPause) {
-                    if (_currentStream.value != null && pausedOrInterruptedSinceMs < 0L) {
-                        pausedOrInterruptedSinceMs = clockMs()
-                    }
-                    userWantsPlay = false
-                    currentSuppressionReason = Player.PLAYBACK_SUPPRESSION_REASON_NONE
-                    setAudioFocusInterrupted(false)
-                    pendingResyncAfterAudioFocusGain = false
-                    pendingResyncAfterNetworkRestore = false
-                    lastErrorWasNetworkRelated = false
-                    smoothRenderStartedAtMs = -1L
-                    if (stallRefreshInFlight || pendingAsyncPlayJob != null) {
-                        playbackGeneration.incrementAndGet()
-                        pendingAsyncPlayJob?.cancel()
-                        pendingAsyncPlayJob = null
-                        stallRefresh = null
-                    }
-                    cancelStallWatchdogJobs()
-                    _stallRecoveryNotice.value = null
-                    _isBuffering.value = false
-                    _isPlaying.value = false
-                    syncStreamTelemetryState()
-                    _exoPlayer.value?.let { exo ->
-                        if (exo.playWhenReady) {
-                            lastKnownExoPlayWhenReady = false
-                            exo.playWhenReady = false
-                        }
-                    }
-                    AppLog.i("Player", "Playback paused due to system/external playWhenReady change (reason=$reason)")
-                } else {
-                    cancelStallWatchdogJobs()
-                    syncStreamTelemetryState()
-                }
+                cancelStallWatchdogJobs()
+                syncStreamTelemetryState()
             } else {
                 val stream = _currentStream.value ?: return
+                if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE) onMediaPlaybackRequest?.invoke(true)
                 val pausedSince = pausedOrInterruptedSinceMs
                 val pausedMs = if (pausedSince >= 0L) {
                     (clockMs() - pausedSince).coerceAtLeast(0L)
@@ -641,7 +640,8 @@ class StreamPlayerController internal constructor(
                             exo.playWhenReady = true
                         }
                     }
-                    if (_isBuffering.value || currentPlaybackState == Player.STATE_BUFFERING) {
+                    if (!isAudioFocusSuppressed() && currentPlaybackState == Player.STATE_BUFFERING) {
+                        _isBuffering.value = true
                         startBufferingStallTimer(forceRestart = true)
                     }
                     syncStallWatchdogState()
@@ -1159,7 +1159,8 @@ class StreamPlayerController internal constructor(
         lastKnownExoPlayWhenReady = true
         exo.playWhenReady = true
         exo.play()
-        if (_isBuffering.value || currentPlaybackState == Player.STATE_BUFFERING) {
+        if (userWantsPlay && !isAudioFocusSuppressed() && currentPlaybackState == Player.STATE_BUFFERING) {
+            _isBuffering.value = true
             startBufferingStallTimer(forceRestart = true)
         }
         syncStallWatchdogState()
@@ -1167,7 +1168,10 @@ class StreamPlayerController internal constructor(
         syncStreamTelemetryState()
     }
 
-    fun pause() {
+    fun pause() = pauseInternal(fromMediaControl = false)
+
+    private fun pauseInternal(fromMediaControl: Boolean) {
+        setMediaResumeWindow(fromMediaControl)
         if (_currentStream.value != null && pausedOrInterruptedSinceMs < 0L) {
             pausedOrInterruptedSinceMs = clockMs()
         }
@@ -1185,15 +1189,14 @@ class StreamPlayerController internal constructor(
             pendingAsyncPlayJob = null
             stallRefresh = null
             liveEdgeResyncInFlight = false
-            _isBuffering.value = false
         }
+        _isBuffering.value = false
         cancelStallWatchdogJobs()
         cancelStablePlaybackResetTimer()
         _stallRecoveryNotice.value = null
         lastKnownExoPlayWhenReady = false
         _exoPlayer.value?.let { exo ->
-            exo.playWhenReady = false
-            exo.pause()
+            if (exo.playWhenReady) exo.pause()
         }
         _isPlaying.value = false
         syncStreamTelemetryState()
@@ -1548,6 +1551,7 @@ class StreamPlayerController internal constructor(
 
     /** Clear the fast-start source and its renewer while keeping the room's monitor. */
     internal fun discardStream() {
+        setMediaResumeWindow(false)
         monitor?.detach()
         _videoTrackDisabled.value = false
         playbackGeneration.incrementAndGet()
@@ -1804,6 +1808,7 @@ class StreamPlayerController internal constructor(
     fun release() {
         if (released) return
         endMonitoring("release")
+        setMediaResumeWindow(false)
         _videoTrackDisabled.value = false
         released = true
         cancelActiveFlvRequests()
@@ -2064,7 +2069,7 @@ class StreamPlayerController internal constructor(
         lastVideoFrameAtMs = now
         lastBufferingStateAtMs = now
         currentPlaybackState = Player.STATE_BUFFERING
-        _isBuffering.value = !isAudioFocusSuppressed()
+        _isBuffering.value = userWantsPlay && !isAudioFocusSuppressed()
         _playerError.value = null
         resetStreamTelemetryState()
         stallWatchdogJob?.cancel()
@@ -2658,7 +2663,7 @@ class StreamPlayerController internal constructor(
 
                 val mediaBitrateBps: Long
                 val renderedFps: Float
-                if (_isHostInForeground.value && streamHasVideo && deltaRenderedFrames == 0L) {
+                if (_isHostInForeground.value && !listening && streamHasVideo && deltaRenderedFrames == 0L) {
                     mediaBitrateBps = 0L
                     renderedFps = 0f
                 } else {
@@ -3561,7 +3566,7 @@ class StreamPlayerController internal constructor(
             if (mediaLoadData.dataType == C.DATA_TYPE_MEDIA && loadEventInfo.bytesLoaded > 0L) {
                 hlsLoadedMediaBytes.addAndGet(loadEventInfo.bytesLoaded)
                 val isDemuxedAudioOnVideoStream =
-                    mediaLoadData.trackType == C.TRACK_TYPE_AUDIO && _videoSize.value.first > 0
+                    mediaLoadData.trackType == C.TRACK_TYPE_AUDIO && !listening && _videoSize.value.first > 0
                 if (!isDemuxedAudioOnVideoStream) {
                     val startMs = mediaLoadData.mediaStartTimeMs
                     val endMs = mediaLoadData.mediaEndTimeMs
@@ -4052,6 +4057,7 @@ class StreamPlayerController internal constructor(
     }
 
     companion object {
+        internal const val MEDIA_RESUME_WINDOW_MS = 120_000L
         private val flvTapCallbackDepth = ThreadLocal<Int>()
         private const val MAX_CONTROLLER_RENEW_ATTEMPTS = 2
         internal const val MAX_EOF_RENEW_RETRIES = 2
