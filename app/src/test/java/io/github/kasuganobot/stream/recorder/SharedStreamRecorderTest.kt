@@ -28,6 +28,7 @@ import io.github.kasuganobot.stream.player.FlvTag
 import io.github.kasuganobot.stream.player.FlvTagSplicer
 import io.github.kasuganobot.stream.player.HlsStreamTapHub
 import io.github.kasuganobot.stream.player.ResolvedUrlProvider
+import io.github.kasuganobot.stream.player.StreamPlayerController
 import io.github.kasuganobot.stream.player.TeeingHlsDataSource
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
@@ -759,6 +760,52 @@ class SharedStreamRecorderTest {
         val expectedInBand = FlvTagSplicer.parseAvcInBandSpsPps(gen2SeqRaw.copyOfRange(11, gen2SeqRaw.size - 4))!!
         val switchedNaluRegion = switchedKey.raw.copyOfRange(16, 16 + expectedInBand.size)
         assertArrayEquals("Switched keyframe must carry in-band SPS2/PPS2 NALUs", expectedInBand, switchedNaluRegion)
+    }
+
+    @Test
+    fun stalledActiveFlvTapCannotKeepAFailedBridgeAliveByRepeatingOnlyHeaders() {
+        val calls = AtomicInteger()
+        val listenerRef = AtomicReference<FlvStreamTapListener>()
+        fun bootstrap(gen: Long) = FlvTapBootstrap(gen, makeFlvHeader(5), null, null, null, true, true)
+        val provider = object : LiveStreamTapProvider {
+            override fun isActivelyStreamingForTap(room: LiveRoom, stream: PlayableStream) = true
+            override fun attachFlvTap(
+                room: LiveRoom, stream: PlayableStream, listener: FlvStreamTapListener
+            ): FlvTapAttachment {
+                listenerRef.set(listener)
+                return FlvTapAttachment(SimpleSubscription {}, bootstrap(1))
+            }
+            override fun attachHlsTap(room: LiveRoom, stream: PlayableStream, listener: HlsStreamTapListener) = null
+        }
+        val recorder = LiveStreamRecorder(
+            callFactory = fakeCallFactory { calls.incrementAndGet(); errorResponse(it, 503) },
+            sinkFactory = createTempSinkFactory {},
+            tapProvider = provider
+        )
+        val (room, stream) = sampleFlvRoomAndStream()
+        try {
+            assertTrue(recorder.flvTapSilenceTimeoutMs > StreamPlayerController.LOAD_CONTROL_MAX_BUFFER_MS)
+            recorder.flvTapSilenceTimeoutMs = 1_500L
+            recorder.startRecording(room, stream)
+            val listener = listenerRef.get()
+            emitRawTagToListener(listener, 1, makeAvcNaluTag(1000, true, byteArrayOf(0x65, 1)))
+            emitRawTagToListener(listener, 1, makeAacRawTag(1020, 4))
+            awaitBytesAtLeast(recorder, 30)
+            assertEquals(0, calls.get())
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            var generation = 1L
+            while (recorder.isRecording && System.nanoTime() < deadline) {
+                listener.onSourceReset(bootstrap(++generation))
+                Thread.sleep(100)
+            }
+            assertFalse(recorder.isRecording)
+            assertEquals(1, calls.get())
+            val saved = recorder.state.value as RecordingState.Saved
+            assertTrue(saved.isPartial)
+            assertTrue(saved.item.sizeBytes >= 30L)
+        } finally {
+            recorder.release()
+        }
     }
 
     @Test

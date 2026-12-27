@@ -198,6 +198,7 @@ class LiveStreamRecorder private constructor(
 
     internal var minProactiveHlsRenewIntervalMs: Long = RECORDER_MIN_SEGMENT_BEFORE_PREFETCH_MS
     internal var proactiveHlsRenewLeadMs: Long = 12_000L
+    internal var flvTapSilenceTimeoutMs: Long = FLV_TAP_SILENCE_TIMEOUT_MS
 
     @kotlin.OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
     fun startRecording(
@@ -448,6 +449,7 @@ class LiveStreamRecorder private constructor(
         var standaloneBridge: StandaloneFlvBridgeHandle? = null
         var standaloneBridgeCompletedAtMs = 0L
         var lastTapMediaAtMs = recorderMonotonicMs()
+        var nextAttachProbeAtMs = 0L
         var detachedSinceMs = if (tapAttachment == null) recorderMonotonicMs() else 0L
         var pendingTapBootstrap: FlvTapBootstrap? = null
         var pendingTapHeader: FlvTapEvent.FlvHeader? = null
@@ -549,8 +551,9 @@ class LiveStreamRecorder private constructor(
             queue.onEventConsumed(ev)
             when (ev) {
                 is FlvTapEvent.SourceReset -> {
+                    // Headers and repeated source resets during a reconnect are
+                    // not proof that audio or video resumed.
                     detachedSinceMs = 0L
-                    lastTapMediaAtMs = recorderMonotonicMs()
                     if (standaloneBridge == null) {
                         clearPendingTapControlState()
                         muxer.onBootstrap(ev.bootstrap)
@@ -638,8 +641,12 @@ class LiveStreamRecorder private constructor(
                 val attached = tapAttachment != null &&
                     tapAttachment.subscription.isAttached &&
                     !tapQueue.detached.get()
-                // No player-state query on the normal, continuously flowing tag path.
-                if (!attached && !session.stopRequested.get() &&
+                // A detached standalone pull can deliver hundreds of tags per second.
+                // Bound probes independently of the packet rate while keeping an
+                // immediate first chance to reattach after a detach.
+                val tryAttach = !attached && now >= nextAttachProbeAtMs
+                if (tryAttach) nextAttachProbeAtMs = now + FLV_REATTACH_PROBE_MS
+                if (tryAttach && !session.stopRequested.get() &&
                     provider.isActivelyStreamingForTap(session.room, currentStream)
                 ) {
                     adoptActivatedRoute()
@@ -667,8 +674,8 @@ class LiveStreamRecorder private constructor(
                         session.activeTapSubscription = reattached.subscription
                         tapQueue = freshQueue
                         tapAttachment = reattached
+                        nextAttachProbeAtMs = 0L
                         detachedSinceMs = 0L
-                        lastTapMediaAtMs = recorderMonotonicMs()
                         clearPendingTapControlState()
                         if (standaloneBridge == null) muxer.onBootstrap(reattached.initialBootstrap)
                         else pendingTapBootstrap = reattached.initialBootstrap
@@ -691,8 +698,11 @@ class LiveStreamRecorder private constructor(
                 val idleMs = (nowMono - lastTapMediaAtMs).coerceAtLeast(0L)
                 val shouldRunStandalone = when {
                     session.stopRequested.get() || standaloneBridge != null -> false
-                    isCurrentlyAttached -> idleMs >= FLV_PAUSE_FALLBACK_IDLE_MS &&
-                        !provider.isActivelyStreamingForTap(session.room, currentStream)
+                    // A player can stay BUFFERING/playWhenReady through several
+                    // network retries. Give it a full startup window to deliver data.
+                    isCurrentlyAttached -> idleMs >= flvTapSilenceTimeoutMs ||
+                        (idleMs >= FLV_PAUSE_FALLBACK_IDLE_MS &&
+                            !provider.isActivelyStreamingForTap(session.room, currentStream))
                     else -> {
                         val detachedElapsed = (nowMono - detachedSinceMs).coerceAtLeast(0L)
                         detachedElapsed >= TAP_DETACH_FALLBACK_GRACE_MS
@@ -736,9 +746,12 @@ class LiveStreamRecorder private constructor(
                                 val rem = standaloneEvents.tryReceive().getOrNull() ?: break
                                 applyTapEventToMuxer(rem)
                             }
+                            // Never restart an exhausted bridge in a tight loop just
+                            // because the stalled player still reports playWhenReady.
                             val tapDeliveringLiveNow = isCurrentlyAttached &&
-                                (provider.isActivelyStreamingForTap(session.room, currentStream) ||
-                                    tapQueue.lastMediaArrivalAtMs.get() > lastTapMediaAtMs)
+                                (tapQueue.lastMediaArrivalAtMs.get() > lastTapMediaAtMs ||
+                                    (recorderMonotonicMs() - lastTapMediaAtMs < flvTapSilenceTimeoutMs &&
+                                        provider.isActivelyStreamingForTap(session.room, currentStream)))
                             if (tapDeliveringLiveNow) {
                                 stopStandaloneBridgeAndReplayPendingTapControl()
                             } else {
@@ -785,14 +798,14 @@ class LiveStreamRecorder private constructor(
                                     result.getOrNull()?.let { applyTapEventToMuxer(it) }
                                 }
                                 bridge.job?.let { it.onJoin { } }
-                                if (!isCurrentlyAttached) onTimeout(100L) { }
+                                if (!isCurrentlyAttached) onTimeout(FLV_REATTACH_PROBE_MS) { }
                             }
                         }
                     }
                 } else {
                     val waitMs = if (isCurrentlyAttached) {
                         (FLV_PAUSE_FALLBACK_IDLE_MS - idleMs).takeIf { it > 0 } ?: 200L
-                    } else 100L
+                    } else FLV_REATTACH_PROBE_MS
                     tapQueue.receiveOrTimeout(waitMs)?.let { consumeShared(tapQueue, it) }
                 }
             }
@@ -3805,7 +3818,10 @@ class LiveStreamRecorder private constructor(
                     val idleMs = (recorderMonotonicMs() - lastTapActivityMonoMs).coerceAtLeast(0L)
 
                     if (nowAttached && (nowStreaming || idleMs < HLS_PAUSE_FALLBACK_IDLE_MS)) {
-                        val ev = currentQueue.receiveOrTimeout(250L)
+                        // Media, Stop and detach wake the queue directly. During an
+                        // active segment, avoid checking pause before it could matter.
+                        val waitMs = (HLS_PAUSE_FALLBACK_IDLE_MS - idleMs).coerceIn(250L, 1_000L)
+                        val ev = currentQueue.receiveOrTimeout(waitMs)
                         if (ev != null) {
                             currentQueue.onEventConsumed(ev)
                             if (!session.stopRequested.get() ||
@@ -4404,11 +4420,13 @@ class LiveStreamRecorder private constructor(
                 val pollDelayMs = (mediaPlaylist.targetDurationSec * 500.0)
                     .toLong()
                     .coerceIn(minDelayMs, 2_500L)
+                if (provider == null || tapIncompatibleExternalAudio) {
+                    awaitSleepOrStop(session, pollDelayMs)
+                    continue
+                }
                 var waitedMs = 0L
                 while (waitedMs < pollDelayMs && !session.stopRequested.get()) {
-                    if (provider != null && !tapIncompatibleExternalAudio && provider.isActivelyStreamingForTap(session.room, currentStream)) {
-                        break
-                    }
+                    if (provider.isActivelyStreamingForTap(session.room, currentStream)) break
                     val step = minOf(150L, pollDelayMs - waitedMs)
                     awaitSleepOrStop(session, step)
                     waitedMs += step
@@ -5769,6 +5787,8 @@ class LiveStreamRecorder private constructor(
         internal const val DOUYU_RECORDER_PROACTIVE_SWITCH_MS = 282_000L
         internal const val RECORDER_MIN_SEGMENT_BEFORE_PREFETCH_MS = 30_000L
         internal const val FLV_PAUSE_FALLBACK_IDLE_MS = 1_200L
+        private const val FLV_TAP_SILENCE_TIMEOUT_MS = 12_000L
+        private const val FLV_REATTACH_PROBE_MS = 100L
         internal const val HLS_PAUSE_FALLBACK_IDLE_MS = 2_500L
         internal const val HLS_FORMAT_RESOLVE_WAIT_MS = 2_000L
         internal const val TAP_DETACH_FALLBACK_GRACE_MS = 200L
