@@ -334,6 +334,67 @@ class SeamlessFlvRenewalDataSourceTest {
     }
 
     @Test
+    fun explicitBackupDeadlinesHandleSecondsMillisecondsAndHexButIgnoreIssuanceTimes() {
+        val url = "https://backup.example/live.flv?"
+        val prior = 1_800_000_500L
+        for (platform in listOf(Platform.DOUYIN, Platform.KUAISHOU)) {
+            val stream = buildStream(platform, url, expiresAtEpochSec = prior)
+            for (field in listOf("expire", "expires")) {
+                assertEquals(1_800_000_000L, flvDeadline(stream, url + field + "=1800000000"))
+                assertEquals(1_800_000_000L, flvDeadline(stream, url + field + "=1800000000000"))
+                assertEquals(1_800_000_000L, flvDeadline(stream, url + field + "=" + 1_800_000_000L.toString(16)))
+            }
+            assertEquals(prior, flvDeadline(stream, url + "wsTime=1800000000"))
+        }
+    }
+
+    @Test
+    fun independentBackupExpiryAndSingleRefreshProtectFirstOpenEvenAcrossLoaderRetries() {
+        val expired = "https://primary.example/live.flv?expires=1799999999"
+        val valid = "https://backup.example/live.flv?expires=1800000100"
+        val stream = buildStream(Platform.BILIBILI, expired, valid, expiresAtEpochSec = 1_799_999_999L)
+        val stale = buildStream(Platform.BILIBILI, expired, expiresAtEpochSec = 1_799_999_999L)
+        val attempts = mutableListOf<String>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            attempts += request.url.toString()
+            Response.Builder().protocol(Protocol.HTTP_1_1).request(request)
+                .code(200).message("test").body(flvHeader().toResponseBody()).build()
+        }.build()
+        var renewals = 0
+        fun source(initial: PlayableStream, replacement: PlayableStream) = SeamlessFlvRenewalDataSource.Factory(
+            callFactory = client, initialStream = initial, clockMs = { 1_800_000_000_000L },
+            onRenewStream = { renewals++; replacement }
+        )
+        fun open(factory: SeamlessFlvRenewalDataSource.Factory) {
+            val dataSource = factory.createDataSource()
+            try {
+                dataSource.open(testDataSpec())
+            } finally {
+                dataSource.close()
+            }
+        }
+        open(source(stream, stale))
+        assertEquals(0, renewals)
+        assertEquals(listOf(valid), attempts)
+        val renewed = source(stale, stream)
+        repeat(2) { open(renewed) }
+        assertEquals(1, renewals)
+        assertEquals(listOf(valid, valid, valid), attempts)
+        val stillExpired = source(stale, stale)
+        repeat(2) {
+            try {
+                open(stillExpired)
+                fail("No expired request may reach the CDN")
+            } catch (_: java.io.IOException) {
+                // A Media3 retry cannot spend the same source's renewal again.
+            }
+        }
+        assertEquals(2, renewals)
+        assertEquals(3, attempts.size)
+    }
+
+    @Test
     fun networkChangeClearsReopenPreferenceAndExpiredAddressesAreReplacedBeforeConnecting() {
         var now = 1_800_000_000_000L
         val health = FlvRouteHealth { now }
