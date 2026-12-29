@@ -9,12 +9,15 @@ import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import io.github.kasuganobot.stream.core.log.AppLog
-import io.github.kasuganobot.stream.core.log.LogSanitizer
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.PlayableStream
 import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.StreamLine
+import io.github.kasuganobot.stream.core.network.FlvRequestTrace
+import io.github.kasuganobot.stream.core.network.IllegalTlsHostnameException
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
+import io.github.kasuganobot.stream.core.network.transportFailureKind
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableJob
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -37,6 +40,7 @@ import java.nio.channels.ClosedByInterruptException
 import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * In-process Media3 [DataSource] that performs:
@@ -74,9 +78,9 @@ fun interface FlvTagTapCallback {
 
 @OptIn(UnstableApi::class)
 @kotlin.OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-class SeamlessFlvRenewalDataSource(
+class SeamlessFlvRenewalDataSource internal constructor(
     private val callFactory: Call.Factory,
-    initialStream: PlayableStream,
+    private val initialStream: PlayableStream,
     private val onRenewStream: (suspend () -> PlayableStream?)? = null,
     private val enableAvSync: Boolean = false,
     private val inPlaceRecoveryActive: AtomicBoolean? = null,
@@ -91,10 +95,11 @@ class SeamlessFlvRenewalDataSource(
     private val onFlvHeaderEmitted: FlvHeaderTapCallback? = null,
     private val onFlvTagEmitted: FlvTagTapCallback? = null,
     private val sourceJob: Job? = null,
-    private val onUpstreamActivated: ((requested: String, resolved: String, line: StreamLine, stream: PlayableStream) -> Unit)? = null
+    private val onUpstreamActivated: ((requested: String, resolved: String, line: StreamLine, stream: PlayableStream) -> Unit)? = null,
+    private val routes: FlvSourceRoutes = FlvSourceRoutes(FlvRouteHealth(DEFAULT_MONOTONIC_CLOCK_MS))
 ) : BaseDataSource(/* isNetwork = */ true) {
 
-    class Factory(
+    class Factory internal constructor(
         private val callFactory: Call.Factory = NetworkClientFactory.streamCallFactory,
         private val initialStream: PlayableStream,
         private val onRenewStream: (suspend () -> PlayableStream?)? = null,
@@ -110,7 +115,8 @@ class SeamlessFlvRenewalDataSource(
         private val onSplicerReady: FlvSplicerReadyCallback? = null,
         private val onFlvHeaderEmitted: FlvHeaderTapCallback? = null,
         private val onFlvTagEmitted: FlvTagTapCallback? = null,
-        private val onUpstreamActivated: ((requested: String, resolved: String, line: StreamLine, stream: PlayableStream) -> Unit)? = null
+        private val onUpstreamActivated: ((requested: String, resolved: String, line: StreamLine, stream: PlayableStream) -> Unit)? = null,
+        private val routes: FlvSourceRoutes = FlvSourceRoutes(FlvRouteHealth(DEFAULT_MONOTONIC_CLOCK_MS))
     ) : DataSource.Factory {
         // ExoPlayer may only call DataSource.close() after its blocked loader returns.
         // Interrupt just this media source's open, read and prefetch from the owner.
@@ -136,7 +142,8 @@ class SeamlessFlvRenewalDataSource(
                 onFlvHeaderEmitted = onFlvHeaderEmitted,
                 onFlvTagEmitted = onFlvTagEmitted,
                 sourceJob = sourceJob,
-                onUpstreamActivated = onUpstreamActivated
+                onUpstreamActivated = onUpstreamActivated,
+                routes = routes
             )
     }
 
@@ -227,13 +234,17 @@ class SeamlessFlvRenewalDataSource(
 
     internal data class EndpointCandidate(
         val url: String,
-        val headers: Map<String, String>
-    )
+        val headers: Map<String, String>,
+        val deadline: Long
+    ) {
+        val host = hostOnly(url)
+    }
 
     private class OpenedUpstream(
         val stream: PlayableStream,
         val candidateIndex: Int,
         val candidates: List<EndpointCandidate>,
+        val network: Any,
         val callJob: CompletableJob,
         val response: Response,
         val bodyStream: InputStream,
@@ -242,8 +253,8 @@ class SeamlessFlvRenewalDataSource(
         val openedWallMs: Long
     ) {
         val anonymousDouyu = isAnonymousDouyuStream(stream)
-        val renewAtWallMs = stream.expiresAtEpochSec
-            ?.takeIf { it in (openedWallMs / 1000L + 25L)..(openedWallMs / 1000L + 30L * 86_400L) }
+        val renewAtWallMs = candidates[candidateIndex].deadline
+            .takeIf { it in (openedWallMs / 1000L + 25L)..(openedWallMs / 1000L + 30L * 86_400L) }
             ?.let { it * 1000L - PROACTIVE_RENEW_LEAD_MS }
 
         fun closeQuietly() {
@@ -297,7 +308,6 @@ class SeamlessFlvRenewalDataSource(
     internal val splicedBuffer = ZeroCopySplicedBuffer(READ_CHUNK_SIZE * 2)
     private var splicedReadPos: Int = 0
 
-    private var currentStream: PlayableStream = initialStream
     private val videoCodec = initialStream.currentLine.videoCodec
     private var baseDataSpecHeaders: Map<String, String> = emptyMap()
     private var upstream: OpenedUpstream? = null
@@ -363,9 +373,11 @@ class SeamlessFlvRenewalDataSource(
         scope = dsScope
 
         try {
-            val openedUpstream = openStreamWithCandidateFailover(currentStream, startCandidateIndex = 0)
+            // Media3 may reuse this DataSource or create another one from the same factory.
+            // Rebuild the headers from the current DataSpec, never from a redirect response.
+            val latest = routes.active?.stream ?: initialStream
+            val openedUpstream = openStreamWithCandidateFailover(latest, reopen = true)
             upstream = openedUpstream
-            currentStream = openedUpstream.stream
             notifyActivation(openedUpstream)
             opened = true
             transferStarted(dataSpec)
@@ -558,7 +570,7 @@ class SeamlessFlvRenewalDataSource(
                 if (isCancelledOrInterrupted()) return@async null
                 val renewed = onRenewStream.invoke() ?: return@async null
                 if (isCancelledOrInterrupted()) return@async null
-                val openedConn = openStreamWithCandidateFailover(renewed, startCandidateIndex = 0)
+                val openedConn = openStreamWithCandidateFailover(renewed)
                 if (isCancelledOrInterrupted()) {
                     openedConn.closeQuietly()
                     return@async null
@@ -580,8 +592,11 @@ class SeamlessFlvRenewalDataSource(
     }
 
     private fun notifyActivation(opened: OpenedUpstream) {
+        val selected = opened.candidates[opened.candidateIndex]
+        val requested = selected.url
+        routes.health.succeeded(opened.network, opened.stream.platform, selected.host)
+        routes.active = FlvSourceRoutes.Active(opened.stream, requested, opened.network)
         val notify = onUpstreamActivated ?: return
-        val requested = opened.candidates[opened.candidateIndex].url
         val line = if (opened.stream.url.trim() == requested) opened.stream.currentLine else {
             opened.stream.candidateUrls.firstOrNull { it.url.trim() == requested }?.line
                 ?: opened.stream.currentLine
@@ -596,7 +611,6 @@ class SeamlessFlvRenewalDataSource(
     ) {
         oldUpstream.closeQuietly()
         upstream = nextUpstream
-        currentStream = nextUpstream.stream
         notifyActivation(nextUpstream)
         prefetchBackoff.reset()
         splicer.beginContinuationSegment()
@@ -736,7 +750,7 @@ class SeamlessFlvRenewalDataSource(
                 val freshStream = runBlocking(openJob()) { renewer.invoke() }
                     ?: throw IOException("Stream renewal returned null")
                 if (isCancelledOrInterrupted()) throw InterruptedIOException("Cancelled")
-                openStreamWithCandidateFailover(freshStream, startCandidateIndex = 0)
+                openStreamWithCandidateFailover(freshStream)
             } catch (t: Throwable) {
                 if (hasInterruptedCause(t) || isCancelledOrInterrupted()) {
                     if (hasInterruptedCause(t)) {
@@ -778,10 +792,38 @@ class SeamlessFlvRenewalDataSource(
     @Throws(IOException::class)
     private fun openStreamWithCandidateFailover(
         stream: PlayableStream,
-        startCandidateIndex: Int
+        reopen: Boolean = false
     ): OpenedUpstream {
         val candidates = buildFlvCandidates(stream, baseDataSpecHeaders, videoCodec)
-        return openCandidates(stream, candidates, startCandidateIndex)
+        val now = clockMs() / 1_000L
+        val active = routes.active
+        if (reopen && active != null && candidates.none { it.deadline > now } &&
+            onRenewStream != null && !isCancelledOrInterrupted() && shouldSuppressRecovery?.invoke() != true
+        ) {
+            // An expired list cannot be made fresh by reordering its members.
+            val fresh = try {
+                runBlocking(openJob()) { onRenewStream.invoke() }
+            } catch (error: Exception) {
+                if (error is InterruptedException) Thread.currentThread().interrupt()
+                if (error is CancellationException || isCancelledOrInterrupted()) {
+                    throw InterruptedIOException("Cancelled").apply { initCause(error) }
+                }
+                throw IOException("Expired FLV renewal failed", error)
+            } ?: throw IOException("Expired FLV addresses could not be refreshed")
+            return openStreamWithCandidateFailover(fresh)
+        }
+        val preferred = active?.takeIf { reopen && it.stream === stream && it.network === routes.health.network }
+        val deferred = routes.health.deprioritized(stream.platform)
+        val ordered = candidates.sortedBy { candidate ->
+            when {
+                routes.manualSelection && active == null && candidate.url == stream.url.trim() -> 0
+                candidate.deadline <= now + PROACTIVE_RENEW_LEAD_MS / 1_000 -> 3
+                candidate.url == preferred?.requested -> 0
+                candidate.host in deferred -> 2
+                else -> 1
+            }
+        }
+        return openCandidates(stream, ordered, 0)
     }
 
     @Throws(IOException::class)
@@ -792,11 +834,18 @@ class SeamlessFlvRenewalDataSource(
     ): OpenedUpstream {
         if (isCancelledOrInterrupted()) throw InterruptedIOException("Cancelled")
         var lastError: IOException? = null
+        val openId = NEXT_OPEN_ID.incrementAndGet()
+        var attempt = 0
         for (idx in startIndex until candidates.size) {
             if (isCancelledOrInterrupted()) throw InterruptedIOException("Cancelled")
             val candidate = candidates[idx]
+            if (candidate.deadline <= clockMs() / 1_000L) continue
+            val network = routes.health.network
+            attempt++
+            val trace = "openId=$openId attempt=$attempt platform=${stream.platform.id} host=${candidate.host}"
             val reqBuilder = Request.Builder()
                 .url(candidate.url)
+                .tag(FlvRequestTrace::class.java, FlvRequestTrace(openId, attempt))
                 .get()
             for ((k, v) in candidate.headers) {
                 if (k.isNotBlank() && v.isNotBlank()) {
@@ -809,6 +858,7 @@ class SeamlessFlvRenewalDataSource(
             var handedOff = false
             try {
                 if (!callJob.isActive) throw InterruptedIOException("Cancelled")
+                AppLog.d("FlvRenewal", "$trace result=opening")
                 val response = call.execute()
                 if (isCancelledOrInterrupted()) {
                     response.close()
@@ -819,20 +869,16 @@ class SeamlessFlvRenewalDataSource(
                     val code = response.code
                     response.close()
                     lastError = IOException("HTTP $code from CDN candidate ${idx + 1}/${candidates.size}")
-                    if (idx + 1 < candidates.size && !isCancelledOrInterrupted()) {
-                        AppLog.w(
-                            "FlvRenewal",
-                            "FLV candidate ${idx + 1}/${candidates.size} returned HTTP $code on ${stream.platform.id}/${stream.roomId} " +
-                                "(host=${hostOnly(candidate.url)}); failing over"
-                        )
-                    }
+                    AppLog.i("FlvRenewal", "$trace result=failed reason=http status=$code")
                     continue
                 }
                 val body = response.body
+                AppLog.i("FlvRenewal", "$trace result=opened status=${response.code}")
                 return OpenedUpstream(
                     stream = stream,
                     candidateIndex = idx,
                     candidates = candidates,
+                    network = network,
                     callJob = callJob,
                     response = response,
                     bodyStream = body.byteStream(),
@@ -851,29 +897,22 @@ class SeamlessFlvRenewalDataSource(
                     throw (e as? InterruptedIOException) ?: InterruptedIOException("Cancelled").apply { initCause(e) }
                 }
                 lastError = e
-                if (idx + 1 < candidates.size) {
-                    AppLog.w(
-                        "FlvRenewal",
-                        "FLV candidate ${idx + 1}/${candidates.size} failed on ${stream.platform.id}/${stream.roomId} " +
-                            "(host=${hostOnly(candidate.url)}, err=${e.javaClass.simpleName}); failing over"
-                    )
-                }
+                val reason = transportFailureKind(e)
+                if (e is IllegalTlsHostnameException) routes.health.rejected(network, stream.platform, candidate.host)
+                // HTTP owns the warning. These records describe the fate of this particular open.
+                AppLog.i("FlvRenewal", "$trace result=failed reason=$reason")
             } finally {
                 if (!handedOff) callJob.cancel()
             }
         }
         if (!isCancelledOrInterrupted()) {
-            val lastHost = candidates.lastOrNull()?.let { hostOnly(it.url) } ?: "-"
-            AppLog.w(
-                "FlvRenewal",
-                "All ${candidates.size - startIndex} FLV candidates exhausted on ${stream.platform.id}/${stream.roomId} " +
-                    "(lastHost=$lastHost, err=${LogSanitizer.sanitize(lastError?.message)})"
-            )
+            AppLog.i("FlvRenewal", "openId=$openId attempts=$attempt platform=${stream.platform.id} result=exhausted")
         }
         throw lastError ?: IOException("Unable to open live FLV stream from any candidate URL")
     }
 
     companion object {
+        private val NEXT_OPEN_ID = AtomicLong()
         private const val READ_CHUNK_SIZE = 32 * 1024
         internal const val PROACTIVE_RENEW_LEAD_MS = 15_000L
         internal const val DOUYU_PROACTIVE_SWITCH_MS = 285_000L
@@ -889,7 +928,7 @@ class SeamlessFlvRenewalDataSource(
         }
 
         private fun hostOnly(url: String): String =
-            url.toHttpUrlOrNull()?.host ?: LogSanitizer.sanitizeUrl(url.substringBefore('?').substringBefore('#'))
+            url.toHttpUrlOrNull()?.host ?: "-"
 
         internal fun isAnonymousDouyuStream(stream: PlayableStream): Boolean {
             if (stream.platform != Platform.DOUYU) return false
@@ -933,7 +972,7 @@ class SeamlessFlvRenewalDataSource(
                 merged.putAll(extraHeaders)
                 merged.putAll(stream.headers)
                 merged.putAll(candidateHeaders)
-                out.add(EndpointCandidate(url = trimmed, headers = merged))
+                out.add(EndpointCandidate(trimmed, merged, flvDeadline(stream, trimmed)))
             }
 
             // A different codec needs a fresh extractor and decoder. Leave that fallback
@@ -941,7 +980,10 @@ class SeamlessFlvRenewalDataSource(
             if (stream.format == StreamFormat.FLV && stream.currentLine.videoCodec == videoCodec &&
                 !stream.url.substringBefore('?').endsWith(".m3u8", ignoreCase = true)
             ) {
-                addCandidate(stream.url, emptyMap())
+                val primary = stream.candidateUrls.firstOrNull {
+                    it.url.trim() == stream.url.trim() && it.format == StreamFormat.FLV && it.line == stream.currentLine
+                }
+                addCandidate(stream.url, primary?.headers.orEmpty())
             }
             for (cand in stream.candidateUrls) {
                 if (cand.format == StreamFormat.FLV && cand.line.videoCodec == videoCodec &&

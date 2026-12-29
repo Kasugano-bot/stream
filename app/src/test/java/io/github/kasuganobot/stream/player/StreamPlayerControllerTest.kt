@@ -6013,4 +6013,118 @@ class StreamPlayerControllerTest {
             controller.release()
         }
     }
+
+    @Test
+    fun longRunningFlvRefreshesAfterRepeatedShortStallsAndUsesOnlyNewCompatibleAddresses() {
+        checkLongFlvBurst(BurstResult.NEW)
+        checkLongFlvBurst(BurstResult.REUSED)
+        checkLongFlvBurst(BurstResult.EXPIRED)
+        checkLongFlvBurst(BurstResult.OTHER_CODEC)
+        checkLongFlvBurst(BurstResult.HLS)
+    }
+
+    @Test
+    fun longRunningFlvLeavesRecoveredBackgroundSplicingAndRecordingSourcesAlone() {
+        checkLongFlvBurst(BurstResult.RECOVERED)
+        checkLongFlvBurst(BurstResult.BACKGROUND)
+        checkLongFlvBurst(BurstResult.SPLICING)
+        checkLongFlvBurst(BurstResult.RECORDING)
+    }
+
+    private enum class BurstResult { NEW, REUSED, EXPIRED, OTHER_CODEC, HLS, RECOVERED, BACKGROUND, SPLICING, RECORDING }
+
+    private fun checkLongFlvBurst(outcome: BurstResult) = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+        val prepared = mutableListOf<StreamCandidateUrl>()
+        val controller = StreamPlayerController(
+            ContextWrapper(null), dummyCallFactory, dispatcher, dispatcher,
+            exoPlayerFactory = { player.proxy },
+            mediaSourceBuilder = { _, candidate -> prepared += candidate; fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+        val initial = sampleStream(url = "https://one.example/live.flv?old")
+        val backup = StreamCandidateUrl(StreamLine("two", "Two"), "https://two.example/live.flv?old", StreamFormat.FLV)
+        val stream = initial.copy(lines = initial.lines + backup.line, candidateUrls = listOf(backup))
+        val fresh = backup.copy(
+            line = if (outcome == BurstResult.OTHER_CODEC) backup.line.copy(videoCodec = "hevc") else backup.line,
+            url = when (outcome) {
+                BurstResult.REUSED -> backup.url
+                BurstResult.EXPIRED -> "https://two.example/live.flv?expires=1"
+                else -> "https://two.example/live.flv?fresh"
+            },
+            headers = mapOf("X-Line" to "new"),
+            format = if (outcome == BurstResult.HLS) StreamFormat.HLS else StreamFormat.FLV
+        )
+        val pending = CompletableDeferred<PlayableStream>()
+        var lookups = 0
+        fun ready() {
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            controller.onVideoFrameRendered()
+            runCurrent()
+        }
+        fun rebuffer() {
+            player.emitIsPlaying(false)
+            player.emitPlaybackState(Player.STATE_BUFFERING)
+            runCurrent()
+            controller.recordSimulatedNetworkBytesForTest(64 * 1024L)
+        }
+        try {
+            controller.playStream(stream, onRenewStream = { lookups++; pending.await() })
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            advanceTimeBy(60_000)
+            controller.onVideoFrameRendered()
+            repeat(2) {
+                rebuffer()
+                advanceTimeBy(1_500)
+                ready()
+                advanceTimeBy(1_000)
+            }
+            rebuffer()
+            advanceTimeBy(1_199)
+            runCurrent()
+            assertEquals(outcome.name, 0, lookups)
+            advanceTimeBy(1)
+            runCurrent()
+            assertEquals(outcome.name, 1, lookups)
+            assertEquals(1, prepared.size)
+            when (outcome) {
+                BurstResult.RECORDING -> controller.onRecordingChanged(true)
+                BurstResult.BACKGROUND -> controller.setHostForegroundState(false)
+                BurstResult.SPLICING -> controller.flvInPlaceRecoveryActive.set(true)
+                BurstResult.RECOVERED -> ready()
+                else -> Unit
+            }
+            pending.complete(stream.copy(url = "https://one.example/live.flv?fresh", candidateUrls = listOf(fresh)))
+            runCurrent()
+            if (outcome == BurstResult.NEW) {
+                assertEquals(2, prepared.size)
+                assertEquals(fresh.url, prepared.last().url)
+                assertEquals("new", prepared.last().headers["X-Line"])
+                assertEquals(1, controller.stallRecoveryCount.value)
+            } else {
+                assertEquals(outcome.name, 1, prepared.size)
+                assertEquals(outcome.name, 0, controller.stallRecoveryCount.value)
+                if (outcome == BurstResult.RECOVERED) {
+                    rebuffer()
+                    advanceTimeBy(1_500)
+                    assertEquals(1, lookups)
+                    assertEquals(1, prepared.size)
+                }
+                if (outcome == BurstResult.REUSED) {
+                    advanceTimeBy(3_299)
+                    runCurrent()
+                    assertEquals(1, prepared.size)
+                    advanceTimeBy(1)
+                    runCurrent()
+                    assertEquals(2, prepared.size)
+                    assertEquals(1, lookups)
+                }
+            }
+        } finally {
+            controller.release()
+        }
+    }
 }

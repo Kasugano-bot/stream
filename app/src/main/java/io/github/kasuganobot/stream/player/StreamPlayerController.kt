@@ -356,6 +356,8 @@ class StreamPlayerController internal constructor(
             field = value
             resetFlvStallBurst()
         }
+    private val flvRouteHealth = FlvRouteHealth(clockMs)
+    private var manualFlvLine = false
     private var activeFlvFactory: SeamlessFlvRenewalDataSource.Factory? = null
     private var candidatePreparedAtMs = -1L
     private var lastPlaylistLoadedAtMs = -1L
@@ -402,7 +404,9 @@ class StreamPlayerController internal constructor(
     // Main thread only. Count completed, visible playback stalls on this source,
     // not startup, decoder changes or the first frame after a background listen.
     private var visibleFlvStallAtMs = -1L
-    private var completedFlvStalls = 0
+    private var previousFlvStallAtMs = -1L
+    private var latestFlvStallAtMs = -1L
+    private var lastFlvBurstLookupAtMs = -1L
     @Volatile
     private var userWantsPlay: Boolean = false
         set(value) {
@@ -521,7 +525,8 @@ class StreamPlayerController internal constructor(
                             lastBufferingStateAtMs - visibleFlvStallAtMs >= FLV_BURST_MIN_STALL_MS &&
                             activeBufferingIsMidPlayback && canRotateVisibleFlv()
                         ) {
-                            completedFlvStalls++
+                            previousFlvStallAtMs = latestFlvStallAtMs
+                            latestFlvStallAtMs = visibleFlvStallAtMs
                         }
                         visibleFlvStallAtMs = -1L
                         // Count only a completed rebuffer which used the active-transfer grace.
@@ -1006,8 +1011,12 @@ class StreamPlayerController internal constructor(
                 ?: return
             val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
+                    flvRouteHealth.networkChanged()
                     defaultNetwork.available(network)
-                    controllerScope.launch { monitor?.networkChanged("netAvailable") }
+                    controllerScope.launch {
+                        resetFlvStallBurst()
+                        monitor?.networkChanged("netAvailable")
+                    }
                     if (pendingResyncAfterNetworkRestore || stallWatchdogExhausted) {
                         onNetworkRestored()
                     }
@@ -1048,6 +1057,7 @@ class StreamPlayerController internal constructor(
         val cb = registeredNetworkCallback
         connectivityManager = null
         registeredNetworkCallback = null
+        flvRouteHealth.networkChanged()
         defaultNetwork.clear()
         if (cm != null && cb != null) {
             try {
@@ -1117,7 +1127,8 @@ class StreamPlayerController internal constructor(
         roomSubtitle: String? = null,
         roomArtworkUri: String? = null,
         onRenewStreamResult: (suspend () -> StreamRenewResult)? = null,
-        onStreamUnavailable: ((LiveStatus) -> Unit)? = null
+        onStreamUnavailable: ((LiveStatus) -> Unit)? = null,
+        manualLineSelection: Boolean = false
     ) {
         if (released) return
         if (roomTitle != null || roomSubtitle != null || roomArtworkUri != null) {
@@ -1183,6 +1194,7 @@ class StreamPlayerController internal constructor(
         readyEnteredAtMs = -1L
         flvInPlaceRecoveryActive.set(false)
         _stallRecoveryNotice.value = null
+        manualFlvLine = manualLineSelection
         activeCandidates = orderedCandidates
         activeCandidateIndex = 0
         activeCandidateIsHls = nextPrimaryIsHls
@@ -2420,40 +2432,70 @@ class StreamPlayerController internal constructor(
     private fun nextCandidateIsAnotherFlvLine(): Boolean {
         val current = activeCandidates.getOrNull(activeCandidateIndex) ?: return false
         val next = activeCandidates[(activeCandidateIndex + 1) % activeCandidates.size]
-        return next.line.id != current.line.id && !isHlsCandidate(next)
+        return compatibleBackup(current, next)
     }
 
     private fun resetFlvStallBurst() {
         visibleFlvStallAtMs = -1L
-        completedFlvStalls = 0
+        previousFlvStallAtMs = -1L
+        latestFlvStallAtMs = -1L
+        lastFlvBurstLookupAtMs = -1L
     }
+
+    private fun recentFlvList(now: Long): Boolean =
+        candidateListAtMs >= 0L && now - candidateListAtMs in 0L..STALE_CANDIDATE_SKIP_THRESHOLD_MS
+
+    private fun compatibleBackup(current: StreamCandidateUrl, next: StreamCandidateUrl): Boolean =
+        next.line.id != current.line.id && next.line.videoCodec == current.line.videoCodec && !isHlsCandidate(next)
 
     private fun canRotateVisibleFlv(): Boolean {
         if (activeCandidateIsHls || videoDisabled || !_isHostInForeground.value ||
             !hasRenderedFirstFrameForAttempt.get() || recordingActive || flvInPlaceRecoveryActive.get() ||
             consecutiveStallRecoveries >= MAX_CONSECUTIVE_STALL_RECOVERIES ||
-            candidateListAtMs < 0L || clockMs() - candidateListAtMs !in 0L..STALE_CANDIDATE_SKIP_THRESHOLD_MS
+            synchronized(tapLock) { activeFlvTapSubscription != null }
         ) return false
-        // Take a recent, compatible backup directly. An asynchronous renewal could
-        // finish after recording starts, or replace the FLV backup with an HLS line.
         val current = activeCandidates.getOrNull(activeCandidateIndex) ?: return false
-        val next = activeCandidates.getOrNull(activeCandidateIndex + 1) ?: return false
-        if (next.line.id == current.line.id || next.line.videoCodec != current.line.videoCodec ||
-            isHlsCandidate(next)
-        ) return false
-        val stream = _currentStream.value ?: return false
-        val needValidUntil = (System.currentTimeMillis() + INITIAL_CONNECT_MAX_TIMEOUT_MS) / 1_000L
-        if ((stream.expiresAtEpochSec ?: Long.MAX_VALUE) <= needValidUntil) return false
-        // Bilibili supplies an independent Unix-seconds deadline on each CDN URL.
-        if (stream.platform == Platform.BILIBILI) {
-            val deadline = next.url.toHttpUrlOrNull()?.queryParameter("expires")
-            if (deadline != null && (deadline.toLongOrNull() ?: 0L) <= needValidUntil) return false
+        val now = clockMs()
+        if (!recentFlvList(now)) {
+            // Reloading an old list must not start a new early failover window. Only a
+            // long-running source with a resolver can request genuinely new addresses.
+            return readyEnteredAtMs >= 0L && now - readyEnteredAtMs > STALE_CANDIDATE_SKIP_THRESHOLD_MS &&
+                onRenewResultCallback != null && activeCandidates.any { compatibleBackup(current, it) }
         }
-        return synchronized(tapLock) { activeFlvTapSubscription == null }
+        val next = activeCandidates.getOrNull(activeCandidateIndex + 1) ?: return false
+        val stream = _currentStream.value ?: return false
+        return compatibleBackup(current, next) &&
+            flvDeadline(stream, next.url) > (System.currentTimeMillis() + INITIAL_CONNECT_MAX_TIMEOUT_MS) / 1_000L
     }
 
     private fun hasVisibleFlvStallBurst(): Boolean =
-        visibleFlvStallAtMs >= 0L && completedFlvStalls >= 2 && canRotateVisibleFlv()
+        visibleFlvStallAtMs >= 0L && previousFlvStallAtMs >= 0L &&
+            clockMs() - previousFlvStallAtMs in 0L..FLV_BURST_WINDOW_MS && canRotateVisibleFlv()
+
+    private data class FlvBackup(val stream: PlayableStream, val ordered: List<StreamCandidateUrl>, val index: Int)
+
+    private fun freshFlvBackup(fresh: PlayableStream): FlvBackup? {
+        val stream = _currentStream.value ?: return null
+        if (!isSameLiveRoom(stream, fresh) || fresh.currentQuality.id != stream.currentQuality.id) return null
+        val current = activeCandidates.getOrNull(activeCandidateIndex) ?: return null
+        val ordered = buildOrderedCandidates(fresh)
+        val deferred = flvRouteHealth.deprioritized(fresh.platform)
+        val needValidUntil = (System.currentTimeMillis() + INITIAL_CONNECT_MAX_TIMEOUT_MS) / 1_000L
+        val next = ordered.firstOrNull { candidate ->
+            compatibleBackup(current, candidate) && activeCandidates.none { it.url == candidate.url } &&
+                candidate.url.toHttpUrlOrNull()?.host.orEmpty() !in deferred &&
+                flvDeadline(fresh, candidate.url) > needValidUntil
+        } ?: return null
+        // Keep every fallback, even when the replacement is the final FLV in the resolver's list.
+        return FlvBackup(fresh, listOf(next) + ordered.filterNot { it === next }, 0)
+    }
+
+    private suspend fun resolveForStall(renewer: suspend () -> StreamRenewResult): StreamRenewResult =
+        withContext(ioDispatcher) {
+            runCatchingCancellable { renewer() }.getOrElse { err ->
+                StreamRenewResult.TransientError(message = err.localizedMessage, isNetworkError = true)
+            }
+        }
 
     private fun startBufferingStallTimer(forceRestart: Boolean) {
         if (!shouldRunStallWatchdog()) {
@@ -2500,12 +2542,15 @@ class StreamPlayerController internal constructor(
             var bytesSinceLastProgress = 0L
             var lastMeaningfulProgressAtMs = -1L
             var playlistGraceApplied = false
+            val network = flvRouteHealth.network
+            var checkedRenewal: StreamRenewResult? = null
             var waitedMs = 0L
             while (waitedMs < targetTimeoutMs) {
                 // Two recovered 1–2 s stalls in quick succession otherwise buy the
                 // same full transfer grace forever. Recheck all guards at the early
                 // deadline: a recording or an in-place splice may have just started.
-                val checkBurst = isMidPlayback && waitedMs == 0L && hasVisibleFlvStallBurst()
+                val checkBurst = isMidPlayback && waitedMs == 0L && hasVisibleFlvStallBurst() &&
+                    (lastFlvBurstLookupAtMs < 0L || startedAtMs - lastFlvBurstLookupAtMs >= FLV_BURST_WINDOW_MS)
                 val expectedDelay = if (checkBurst) {
                     FLV_BURST_CHECK_MS
                 } else if (isMidPlayback) {
@@ -2524,15 +2569,35 @@ class StreamPlayerController internal constructor(
                 }
                 val stillBuffering = _isBuffering.value || currentPlaybackState == Player.STATE_BUFFERING
                 if (!stillBuffering) return@launch
-                val nowMs = clockMs()
-                val elapsedSinceStart = (nowMs - startedAtMs).coerceAtLeast(0L)
-                if (checkBurst) {
-                    if (elapsedSinceStart >= FLV_BURST_CHECK_MS && hasVisibleFlvStallBurst()) {
+                if (checkBurst && clockMs() - startedAtMs >= FLV_BURST_CHECK_MS && hasVisibleFlvStallBurst()) {
+                    val renewer = onRenewResultCallback
+                    val backup = if (recentFlvList(clockMs())) {
+                        FlvBackup(_currentStream.value ?: return@launch, activeCandidates, activeCandidateIndex + 1)
+                    } else if (renewer != null && network === flvRouteHealth.network) {
+                        // This is just a lookup. READY, stop, pause or a different source cancels
+                        // this timer and its child request. Do not open a second playback stream.
+                        lastFlvBurstLookupAtMs = clockMs()
+                        val result = resolveForStall(renewer)
+                        if (!isActive || playbackGeneration.get() != gen || !shouldRunStallWatchdog() ||
+                            currentPlaybackState != Player.STATE_BUFFERING
+                        ) return@launch
+                        if (network === flvRouteHealth.network &&
+                            (result !is StreamRenewResult.Success || isSameLiveRoom(_currentStream.value, result.stream))
+                        ) checkedRenewal = result
+                        if (checkedRenewal != null && result is StreamRenewResult.Success && hasVisibleFlvStallBurst()) {
+                            freshFlvBackup(result.stream)
+                        } else null
+                    } else null
+                    if (backup != null) {
                         triggerStallAutoRefresh(
-                            "repeated_flv_buffering_${FLV_BURST_CHECK_MS}ms", StallType.REBUFFER, useFlvBackup = true
+                            "repeated_flv_buffering_${FLV_BURST_CHECK_MS}ms", StallType.REBUFFER, backup
                         )
                         return@launch
                     }
+                }
+                val nowMs = clockMs()
+                val elapsedSinceStart = (nowMs - startedAtMs).coerceAtLeast(0L)
+                if (checkBurst) {
                     // A delayed main-thread callback may already have crossed the
                     // normal deadline. Still apply the transfer and splice guards below.
                     if (elapsedSinceStart < targetTimeoutMs) {
@@ -2599,7 +2664,8 @@ class StreamPlayerController internal constructor(
                     }
                     // A trickle of bytes can otherwise buy another 2.5 s on every short play/stall
                     // cycle. Keep the normal grace when there is no fallback or a recording is attached.
-                    val repeatedFlvStall = !activeCandidateIsHls && lastSlowFlvRecoveryAtMs >= 0L &&
+                    val repeatedFlvStall = !activeCandidateIsHls && !recordingActive && !videoDisabled &&
+                        _isHostInForeground.value && lastSlowFlvRecoveryAtMs >= 0L &&
                         startedAtMs - lastSlowFlvRecoveryAtMs in 0L until FLV_REBUFFER_RECURRENCE_MS &&
                         nextCandidateIsAnotherFlvLine() && consecutiveStallRecoveries < MAX_CONSECUTIVE_STALL_RECOVERIES &&
                         synchronized(tapLock) { activeFlvTapSubscription == null }
@@ -2616,7 +2682,10 @@ class StreamPlayerController internal constructor(
             }
             val stillBuffering = _isBuffering.value || currentPlaybackState == Player.STATE_BUFFERING
             if (stillBuffering && clockMs() - startedAtMs >= targetTimeoutMs) {
-                triggerStallAutoRefresh(finalReason, if (isMidPlayback) StallType.REBUFFER else StallType.STARTUP)
+                triggerStallAutoRefresh(
+                    finalReason, if (isMidPlayback) StallType.REBUFFER else StallType.STARTUP,
+                    checkedRenewal = checkedRenewal.takeIf { network === flvRouteHealth.network }
+                )
             }
         }
     }
@@ -3165,7 +3234,10 @@ class StreamPlayerController internal constructor(
         return true
     }
 
-    private fun triggerStallAutoRefresh(reason: String, type: StallType, useFlvBackup: Boolean = false) {
+    private fun triggerStallAutoRefresh(
+        reason: String, type: StallType,
+        flvBackup: FlvBackup? = null, checkedRenewal: StreamRenewResult? = null
+    ) {
         if (!shouldRunStallWatchdog()) return
         val stream = _currentStream.value ?: return
 
@@ -3223,20 +3295,21 @@ class StreamPlayerController internal constructor(
         pendingAsyncPlayJob = null
         cancelStallWatchdogJobs()
 
-        val renewer = if (useFlvBackup) null else onRenewResultCallback
+        if (flvBackup != null) {
+            playbackGeneration.incrementAndGet()
+            _currentStream.value = flvBackup.stream
+            activeCandidates = flvBackup.ordered
+            activeCandidateIndex = flvBackup.index
+            prepareCurrentCandidate(flvBackup.stream)
+            return
+        }
+        val renewer = onRenewResultCallback
         if (renewer != null) {
             _isBuffering.value = true
             _playerError.value = null
             val job = controllerScope.launch(start = CoroutineStart.LAZY) {
                 try {
-                    val result = withContext(ioDispatcher) {
-                        runCatchingCancellable { renewer.invoke() }.getOrElse { err ->
-                            StreamRenewResult.TransientError(
-                                message = err.localizedMessage,
-                                isNetworkError = true
-                            )
-                        }
-                    }
+                    val result = checkedRenewal ?: resolveForStall(renewer)
                     if (!isActive || released || playbackGeneration.get() != gen || !userWantsPlay ||
                         !_autoRefreshOnStall.value || mediaSourceGeneration.get() != sourceGen ||
                         pendingAsyncPlayJob !== coroutineContext[Job]
@@ -3811,7 +3884,7 @@ class StreamPlayerController internal constructor(
         val effectiveStream = baseStream.copy(
             currentLine = candidate.line,
             url = candidate.url,
-            headers = candidate.headers,
+            // Only common headers apply across CDNs. The selected line is in remainingFlvCandidates.
             format = StreamFormat.FLV,
             candidateUrls = remainingFlvCandidates
         )
@@ -3830,7 +3903,7 @@ class StreamPlayerController internal constructor(
                 } else {
                     when (val res = cb.invoke()) {
                         is StreamRenewResult.Success -> res.stream.takeIf {
-                            !released &&
+                            !released && isSameLiveRoom(baseStream, it) &&
                                 playbackGeneration.get() == playbackGen &&
                                 mediaSourceGeneration.get() == sourceGen &&
                                 userWantsPlay &&
@@ -3858,6 +3931,7 @@ class StreamPlayerController internal constructor(
         val routes = playbackRoutes?.takeIf { it.generation == sourceGen }
         return SeamlessFlvRenewalDataSource.Factory(
             callFactory = routes?.observe(callFactory) ?: callFactory,
+            routes = FlvSourceRoutes(flvRouteHealth, manualFlvLine && candidate.url == baseStream.url.trim()),
             onUpstreamActivated = activation@{ requested, resolved, line, opened ->
                 if (opened !== effectiveStream && !isSameLiveRoom(opened, baseStream)) return@activation
                 val active = routes?.activate(resolved, line = line) ?: return@activation
@@ -4530,6 +4604,7 @@ class StreamPlayerController internal constructor(
         internal const val ACTIVE_REBUFFER_GRACE_EXTENSION_MS = 2_500L
         private const val ACTIVE_REBUFFER_TIMEOUT_MS = STALL_AUTO_REFRESH_TIMEOUT_MS + ACTIVE_REBUFFER_GRACE_EXTENSION_MS
         private const val FLV_REBUFFER_RECURRENCE_MS = 4_000L
+        private const val FLV_BURST_WINDOW_MS = 20_000L
         private const val FLV_BURST_MIN_STALL_MS = 1_000L
         private const val FLV_BURST_CHECK_MS = 1_200L
         internal const val ACTIVE_NET_FROZEN_FRAME_TIMEOUT_MS = 3_500L
@@ -4743,12 +4818,15 @@ class StreamPlayerController internal constructor(
 
             val primaryUrl = stream.url.trim()
             if (primaryUrl.isNotEmpty() && seen.add(primaryUrl)) {
+                val primary = if (stream.format == StreamFormat.FLV) stream.candidateUrls.firstOrNull {
+                    it.url.trim() == primaryUrl && it.format == stream.format && it.line == stream.currentLine
+                } else null
                 list.add(
                     StreamCandidateUrl(
                         line = stream.currentLine,
                         url = primaryUrl,
                         format = stream.format,
-                        headers = mergeHeaders(emptyMap()),
+                        headers = mergeHeaders(primary?.headers.orEmpty()),
                         hasExternalDemuxedAudio = stream.hasExternalDemuxedAudio
                     )
                 )
