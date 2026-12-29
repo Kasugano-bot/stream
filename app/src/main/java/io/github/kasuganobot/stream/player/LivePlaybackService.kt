@@ -1,5 +1,6 @@
 package io.github.kasuganobot.stream.player
 
+import android.annotation.SuppressLint
 import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.app.NotificationChannel
@@ -24,6 +25,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaStyleNotificationHelper
+import io.github.kasuganobot.stream.BuildConfig
 import io.github.kasuganobot.stream.MainActivity
 import io.github.kasuganobot.stream.R
 import io.github.kasuganobot.stream.core.log.AppLog
@@ -674,8 +676,10 @@ class LivePlaybackService : Service() {
         stopSelf()
     }
 
+    // Only the phone manifest registers this media-session service and declares the permission.
+    @SuppressLint("NotificationPermission")
     private fun updateForegroundNotification() {
-        if (!isForegroundActive) return
+        if (BuildConfig.IS_TV || !isForegroundActive) return
         val nm = getSystemService(NotificationManager::class.java) ?: return
         try {
             nm.notify(NOTIFICATION_ID, buildPlaybackNotification())

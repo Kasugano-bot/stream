@@ -22,6 +22,10 @@ import io.github.kasuganobot.stream.di.RealStreamUiBridge
 
 private const val MIB = 1024L * 1024L
 
+// A vendor may grant a 256 MiB heap even on a 1 GiB projector. An unknown size is not low RAM.
+internal fun limitedTvMemory(lowRam: Boolean, totalBytes: Long): Boolean =
+    lowRam || totalBytes in 1L..1024L * MIB
+
 internal fun imageMemoryBudgetBytes(memoryClassMb: Int, isTv: Boolean, lowRam: Boolean): Long {
     val heap = memoryClassMb.coerceAtLeast(64).toLong() * MIB
     if (!isTv) return (heap * 5 / 100).coerceIn(4 * MIB, 8 * MIB)
@@ -37,6 +41,13 @@ class PureStreamApp : Application(), SingletonImageLoader.Factory {
     // A deep link can start playback without ever showing a cover. Memory trim
     // callbacks must not initialize Coil and open its disk cache in that case.
     @Volatile private var coverCache: MemoryCache? = null
+
+    internal val lowMemoryTv by lazy {
+        if (!BuildConfig.IS_TV) return@lazy false
+        val am = getSystemService(ActivityManager::class.java) ?: return@lazy false
+        val totalBytes = runCatching { ActivityManager.MemoryInfo().also(am::getMemoryInfo).totalMem }.getOrDefault(0L)
+        limitedTvMemory(am.isLowRamDevice, totalBytes)
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -54,7 +65,7 @@ class PureStreamApp : Application(), SingletonImageLoader.Factory {
     override fun newImageLoader(context: PlatformContext): ImageLoader {
         val am = getSystemService(ActivityManager::class.java)
         val memoryBudgetBytes = imageMemoryBudgetBytes(
-            am?.memoryClass ?: 192, BuildConfig.IS_TV, BuildConfig.IS_TV && am?.isLowRamDevice == true
+            am?.memoryClass ?: 192, BuildConfig.IS_TV, BuildConfig.IS_TV && lowMemoryTv
         )
         return ImageLoader.Builder(context)
             .components {

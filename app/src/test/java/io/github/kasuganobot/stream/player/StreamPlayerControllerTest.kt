@@ -12,7 +12,9 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
+import androidx.media3.common.TrackGroup
 import androidx.media3.common.TrackSelectionParameters
+import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
@@ -41,6 +43,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
@@ -69,6 +72,7 @@ class StreamPlayerControllerTest {
         var playbackState: Int = Player.STATE_IDLE
         var playbackSuppressionReason: Int = Player.PLAYBACK_SUPPRESSION_REASON_NONE
         var isPlayingFlag: Boolean = false
+        var currentTracks: Tracks = Tracks.EMPTY
         var parameters: TrackSelectionParameters? = null
         var volume: Float = 1.0f
         var totalBufferedDurationMs: Long = 0L
@@ -195,6 +199,7 @@ class StreamPlayerControllerTest {
                     null
                 }
                 "getPlaybackState" -> playbackState
+                "getCurrentTracks" -> currentTracks
                 "getCurrentTimeline" -> timeline
                 "isCurrentMediaItemLive" -> !timeline.isEmpty
                 "getCurrentPosition" -> positionMs
@@ -390,6 +395,287 @@ class StreamPlayerControllerTest {
             format = format,
             expiresAtEpochSec = expiresAtEpochSec
         )
+    }
+
+    private fun videoTracks(support: Int, selected: Boolean = false): Tracks {
+        val video = Format.Builder().setSampleMimeType("video/hevc").build()
+        return Tracks(listOf(Tracks.Group(TrackGroup(video), false, intArrayOf(support), booleanArrayOf(selected))))
+    }
+
+    private fun mixedCodecs(
+        version: Int,
+        backups: List<Pair<String, String?>> = listOf("a" to "avc1.4D401F"),
+        format: StreamFormat = StreamFormat.FLV
+    ): PlayableStream {
+        val extension = if (format == StreamFormat.HLS) "m3u8" else "flv"
+        fun url(id: String) = "https://example.test/$id.$extension?sig=$version"
+        return sampleStream(url = url("main"), format = format).copy(
+            currentLine = StreamLine("main", "HEVC", videoCodec = "hevc"),
+            candidateUrls = backups.map { (id, codec) ->
+                StreamCandidateUrl(StreamLine(id, id, videoCodec = codec), url(id), format)
+            }
+        )
+    }
+
+    private fun TestScope.withAvcFallback(
+        initial: PlayableStream,
+        renew: (suspend () -> PlayableStream?)? = null,
+        verify: (StreamPlayerController, FakeExoPlayerHandle, List<String>) -> Unit
+    ) {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+        val prepared = mutableListOf<String>()
+        val controller = StreamPlayerController(
+            ContextWrapper(null), dummyCallFactory, dispatcher, dispatcher,
+            exoPlayerFactory = { player.proxy },
+            mediaSourceBuilder = { _, candidate ->
+                prepared += candidate.line.id + candidate.url.substringAfter("?sig=")
+                fakeMediaSource()
+            },
+            clockMs = { testScheduler.currentTime }
+        )
+        try {
+            controller.playStream(initial, onRenewStream = renew)
+            player.currentTracks = videoTracks(C.FORMAT_UNSUPPORTED_SUBTYPE)
+            player.emitPlaybackState(Player.STATE_READY)
+            controller.checkUnsupportedVideo(player.proxy)
+            advanceTimeBy(1_001)
+            player.currentTracks = Tracks.EMPTY
+            assertEquals(listOf("main0", "a0"), prepared)
+            verify(controller, player, prepared)
+        } finally {
+            controller.release()
+        }
+    }
+
+    private fun FakeExoPlayerHandle.failNetwork() {
+        listeners.single().onPlayerError(
+            PlaybackException("offline", null, PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED)
+        )
+    }
+
+    @Test
+    fun tvAvcSurvivesNetworkRenewalAndDecoderRebuildUntilNewPlayRequest() = runTest {
+        withAvcFallback(mixedCodecs(0), { mixedCodecs(1) }) { controller, player, prepared ->
+            player.failNetwork()
+            advanceTimeBy(401)
+            assertEquals(listOf("main0", "a0", "a1"), prepared)
+            controller.setDecodeMode(DecodeMode.SOFTWARE_ONLY)
+            assertEquals("a1", prepared.last())
+            assertEquals("a", controller.activePlaybackLine.value?.id)
+            controller.playStream(mixedCodecs(2))
+            assertEquals("main2", prepared.last())
+            player.currentTracks = videoTracks(C.FORMAT_UNSUPPORTED_TYPE)
+            player.emitPlaybackState(Player.STATE_READY)
+            controller.checkUnsupportedVideo(player.proxy)
+            advanceTimeBy(1_001)
+            assertEquals("a2", prepared.last())
+        }
+    }
+
+    @Test
+    fun tvAvcNetworkErrorsExhaustOnlyCompatibleBackupsAndBoundedRenewalsThenRestore() = runTest {
+        val lines = listOf("unmarked" to null, "a" to "AVC", "other" to "hevc", "b" to "h264")
+        var calls = 0
+        withAvcFallback(mixedCodecs(0, lines), { mixedCodecs(++calls, lines) }) { controller, player, prepared ->
+            repeat(3) {
+                player.failNetwork()
+                player.failNetwork()
+                advanceTimeBy(801)
+            }
+            assertEquals(2, calls)
+            assertEquals(listOf("main0", "a0", "b0", "a1", "b1", "a2", "b2"), prepared)
+            assertNotNull(controller.playerError.value)
+            controller.onNetworkRestored()
+            runCurrent()
+            assertEquals("b3", prepared.last())
+            assertEquals("b", controller.activePlaybackLine.value?.id)
+            assertNull(controller.playerError.value)
+        }
+    }
+
+    @Test
+    fun tvAvcEofAndStallsRotateWithinRenewedOrReusedAvcLines() = runTest {
+        val lines = listOf("a" to "avc", "b" to "avc3.64001E")
+        var calls = 0
+        withAvcFallback(mixedCodecs(0, lines), {
+            if (++calls == 3) null else mixedCodecs(calls, lines)
+        }) { controller, player, prepared ->
+            player.emitPlaybackState(Player.STATE_ENDED)
+            runCurrent()
+            repeat(2) {
+                player.emitPlaybackState(Player.STATE_READY)
+                player.emitPlaybackState(Player.STATE_BUFFERING)
+                advanceTimeBy(2_001)
+            }
+            assertEquals(listOf("main0", "a0", "a1", "b2", "a2"), prepared)
+            assertEquals(2, controller.stallRecoveryCount.value)
+        }
+    }
+
+    @Test
+    fun tvAvcLocalStallRotationCannotWrapBackToHevcOrExceedRetryCap() = runTest {
+        withAvcFallback(mixedCodecs(0)) { controller, _, prepared ->
+            advanceTimeBy(36_001)
+            assertEquals(listOf("main0") + List(6) { "a0" }, prepared)
+            assertEquals(5, controller.stallRecoveryCount.value)
+            assertNotNull(controller.playerError.value)
+            assertFalse(controller.isBuffering.value)
+        }
+    }
+
+    @Test
+    fun tvAvcProactiveHlsRenewalHandlesRenamedLinesAndChangedListIndices() = runTest {
+        val initial = mixedCodecs(0, format = StreamFormat.HLS)
+            .copy(expiresAtEpochSec = System.currentTimeMillis() / 1000L + 30)
+        val next = mixedCodecs(1, listOf("c" to "avc", "d" to "avc"), StreamFormat.HLS)
+        withAvcFallback(initial, { next }) { controller, player, prepared ->
+            controller.setAutoRefreshOnStall(false)
+            advanceTimeBy(20_000)
+            player.failNetwork()
+            assertEquals(listOf("main0", "a0", "c1", "d1"), prepared)
+        }
+    }
+
+    @Test
+    fun tvProactiveHlsRefreshDoesNotInterruptAvcForAnIncompatibleReplacement() = runTest {
+        val initial = mixedCodecs(0, format = StreamFormat.HLS)
+            .copy(expiresAtEpochSec = System.currentTimeMillis() / 1000L + 30)
+        var calls = 0
+        withAvcFallback(initial, { mixedCodecs(++calls, emptyList(), StreamFormat.HLS) }) { controller, player, prepared ->
+            player.emitPlaybackState(Player.STATE_READY)
+            advanceTimeBy(20_000)
+            assertEquals(1, calls)
+            assertEquals(listOf("main0", "a0"), prepared)
+            assertTrue(player.playWhenReady)
+            assertNull(controller.playerError.value)
+        }
+    }
+
+    @Test
+    fun tvInPlaceFlvRenewalKeepsTheServingUnmarkedLineBeforeNewAvcBackups() = runTest {
+        val unknown = mixedCodecs(1, listOf("u" to null))
+        val renewed = mixedCodecs(2, listOf("u" to null, "a" to "avc", "b" to "avc"))
+        withAvcFallback(mixedCodecs(0), { unknown }) { controller, player, prepared ->
+            player.emitPlaybackState(Player.STATE_ENDED)
+            runCurrent()
+            val factory = controller.buildFlvDataSourceFactory(
+                unknown, unknown.candidateUrls.single(),
+                controller.currentPlaybackGeneration, controller.currentMediaSourceGeneration
+            )
+            // The FLV splicer keeps using the same codec and reports the endpoint
+            // it actually opened, which can differ from the extractor's primary.
+            @Suppress("UNCHECKED_CAST")
+            val activated = factory.javaClass.getDeclaredField("onUpstreamActivated")
+                .apply { isAccessible = true }.get(factory) as (String, String, StreamLine, PlayableStream) -> Unit
+            val serving = renewed.candidateUrls.first()
+            activated(serving.url, serving.url, serving.line, renewed)
+            runCurrent()
+            assertEquals(serving.line, controller.activePlaybackLine.value)
+            player.failNetwork()
+            player.failNetwork()
+            assertEquals(listOf("main0", "a0", "u1", "a2", "b2"), prepared)
+        }
+    }
+
+    @Test
+    fun tvRenewalAfterAvcCanTryUnmarkedVideoButStopsWhenOnlyIncompatibleFormatsRemain() = runTest {
+        val unknown = mixedCodecs(1, listOf("unmarked" to null))
+        var calls = 0
+        withAvcFallback(mixedCodecs(0), {
+            if (++calls == 1) unknown else mixedCodecs(2, emptyList())
+        }) { controller, player, prepared ->
+            player.emitPlaybackState(Player.STATE_ENDED)
+            runCurrent()
+            assertEquals("unmarked1", prepared.last())
+            player.emitPlaybackState(Player.STATE_ENDED)
+            advanceTimeBy(20_000)
+            assertEquals(2, calls)
+            assertEquals(listOf("main0", "a0", "unmarked1"), prepared)
+            assertEquals(StreamPlayerController.UNSUPPORTED_VIDEO, controller.playerError.value)
+            assertFalse(controller.isBuffering.value)
+            assertFalse(player.playWhenReady)
+        }
+    }
+
+    @Test
+    fun tvUnselectedUnsupportedVideoTriesOnlyOneAdvertisedAvcThenStopsWithAdvice() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+        val tried = mutableListOf<String>()
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null), callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher, ioDispatcher = dispatcher, exoPlayerFactory = { player.proxy },
+            mediaSourceBuilder = { _, candidate -> tried += candidate.line.id; fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+        val source = sampleStream().copy(
+            currentLine = StreamLine("hevc", "主线路", videoCodec = "hevc"),
+            candidateUrls = listOf("unknown" to null, "avc1" to "AVC", "avc2" to "h264").map { (id, codec) ->
+                StreamCandidateUrl(StreamLine(id, id, videoCodec = codec), "https://example.com/$id.flv", StreamFormat.FLV)
+            }
+        )
+        try {
+            controller.playStream(source)
+            player.currentTracks = videoTracks(C.FORMAT_UNSUPPORTED_SUBTYPE)
+            player.emitPlaybackState(Player.STATE_READY)
+            controller.checkUnsupportedVideo(player.proxy)
+            advanceTimeBy(999)
+            assertEquals(listOf("hevc"), tried)
+            advanceTimeBy(2)
+            assertEquals(listOf("hevc", "avc1"), tried)
+            assertNull(controller.playerError.value)
+            player.currentTracks = videoTracks(C.FORMAT_EXCEEDS_CAPABILITIES)
+            player.emitPlaybackState(Player.STATE_READY)
+            controller.checkUnsupportedVideo(player.proxy)
+            advanceTimeBy(1_100)
+            assertEquals(StreamPlayerController.UNSUPPORTED_VIDEO, controller.playerError.value)
+            assertFalse(player.playWhenReady)
+            assertEquals(listOf("hevc", "avc1"), tried)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
+    fun tvNeverInterruptsPendingSelectionsSupportedVideoOrAReplacementStream() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null), callFactory = dummyCallFactory,
+            mainDispatcher = dispatcher, ioDispatcher = dispatcher, exoPlayerFactory = { player.proxy },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() }, clockMs = { testScheduler.currentTime }
+        )
+        try {
+            controller.playStream(sampleStream())
+            player.emitPlaybackState(Player.STATE_READY)
+            for (tracks in listOf(Tracks.EMPTY, videoTracks(C.FORMAT_HANDLED),
+                videoTracks(C.FORMAT_EXCEEDS_CAPABILITIES, true))
+            ) {
+                player.currentTracks = tracks
+                controller.checkUnsupportedVideo(player.proxy)
+                advanceTimeBy(1_100)
+                assertNull(controller.playerError.value)
+            }
+            player.currentTracks = videoTracks(C.FORMAT_UNSUPPORTED_TYPE)
+            controller.checkUnsupportedVideo(player.proxy)
+            player.currentTracks = videoTracks(C.FORMAT_HANDLED, true)
+            advanceTimeBy(1_100)
+            assertTrue(player.playWhenReady)
+            player.currentTracks = videoTracks(C.FORMAT_UNSUPPORTED_TYPE)
+            controller.checkUnsupportedVideo(player.proxy)
+            controller.playStream(sampleStream("next"))
+            player.emitPlaybackState(Player.STATE_READY)
+            advanceTimeBy(1_100)
+            assertNull(controller.playerError.value)
+            assertTrue(player.playWhenReady)
+            controller.checkUnsupportedVideo(player.proxy)
+            controller.setHostForegroundState(false)
+            advanceTimeBy(1_100)
+            assertNull(controller.playerError.value)
+        } finally {
+            controller.release()
+        }
     }
 
     @Test

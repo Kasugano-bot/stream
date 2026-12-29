@@ -376,29 +376,27 @@ class HuyaExtractor internal constructor(
                 primaryStripImgPlus = true
             }
             val cacheKey = "${cand.cdnType.uppercase(Locale.ROOT)}|$effectiveStreamName"
-            uniqueFetchSpecs.putIfAbsent(
-                cacheKey,
-                WupTokenFetchSpec(
+            if (cacheKey !in uniqueFetchSpecs) {
+                uniqueFetchSpecs[cacheKey] = WupTokenFetchSpec(
                     cacheKey = cacheKey,
                     flvUrl = cand.flvUrl,
                     effectiveStreamName = effectiveStreamName,
                     presenterUid = cand.effectivePresenterUid(snapshot.presenterUid)
                 )
-            )
+            }
         }
 
         if (primaryStripImgPlus) {
             val primaryCand = candidates[orderedIndices.first()]
             val unstrippedKey = "${primaryCand.cdnType.uppercase(Locale.ROOT)}|${primaryCand.streamName}"
-            uniqueFetchSpecs.putIfAbsent(
-                unstrippedKey,
-                WupTokenFetchSpec(
+            if (unstrippedKey !in uniqueFetchSpecs) {
+                uniqueFetchSpecs[unstrippedKey] = WupTokenFetchSpec(
                     cacheKey = unstrippedKey,
                     flvUrl = primaryCand.flvUrl,
                     effectiveStreamName = primaryCand.streamName,
                     presenterUid = primaryCand.effectivePresenterUid(snapshot.presenterUid)
                 )
-            )
+            }
         }
 
         // Pre-fetch unique (cdnType, effectiveStreamName) WUP tokens concurrently (1x RTT instead of 3-4x RTT).

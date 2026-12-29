@@ -25,7 +25,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
-import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -40,6 +39,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -53,7 +53,6 @@ import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
 import io.github.kasuganobot.stream.ui.StreamUiBridge
-import io.github.kasuganobot.stream.ui.screens.PlatformWebLoginHelper
 import io.github.kasuganobot.stream.ui.screens.QrCodeGenerator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -86,7 +85,7 @@ private fun backupPicker(packages: PackageManager): Intent? {
         }
         if (stubs.isEmpty()) return request
         val pickers = candidates - stubs.toSet()
-        if (pickers.size == 1) return request.setComponent(pickers.single())
+        if (pickers.size == 1 || Build.VERSION.SDK_INT < 24) return request.setComponent(pickers.first())
         return Intent.createChooser(request, "选择备份文件")
             .putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, stubs.toTypedArray())
     }
@@ -95,7 +94,7 @@ private fun backupPicker(packages: PackageManager): Intent? {
 
 @Composable
 private fun Setting(id: String, title: String, value: String, onClick: () -> Unit) {
-    TvTarget(id, onClick, Modifier.fillMaxWidth().height(44.dp)) { focused ->
+    TvTarget(id, onClick, Modifier.fillMaxWidth().height(40.dp)) { focused ->
         Row(
             Modifier.fillMaxSize().background(if (focused) Mint else Panel, TvShape).padding(horizontal = 13.dp),
             horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically
@@ -103,7 +102,7 @@ private fun Setting(id: String, title: String, value: String, onClick: () -> Uni
             TvLabel(title, 16, color = if (focused) Ink else White, bold = focused)
             Spacer(Modifier.weight(1f))
             TvLabel(value, 15, color = if (focused) Ink else Mint)
-            Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null, Modifier.size(17.dp), if (focused) Ink else Muted)
+            TvIcon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null, Modifier.size(17.dp), if (focused) Ink else Muted)
         }
     }
 }
@@ -159,6 +158,13 @@ internal fun TvSettings(bridge: StreamUiBridge) {
                         DecodeMode.SOFTWARE_ONLY
                     } else DecodeMode.HARDWARE_DEFAULT)
                 }
+                if (LocalView.current.isHardwareAccelerated) {
+                    Setting("output", "画面输出", if (prefs.tvTextureOutput) "兼容显示" else "系统优先") {
+                        bridge.updatePreferences { it.copy(tvTextureOutput = !it.tvTextureOutput) }
+                    }
+                } else {
+                    TvLabel("窗口未启用硬件加速，仅使用系统输出", 14, color = Muted, lines = 2)
+                }
                 Setting("danmaku", "弹幕", if (prefs.danmakuConfig.enabled) "已开启" else "已关闭") {
                     bridge.updateDanmakuConfig { it.copy(enabled = !it.enabled) }
                 }
@@ -181,7 +187,10 @@ internal fun TvSettings(bridge: StreamUiBridge) {
                         }
                     }
                 }
-                TvLabel("按确定键切换选项。低配设备建议选择均衡或流畅画质，并使用硬解。", 14, color = Muted, lines = 2)
+                val tip = if (LocalView.current.isHardwareAccelerated) {
+                    "卡顿时可选流畅画质。只有声音没有画面时，尝试兼容显示。"
+                } else "卡顿时可选流畅画质。硬解花屏时，尝试软件兼容。"
+                TvLabel(tip, 14, color = Muted, lines = 2)
             }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(9.dp)) {
                 TvLabel("平台帐号", 20, bold = true)
@@ -273,7 +282,7 @@ private fun TvQrLogin(bridge: StreamUiBridge, platform: Platform, onClose: () ->
                     image = withContext(Dispatchers.Default) {
                         QrCodeGenerator.resolveQrImageBitmap(session.qrContentUrl, sizePx = 480)
                     }
-                    status = "请用${PlatformWebLoginHelper.appClientNameFor(platform)} App 扫码"
+                    status = "请用${platform.displayName.removeSuffix("直播")} App 扫码"
                     while (isActive) {
                         delay(2_000L)
                         val result = bridge.pollQrLoginSession(platform, session)

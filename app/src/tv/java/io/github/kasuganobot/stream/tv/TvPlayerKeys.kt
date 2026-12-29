@@ -4,6 +4,7 @@ import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.PlaybackSleepTimer
 import io.github.kasuganobot.stream.core.model.VideoAspectMode
+import io.github.kasuganobot.stream.player.forVideoOutput
 import io.github.kasuganobot.stream.ui.LiveRoomUiState
 
 internal enum class TvPlayerKey {
@@ -12,7 +13,7 @@ internal enum class TvPlayerKey {
 
 internal enum class TvPlayerControl(val title: String) {
     HIDE("收起"), PLAYBACK("播放"), QUALITY("清晰度"), LINE("线路"), ASPECT("画面"),
-    DECODE("解码"), DANMAKU("弹幕"), FOLLOW("关注"), TIMER("定时")
+    DECODE("解码"), DANMAKU("弹幕"), FOLLOW("关注"), NODE("节点"), TIMER("定时")
 }
 
 internal enum class TvTransport(val label: String) {
@@ -31,9 +32,13 @@ internal fun LiveRoomUiState.tvTransport(nowMs: Long): TvTransport = when {
 
 internal data class TvPlayerChoice(val id: String, val label: String, val selected: Boolean)
 
+internal const val TOGGLE_TV_OUTPUT = "toggle_output"
+
 internal fun TvPlayerControl.choices(
     live: LiveRoomUiState,
-    timer: PlaybackSleepTimer?
+    timer: PlaybackSleepTimer?,
+    textureOutput: Boolean = false,
+    textureAvailable: Boolean = true
 ): List<TvPlayerChoice> = when (this) {
     TvPlayerControl.QUALITY -> live.stream?.qualities.orEmpty()
         .filterNot { it.isAudioOnly }
@@ -44,12 +49,21 @@ internal fun TvPlayerControl.choices(
     TvPlayerControl.LINE -> live.stream?.lines.orEmpty().map {
         TvPlayerChoice(it.id, it.name, it.id == live.displayedLine?.id)
     }
-    TvPlayerControl.ASPECT -> VideoAspectMode.entries.map {
-        TvPlayerChoice(it.name, it.displayName, it == live.aspectMode)
+    TvPlayerControl.ASPECT -> buildList {
+        val active = live.aspectMode.forVideoOutput(textureAvailable)
+        for (mode in VideoAspectMode.entries) {
+            if (mode == mode.forVideoOutput(textureAvailable)) add(TvPlayerChoice(mode.name, mode.displayName, mode == active))
+        }
+        if (textureAvailable) {
+            add(TvPlayerChoice(TOGGLE_TV_OUTPUT, if (textureOutput) "恢复系统输出" else "切换兼容显示（黑屏时）", false))
+        }
     }
     TvPlayerControl.DECODE -> DecodeMode.entries.map {
         TvPlayerChoice(it.name, it.displayName, it == live.decodeMode)
     }
+    TvPlayerControl.NODE -> if (live.canShowPlaybackDetails) {
+        listOf(TvPlayerChoice("node", "查看播放节点", false))
+    } else emptyList()
     TvPlayerControl.TIMER -> listOf(0, 15, 30, 45, 60, 90, 120).map {
         TvPlayerChoice(it.toString(), if (it == 0) "关闭定时" else "$it 分钟", it == (timer?.minutes ?: 0))
     }
@@ -62,6 +76,7 @@ internal sealed interface TvPlayerEffect {
     data object Retry : TvPlayerEffect
     data object ToggleFollow : TvPlayerEffect
     data object ToggleDanmaku : TvPlayerEffect
+    data object QueryNode : TvPlayerEffect
     data class Zap(val delta: Int) : TvPlayerEffect
     data class Choose(val control: TvPlayerControl, val id: String) : TvPlayerEffect
 }
@@ -110,6 +125,10 @@ internal data class TvPlayerFocus(
         if (control != null && optionId != null) {
             val index = options.indexOfFirst { it.id == optionId }
             if (index < 0 || key == TvPlayerKey.LEFT) return TvPlayerMove(bar)
+            // Unlike a setting, sending the displayed node IP requires an explicit confirmation.
+            if (control == TvPlayerControl.NODE) {
+                return TvPlayerMove(this, if (key == TvPlayerKey.OK) TvPlayerEffect.QueryNode else null)
+            }
             if (key == TvPlayerKey.OK || key == TvPlayerKey.RIGHT) {
                 val unchanged = options[index].selected && control != TvPlayerControl.TIMER
                 return TvPlayerMove(bar, if (unchanged) null else TvPlayerEffect.Choose(control, optionId))

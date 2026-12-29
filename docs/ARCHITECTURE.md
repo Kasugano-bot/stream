@@ -8,20 +8,38 @@
 
 ### 设备发行版
 
-同一 `app` 模块用 `device` 产品维度生成 `phone` 和 `tv`。二者共用平台协议、播放器、弹幕、数据模型与 `StreamUiBridge`。各自的 `MainActivity` 放在对应源集，电视包追加 `.tv`，两个应用各自持有沙箱、文件提供者和版本码。手机版最低 API 28，电视版最低 API 24。
+同一 `app` 模块用 `device` 产品维度生成 `phone` 和 `tv`。二者共用平台协议、播放器、弹幕、数据模型与 `StreamUiBridge`。各自的 `MainActivity` 放在对应源集，电视包追加 `.tv`，两个应用各自持有沙箱和版本码。手机版最低 API 28、目标 API 37，电视版最低 API 23、目标 API 33。仅手机清单声明文件分享、网页登录、录像回放和前台播放服务。
 
-电视端不依赖系统把设备识别成 Android TV。清单同时声明普通和 Leanback 桌面入口，触屏和 Leanback 均为可选功能。界面按窗口尺寸适配 4∶3 与宽屏。旧系统使用分层图标，标准和 URL 安全的 Base64 编解码用 Kotlin 标准库，录像文件探测与手机更新安装只在支持的版本开放。
+电视端不依赖系统把设备识别成 Android TV。清单同时声明普通和 Leanback 桌面入口，触屏和 Leanback 均为可选功能。界面按窗口尺寸适配 4∶3 与宽屏。旧系统使用分层图标，标准和 URL 安全的 Base64 编解码用 Kotlin 标准库，Android 6 结合连接广播与网络回调读取默认网络，避免副网络变化误触发恢复。电视版使用兼容 API 23 的 Compose Foundation、Coil 和 DataStore，手机版保留 Material 3 Expressive、Navigation 和原依赖版本。
 
 - `TvBrowser` 保存当前平台、分区或搜索词、当前结果页及返回目标。网络请求绑定递增序号。平台返回的大页按 6 或 8 张卡片分屏显示，进入播放器时卸载网格，保留当前列表作为换台顺序。
 - `TvTarget` 和 `TvFocus` 协作管理焦点。设置对话框独立持有焦点，订阅列表重排时按房间身份恢复。`TvPlayerFocus` 将物理按键映射为控制栏和选项面板的操作，按选项 ID 应用选择，保留换台前的红外按键去重记录。
 - `rankedVideoQuality` 按平台提供的码率为电视预选视频档位。虎牙直播使用已有房间快照，轮播等待实际清晰度列表。B 站优先按 QN 解析，手动选择清晰度绕过预选。手机版沿用原有档位顺序。
 - 电视默认关闭弹幕。关闭时移除弹幕舞台且不订阅聊天室消息。开启时根据房间、播放意图、可见性和错误状态建立或停止连接。封面在固定尺寸下串行解码，Coil 内存预算为 2–4 MiB，磁盘上限 64 MiB。进入直播间、转入后台或收到低内存信号时释放缓存。
 
+电视端的「节点」面板仅在可见时订阅播放器诊断数据。节点身份取自实际连接，HLS 以媒体分片为准。只有用户确认时才通过独立的 HTTPS 客户端调用 [IP9](https://www.ip9.com.cn/)，不携带平台凭证，不跟随重定向，限制响应为 4 KiB，单次调用超时 6 秒，含证书兼容处理的总时限 8 秒。相邻操作至少间隔 1.1 秒，回显地址必须与请求相符。换源、离开面板或转入后台即取消请求。离线地址库和授权文件放在 `src/phone/assets`。
+
+旧版 Android 可能缺少 [ISRG Root X1](https://letsencrypt.org/docs/certificate-compatibility/)。API 23–25 先按系统信任库校验证书，只有证书握手错误才尝试仅信任该根的独立客户端。主机名、完整证书链仍须通过标准校验。此兼容逻辑只用于固定的 IP9 主机。在发出 HTTP 请求前，兼容客户端遇到无底层原因的握手中断时可使用相同校验规则重试一次。两套信任库共用本次确认的发送标记，网络拦截器拒绝重复提交，收到 503 响应也不会自动重发。电视包中的 `isrg_root_x1.der` 取自 [Let's Encrypt 根证书列表](https://letsencrypt.org/certificates/)，SHA-256 为 `96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6`。变更信任根前需复核发布方和测试中的指纹。Android 6 的共享客户端另在初始请求和重定向的各次交换中检查仅允许 HTTPS 的域，测试对照 `network_security_config.xml` 中的域名列表。
+
 操作说明和验证命令见[电视与投影仪指南](ANDROID_TV.md)。
+
+### 电视硬件适配
+
+安装、解码和画面输出分别取决于系统 ABI、固件注册的解码器与显示通道。以下资料用于设计兼容路径，不能据此认定具体商品机型通过测试。
+
+| 公开架构示例 | 应用的处理方式 |
+| --- | --- |
+| [Android 32 位与 64 位 ABI](https://developer.android.com/ndk/guides/abis) | 同一 APK 保留 ARMv7、ARM64、x86 和 x86_64。按系统 ABI 安装，不根据 CPU 名称推测系统位数。构建时对每个原生库核对四种 ABI |
+| [联发科 S900](https://www.mediatek.com/products/pentonic/s900)、[瑞芯微 RK3566](https://www.rock-chips.com/uploads/pdf/2022.8.26/191/RK3566%20Brief%20Datasheet.pdf) | 芯片可以同时提供 GPU、NPU 和独立视频解码能力。由 Media3 枚举设备实际注册的 MediaCodec，硬解优先，保留未知厂商的解码器 |
+| [全志 H736 投影方案](https://www.allwinnertech.com/index.php?a=index&c=product&id=153&solveid=42)、[晶晨多媒体架构](https://www.amlogic.com/technology/)、[海思智慧大屏](https://www.hisilicon.com/cn/products/smart-media/TV) | 视频解码、梯形校正和画质增强随芯片、厂商与固件而异。默认把图像交给系统显示层，避免把解码帧回读到应用做二次处理 |
+
+- **视频输出**首选 [SurfaceView](https://developer.android.com/media/media3/ui/surface)，为系统的 [Hardware Composer](https://source.android.com/docs/core/graphics/hwc) 保留直接合成的机会。实际裁切或用户选择兼容显示时切到 TextureView。电视裁切以窗口尺寸创建视图，在几何尺寸发生变化时更新矩阵，避免以全屏宽度创建数倍屏幕高度的竖屏视图。切换兼容显示保留解码配置。若窗口未启用硬件加速，[TextureView 无法显示画面](https://developer.android.com/reference/android/view/TextureView)。此时隐藏兼容显示与铺满裁剪，已有裁剪偏好临时按适应屏幕呈现，不覆盖原设置。使用系统哪条画质链路由固件决定。Android 的 [NNAPI](https://developer.android.com/ndk/guides/neuralnetworks/migration-guide) 面向机器学习推理，无法用它通用地开关厂商视频后处理。
+- **选档与恢复**以平台给出的变体和系统解码器为准。[Android 10 起提供的硬件能力信息](https://developer.android.com/media/optimize/performance/codec) 可能缺失，不能要求所有设备上报。Twitch、Kick 的 HLS 变体保留宽高、帧率与编码，电视的均衡和流畅档在码率预算内优先选择 720p 和 480p 以内的变体，同档优先 AVC 与常规帧率。遇到明确的格式不支持错误，或者 READY 后仍有视频轨而全部不受支持且未被选中，最多触发一次切换，尝试后续候选中的 AVC 线路。此后本次播放在刷新地址、断线重连、卡顿恢复和解码器重建时继续优先使用 AVC，避免轮转回已知不支持的编码。新列表缺少 AVC 时可试用编码未知的线路。用户主动发起新播放时恢复完整列表。没有视频轨、只听声音、正在切换或已经选中的视频均不会因这个检查而被打断。
+- **资源限制**依据低内存标记、可见物理内存和应用堆预算。系统报告低内存或可见内存不超过 1 GiB 时，封面缓存减到 2 MiB。上述设备以及堆上限不超过 128 MiB 的电视，弹幕图像缓存上限 2 MiB，每帧最多新增 2 条，同屏最多 12 条。较小的用户设置仍然生效，不覆写已保存的偏好。
 
 ### 共享模块
 
-PureStream 面向 **Android 17 (API 37.2)** 原生构建，采用 **纯 Kotlin + Jetpack Compose (Material 3 Expressive 1.5.0) + Media3 (1.11.1) + OkHttp (5.5.1)** 单模块清晰分包（Clean Package Boundaries）架构。全工程摒弃反射式依赖注入框架、笨重的嵌入式 JS 引擎（QuickJS / V8）、重型 Protobuf 运行库与 FFmpeg 原生动态库，将 WebView 登录严格隔离于按需即焚的独立 `:login` 进程，使开启 R8 资源压缩与代码混淆后的七平台 V3 签名 Release APK 体积控制在 **约 10 MiB**（含离线 IP 数据），并原生满足 Android 17 **16 KB 内存页对齐 (`useLegacyPackaging = false`)** 规范。
+PureStream 使用 **Android 17 (API 37.2)** SDK 编译，采用 **纯 Kotlin + Jetpack Compose (Material 3 Expressive 1.5.0) + Media3 (1.11.1) + OkHttp (5.5.1)** 单模块清晰分包（Clean Package Boundaries）架构。全工程摒弃反射式依赖注入框架、笨重的嵌入式 JS 引擎（QuickJS / V8）、重型 Protobuf 运行库与 FFmpeg 原生动态库，将 WebView 登录严格隔离于按需即焚的独立 `:login` 进程，使开启 R8 资源压缩与代码混淆后的手机 APK 体积控制在 **约 10 MiB**（含离线 IP 数据），并原生满足 Android 17 **16 KB 内存页对齐 (`useLegacyPackaging = false`)** 规范。
 
 ```mermaid
 flowchart TD

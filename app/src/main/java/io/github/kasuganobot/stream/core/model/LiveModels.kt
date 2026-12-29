@@ -1,6 +1,8 @@
 package io.github.kasuganobot.stream.core.model
 
 import java.util.Locale
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -157,7 +159,7 @@ fun Iterable<LiveRoom>.buildRoomIdentityIndex(): Map<String, LiveRoom> {
     }
     for (room in this) {
         for (key in room.identityKeys()) {
-            index.putIfAbsent(key, room)
+            if (key !in index) index[key] = room
         }
     }
     return index
@@ -199,7 +201,13 @@ data class StreamQuality(
     val id: String,
     val name: String,
     val bitrate: Int = 0,
-    val sortOrder: Int = 0
+    val sortOrder: Int = 0,
+    /** Optional variant hints. Zero means the dimensions or frame rate are unknown. */
+    val width: Int = 0,
+    val height: Int = 0,
+    val frameRate: Double = 0.0,
+    /** HLS CODECS may include audio and video in either order. */
+    val codecs: String? = null
 ) {
     val isAudioOnly: Boolean get() = id.equals("audio_only", ignoreCase = true)
 }
@@ -330,7 +338,11 @@ data class AppPreferences(
     val githubRepo: String = "stream",
     val githubToken: String = "",
     val danmakuConfig: DanmakuConfig = DanmakuConfig(),
-    val danmakuFilters: DanmakuFilters = DanmakuFilters()
+    val danmakuFilters: DanmakuFilters = DanmakuFilters(),
+    // A device-specific workaround for broken video overlays. Leave existing phone backups unchanged.
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val tvTextureOutput: Boolean = false
 )
 
 @Serializable

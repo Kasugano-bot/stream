@@ -149,6 +149,18 @@ class LocalCiScriptTest {
                 """
                 #!/usr/bin/env bash
                 set -eu
+                if [[ "${'$'}1" == list ]]; then
+                  echo "classes.dex"
+                  if [[ -n "${'$'}{STUB_TV_REGION_ASSET:-}" ]]; then echo "assets/regions.psip"; fi
+                  if [[ -n "${'$'}{STUB_TV_SINGLE_ABI:-}" ]]; then echo "lib/arm64-v8a/libtest.so"; fi
+                  if [[ -n "${'$'}{STUB_TV_PARTIAL_ARM:-}" ]]; then
+                    for abi in armeabi-v7a arm64-v8a x86 x86_64; do
+                      echo "lib/${'$'}abi/libtest.so"
+                      if [[ "${'$'}abi" != armeabi-v7a ]]; then echo "lib/${'$'}abi/libother.so"; fi
+                    done
+                  fi
+                  exit 0
+                fi
                 args="${'$'}(tail -1 "${gradlewLog.absolutePath}")"
                 version="${'$'}{args#*-PappVersionName=}"
                 version="${'$'}{version%% *}"
@@ -158,6 +170,8 @@ class LocalCiScriptTest {
                 if [[ "${'$'}args" == *assembleTvRelease* ]]; then package+=.tv; fi
                 echo "package: name='${'$'}{STUB_PACKAGE:-${'$'}package}' versionCode='${'$'}{STUB_APK_VERSION_CODE:-${'$'}code}' versionName='${'$'}version'"
                 if [[ "${'$'}package" == *.tv && -z "${'$'}{STUB_TV_NO_LAUNCHER:-}" ]]; then
+                  echo "sdkVersion:'${'$'}{STUB_TV_MIN_SDK:-23}'"
+                  echo "targetSdkVersion:'${'$'}{STUB_TV_TARGET_SDK:-33}'"
                   echo "launchable-activity: name='MainActivity'"
                   echo "leanback-launchable-activity: name='MainActivity' banner='res/tv.xml'"
                   echo "uses-feature-not-required: name='android.hardware.touchscreen'"
@@ -183,7 +197,7 @@ class LocalCiScriptTest {
                 """
                 #!/usr/bin/env bash
                 echo "Verifies"
-                echo "Verified using v1 scheme (JAR signing): false"
+                echo "Verified using v1 scheme (JAR signing): ${'$'}{STUB_TV_V1:-true}"
                 echo "Verified using v2 scheme (APK Signature Scheme v2): true"
                 echo "Verified using v3 scheme (APK Signature Scheme v3): true"
                 exit 0
@@ -1291,11 +1305,14 @@ class LocalCiScriptTest {
     fun tvBuildUsesItsOwnPackageAndNeverStagesOrPublishesThePhoneArtifact() {
         val env = createIsolatedRepo()
         val sdk = env.fakeAndroidSdkDir.absolutePath
-        fun run(vararg args: String, wrongPackage: Boolean = false, noLauncher: Boolean = false) = runExec(
+        fun run(
+            vararg args: String, wrongPackage: Boolean = false, noLauncher: Boolean = false,
+            overrides: Map<String, String> = emptyMap()
+        ) = runExec(
             env.repoDir, listOf("bash", "./scripts/local-ci.sh") + args,
             mapOf("ANDROID_HOME" to sdk, "ANDROID_SDK_ROOT" to sdk, "KEYSTORE_PATH" to "",
                 "STUB_PACKAGE" to if (wrongPackage) "io.github.kasuganobot.stream" else "",
-                "STUB_TV_NO_LAUNCHER" to if (noLauncher) "1" else "")
+                "STUB_TV_NO_LAUNCHER" to if (noLauncher) "1" else "") + overrides
         )
         assertTrue(run("release", "--tv", "v1.0.0").exitCode != 0)
         assertTrue(run("release", "v1.0.0-tv.1").exitCode != 0)
@@ -1316,6 +1333,18 @@ class LocalCiScriptTest {
         val missing = run("build", "--tv", noLauncher = true)
         assertTrue(missing.output, missing.exitCode != 0 && missing.output.contains("桌面入口"))
         assertFalse(tv.exists())
+        for ((key, value, expected) in listOf(
+            Triple("STUB_TV_MIN_SDK", "24", "最低 API 23"),
+            Triple("STUB_TV_TARGET_SDK", "37", "目标 API 33"),
+            Triple("STUB_TV_REGION_ASSET", "1", "离线 IP 库"),
+            Triple("STUB_TV_SINGLE_ABI", "1", "armeabi-v7a"),
+            Triple("STUB_TV_PARTIAL_ARM", "1", "armeabi-v7a 本机库 libother.so"),
+            Triple("STUB_TV_V1", "false", "V1 签名")
+        )) {
+            val rejected = run("build", "--tv", overrides = mapOf(key to value))
+            assertTrue(rejected.output, rejected.exitCode != 0 && expected in rejected.output)
+            assertFalse(tv.exists())
+        }
         val result = run("ci", "--tv")
         assertEquals(result.output, 0, result.exitCode)
         assertTrue(env.gradlewLog.readText().contains("lintTvRelease testTvDebugUnitTest assembleTvRelease"))

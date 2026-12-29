@@ -311,7 +311,8 @@ class RealStreamUiBridge(
     private val isDanmakuPausedFlow: Flow<Boolean> =
         _liveRoomState.map { !it.isPlaying }.distinctUntilChanged()
 
-    val playbackServiceController = LivePlaybackServiceController(
+    // The TV app pauses on Home and has no foreground service or notification controls.
+    private val playbackServiceController = if (BuildConfig.IS_TV) null else LivePlaybackServiceController(
         context = appContext,
         playerController = playerController,
         backgroundPlayFlow = prefsRepo.preferencesFlow.map { it.backgroundPlay }.distinctUntilChanged(),
@@ -321,6 +322,8 @@ class RealStreamUiBridge(
         onCloseRoom = { dismissLiveRoomFromSystem("media_notification_close") },
         scope = appScope
     )
+
+    private fun ownsBackgroundPlayback(): Boolean = playbackServiceController?.ownsBackgroundPlayback() == true
 
     private val _danmakuBus = MutableSharedFlow<DanmakuMessage>(
         replay = 0,
@@ -983,7 +986,7 @@ class RealStreamUiBridge(
     internal fun onHostDestroyed(changingConfiguration: Boolean, finishing: Boolean, inPiP: Boolean) {
         val keep = retainPlaybackOnDestroy(
             changingConfiguration, finishing, inPiP,
-            preferences.value.backgroundPlay && playbackServiceController.ownsBackgroundPlayback()
+            preferences.value.backgroundPlay && ownsBackgroundPlayback()
         )
         playerController.monitor?.hostDestroyed(changingConfiguration, finishing, inPiP, keep)
         if (!keep) closeLiveRoom()
@@ -1001,7 +1004,7 @@ class RealStreamUiBridge(
             // Foreground network failure or a rejected FGS start can leave the preference
             // enabled without a service. Defer recovery until the activity is visible again.
             if (!playbackIntent.mayPlayInBackground(
-                    preferences.value.backgroundPlay, playbackServiceController.ownsBackgroundPlayback()
+                    preferences.value.backgroundPlay, ownsBackgroundPlayback()
                 )
             ) {
                 playbackIntent.pauseForBackground(
@@ -1013,7 +1016,7 @@ class RealStreamUiBridge(
             if (!playerController.wantsActivePlayback.value &&
                 !playerController.isAudioFocusInterrupted.value &&
                 !streamRecorder.isRecording &&
-                !playbackServiceController.ownsBackgroundPlayback()
+                !ownsBackgroundPlayback()
             ) {
                 playerController.suspendPausedPlayer("app_backgrounded_paused")
             }
@@ -1576,7 +1579,7 @@ class RealStreamUiBridge(
         fun canStart() = playbackIntent.canStart(
             hostVisible = playerController.isHostInForeground.value,
             backgroundPlay = preferences.value.backgroundPlay,
-            hasPlaybackService = playbackServiceController.ownsBackgroundPlayback(),
+            hasPlaybackService = ownsBackgroundPlayback(),
             retry = retry
         )
         _liveRoomState.update {
@@ -2150,7 +2153,7 @@ class RealStreamUiBridge(
             currentRoom.platform != Platform.DOUYU &&
             currentRoom.platform != Platform.HUYA &&
             (playerController.isHostInForeground.value ||
-                (preferences.value.backgroundPlay && playbackServiceController.ownsBackgroundPlayback()))
+                (preferences.value.backgroundPlay && ownsBackgroundPlayback()))
         ) {
             streamResolveJob?.cancel()
             streamResolveJob = null

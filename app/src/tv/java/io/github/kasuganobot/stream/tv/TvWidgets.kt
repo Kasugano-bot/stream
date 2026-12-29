@@ -1,6 +1,7 @@
 package io.github.kasuganobot.stream.tv
 
 import android.view.KeyEvent
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -15,8 +16,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Icon
-import androidx.compose.material3.Text
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -32,6 +33,7 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.key.onPreviewKeyEvent
@@ -113,6 +115,16 @@ internal fun TvTarget(
 }
 
 @Composable
+internal fun TvIcon(
+    icon: ImageVector,
+    contentDescription: String?,
+    modifier: Modifier = Modifier,
+    tint: Color
+) {
+    Image(icon, contentDescription, modifier.size(24.dp), colorFilter = ColorFilter.tint(tint))
+}
+
+@Composable
 internal fun TvLabel(
     text: String,
     size: Int,
@@ -121,9 +133,11 @@ internal fun TvLabel(
     bold: Boolean = false,
     lines: Int = 1
 ) {
-    Text(
-        text, modifier = modifier, fontSize = size.sp, lineHeight = (size + 5).sp, color = color,
-        fontWeight = if (bold) FontWeight.SemiBold else FontWeight.Normal,
+    BasicText(
+        text, modifier, style = TextStyle(
+            fontSize = size.sp, lineHeight = (size + 5).sp, color = color,
+            fontWeight = if (bold) FontWeight.SemiBold else FontWeight.Normal
+        ),
         maxLines = lines, overflow = TextOverflow.Ellipsis
     )
 }
@@ -156,7 +170,7 @@ internal fun TvButton(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)
         ) {
-            if (icon != null) Icon(icon, if (text.isEmpty()) id else null, Modifier.size(18.dp), tint = foreground)
+            if (icon != null) TvIcon(icon, if (text.isEmpty()) id else null, Modifier.size(18.dp), tint = foreground)
             if (text.isNotEmpty()) TvLabel(text, if (compact) 14 else 16, color = foreground, bold = chosen || focused)
         }
     }

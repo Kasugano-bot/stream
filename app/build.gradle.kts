@@ -69,6 +69,7 @@ android {
         create("phone") {
             dimension = "device"
             isDefault = true
+            proguardFile("proguard-phone.pro")
             buildConfigField("boolean", "IS_TV", "false")
         }
         create("tv") {
@@ -76,8 +77,8 @@ android {
             applicationIdSuffix = ".tv"
             versionCode = requestedVersionCode ?: tvVersionCode
             versionName = (project.findProperty("appVersionName") as? String) ?: tvVersionName
-            // Lowest API supported by the shared Compose and image loading dependencies.
-            minSdk = 24
+            minSdk = 23
+            targetSdk = 33
             buildConfigField("boolean", "IS_TV", "true")
         }
     }
@@ -92,7 +93,7 @@ android {
                     ?: keystoreProps.getProperty("keyAlias")
                 keyPassword = System.getenv("KEY_PASSWORD")
                     ?: keystoreProps.getProperty("keyPassword")
-                // Both variants support v2. Android 9+ also verifies v3.
+                // Only the TV variant needs a legacy JAR signature for Android 6.
                 enableV1Signing = false
                 enableV2Signing = true
                 enableV3Signing = true
@@ -129,8 +130,6 @@ android {
         compilerOptions {
             jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_21)
             freeCompilerArgs.addAll(
-                "-opt-in=androidx.compose.material3.ExperimentalMaterial3Api",
-                "-opt-in=androidx.compose.material3.ExperimentalMaterial3ExpressiveApi",
                 "-opt-in=androidx.compose.animation.ExperimentalSharedTransitionApi",
                 "-opt-in=androidx.compose.foundation.ExperimentalFoundationApi"
             )
@@ -156,7 +155,7 @@ android {
 
     packaging {
         jniLibs {
-            // Android 17 16 KB page size compliance
+            // The phone APK loads page-aligned libraries in place.
             useLegacyPackaging = false
         }
         resources {
@@ -190,24 +189,47 @@ android {
     }
 }
 
+// Material 3 Expressive is used only by the phone UI.
+tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
+    if (name.startsWith("compilePhone")) {
+        compilerOptions.optIn.addAll(
+            "androidx.compose.material3.ExperimentalMaterial3Api",
+            "androidx.compose.material3.ExperimentalMaterial3ExpressiveApi"
+        )
+    }
+}
+
+androidComponents {
+    onVariants(selector().withFlavor("device" to "tv")) { variant ->
+        variant.signingConfig?.enableV1Signing?.set(true)
+        // Keep all ABIs in one small download. PackageManager extracts the device's two libraries.
+        variant.packaging.jniLibs.useLegacyPackaging.set(true)
+        variant.packaging.jniLibs.useLegacyPackagingFromBundle.set(true)
+        // Keep default strings and the Chinese/English library translations on all TV devices.
+        variant.androidResources.localeFilters.addAll(listOf("zh", "en"))
+    }
+}
+
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.androidx.activity.compose)
 
-    implementation(platform(libs.androidx.compose.bom))
+    add("phoneImplementation", platform(libs.androidx.compose.bom))
+    add("tvImplementation", platform(libs.tv.compose.bom))
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.ui.graphics)
-    implementation(libs.androidx.compose.ui.tooling.preview)
+    add("phoneImplementation", libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.compose.foundation)
     implementation(libs.androidx.compose.animation)
     implementation(libs.androidx.compose.material.icons.extended)
-    implementation(libs.androidx.compose.material3)
-    implementation(libs.androidx.compose.material3.adaptive.navigation.suite)
+    add("phoneImplementation", libs.androidx.compose.material3)
+    add("phoneImplementation", libs.androidx.compose.material3.adaptive.navigation.suite)
 
-    implementation(libs.androidx.navigation.compose)
-    implementation(libs.androidx.datastore.preferences)
+    add("phoneImplementation", libs.androidx.navigation.compose)
+    add("phoneImplementation", libs.androidx.datastore.preferences)
+    add("tvImplementation", libs.tv.datastore.preferences)
 
     implementation(libs.androidx.media3.exoplayer)
     implementation(libs.androidx.media3.exoplayer.hls)
@@ -220,8 +242,10 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
 
-    implementation(libs.coil.compose)
-    implementation(libs.coil.network.okhttp)
+    add("phoneImplementation", libs.coil.compose)
+    add("tvImplementation", libs.tv.coil.compose)
+    add("phoneImplementation", libs.coil.network.okhttp)
+    add("tvImplementation", libs.tv.coil.network.okhttp)
 
     implementation(libs.brotli.dec)
     implementation(libs.zxing.core)

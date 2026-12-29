@@ -9,6 +9,7 @@ import io.github.kasuganobot.stream.core.model.PlayableStream
 import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.imageMemoryBudgetBytes
+import io.github.kasuganobot.stream.limitedTvMemory
 import io.github.kasuganobot.stream.ui.LiveRoomUiState
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -20,6 +21,15 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class TvPlaybackPolicyTest {
+    @Test
+    fun lowMemoryUsesReportedRamEvenWhenTheFirmwareDoesNotFlagIt() {
+        val gib = 1024L * 1024 * 1024
+        assertEquals(true, limitedTvMemory(false, gib))
+        assertEquals(true, limitedTvMemory(true, 2 * gib))
+        assertEquals(false, limitedTvMemory(false, 2 * gib))
+        assertEquals(false, limitedTvMemory(false, 0))
+    }
+
     private val room = LiveRoom(Platform.BILIBILI, "6", "5279", title = "A", streamerName = "B")
     private val line = StreamLine("cdn", "CDN")
     private val ultra = StreamQuality("250", "超清", 2500)

@@ -15,13 +15,15 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.InputTransformation
 import androidx.compose.foundation.text.input.TextFieldLineLimits
-import androidx.compose.foundation.text.input.maxLengthTrim
+import androidx.compose.foundation.text.input.delete
+import androidx.compose.foundation.text.input.forEachChangeReversed
+import androidx.compose.foundation.text.input.maxLength
+import androidx.compose.foundation.text.input.then
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Backspace
 import androidx.compose.material.icons.outlined.Keyboard
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -41,6 +43,24 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.kasuganobot.stream.core.model.DirectRoomTarget
 import io.github.kasuganobot.stream.ui.StreamUiBridge
+
+private const val TV_QUERY_LIMIT = 128
+
+// Compose 1.12 rejects a whole oversized IME edit. Keep the start of pasted room links and
+// preserve any existing text after the selection, including when the edit contains emoji.
+internal val tvSearchInput = InputTransformation {
+    if (length <= TV_QUERY_LIMIT) return@InputTransformation
+    fun trimRange(start: Int, end: Int) {
+        if (length <= TV_QUERY_LIMIT || end <= start) return
+        var cut = (end - (length - TV_QUERY_LIMIT)).coerceAtLeast(start)
+        val text = asCharSequence()
+        if (cut > start && text[cut - 1].isHighSurrogate() && text[cut].isLowSurrogate()) cut--
+        delete(cut, end)
+    }
+    changes.forEachChangeReversed { range, _ -> trimRange(range.min, range.max) }
+    // A programmatic history entry may already be longer than the editor's limit.
+    trimRange(0, length)
+}.then(InputTransformation.maxLength(TV_QUERY_LIMIT))
 
 @Composable
 internal fun TvSearch(bridge: StreamUiBridge, browser: TvBrowser, direct: (DirectRoomTarget) -> Unit) {
@@ -77,7 +97,7 @@ internal fun TvSearch(bridge: StreamUiBridge, browser: TvBrowser, direct: (Direc
                     keyboard?.show()
                 }
                 BasicTextField(
-                    state = browser.editor, inputTransformation = InputTransformation.maxLengthTrim(128),
+                    state = browser.editor, inputTransformation = tvSearchInput,
                     modifier = Modifier.weight(1f).focusRequester(requester)
                         .background(Panel, TvShape).border(2.dp, Mint, TvShape)
                         .padding(horizontal = 14.dp, vertical = 9.dp),
@@ -96,7 +116,7 @@ internal fun TvSearch(bridge: StreamUiBridge, browser: TvBrowser, direct: (Direc
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(Icons.Outlined.Keyboard, null, tint = Mint)
+                        TvIcon(Icons.Outlined.Keyboard, null, tint = Mint)
                         TvLabel(
                             browser.query.ifBlank { "主播名、房间号或直播链接" }, 16,
                             Modifier.weight(1f), if (browser.query.isEmpty()) Muted else White
@@ -135,7 +155,7 @@ internal fun TvSearch(bridge: StreamUiBridge, browser: TvBrowser, direct: (Direc
                                 Modifier.weight(1f).tvRowEdges(index == 0, index == row.lastIndex && history.isEmpty()),
                                 compact = true
                             ) {
-                                if (browser.query.length < 128) browser.query += if (char == ' ') " " else label
+                                if (browser.query.length < TV_QUERY_LIMIT) browser.query += if (char == ' ') " " else label
                             }
                         }
                     }

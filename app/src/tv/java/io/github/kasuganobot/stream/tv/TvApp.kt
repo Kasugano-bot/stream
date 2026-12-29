@@ -24,8 +24,6 @@ import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.LiveTv
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -148,9 +146,7 @@ internal fun TvApp(bridge: StreamUiBridge, onExit: () -> Unit) {
         val density = Density(scale, LocalDensity.current.fontScale.coerceIn(0.95f, 1.15f))
         val browser = remember(bridge) { TvBrowser(bridge.preferences.value.defaultPlatform) }
         CompositionLocalProvider(LocalDensity provides density, LocalTvFocus provides browser.focus) {
-            MaterialTheme(colorScheme = darkColorScheme(primary = Mint, background = Ink, surface = Panel)) {
-                TvContent(bridge, browser, onExit)
-            }
+            TvContent(bridge, browser, onExit)
         }
     }
 }

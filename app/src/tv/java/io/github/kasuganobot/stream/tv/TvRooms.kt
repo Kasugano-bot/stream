@@ -22,7 +22,6 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Visibility
-import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -44,7 +43,7 @@ import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.platform.RoomPageResult
 import io.github.kasuganobot.stream.ui.StreamUiBridge
-import io.github.kasuganobot.stream.ui.components.PlatformAsyncImage
+import io.github.kasuganobot.stream.ui.components.PlatformThumbnail
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -287,10 +286,14 @@ private fun RoomCard(id: String, room: LiveRoom, modifier: Modifier, onClick: ()
                 .then(if (focused) Modifier.border(3.dp, Mint, TvShape) else Modifier)
         ) {
             Box(Modifier.weight(1f).fillMaxWidth()) {
-                PlatformAsyncImage(
+                PlatformThumbnail(
                     room.coverUrl.ifBlank { room.streamerAvatar }, null, Modifier.fillMaxSize(),
-                    room.platform, widthPx = 320, fallbackText = room.streamerName
-                )
+                    room.platform, widthPx = 320
+                ) {
+                    Box(Modifier.fillMaxSize().background(AccentPanel), contentAlignment = Alignment.Center) {
+                        TvLabel(room.streamerName.take(2), 20, bold = true)
+                    }
+                }
                 Row(
                     Modifier.align(Alignment.TopStart).padding(8.dp).background(Color(0xC5090E17), RoundedCornerShape(5.dp))
                         .padding(horizontal = 6.dp, vertical = 2.dp),
@@ -315,7 +318,7 @@ private fun RoomCard(id: String, room: LiveRoom, modifier: Modifier, onClick: ()
                 ) {
                     TvLabel(room.streamerName, 14, Modifier.weight(1f), White, true)
                     if (room.onlineText.isNotBlank() && room.onlineText != "0" && room.status == LiveStatus.LIVE) {
-                        Icon(Icons.Outlined.Visibility, null, Modifier.size(13.dp), tint = White)
+                        TvIcon(Icons.Outlined.Visibility, null, Modifier.size(13.dp), tint = White)
                         TvLabel(room.onlineText.take(9), 12)
                     }
                 }

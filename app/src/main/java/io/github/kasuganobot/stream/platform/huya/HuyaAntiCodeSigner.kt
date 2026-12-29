@@ -655,11 +655,11 @@ object HuyaAntiCodeSigner {
             val eqIdx = pair.indexOf('=')
             if (eqIdx < 0) {
                 val key = LiveTextUtils.urlDecodePreservingPlus(pair)
-                map.putIfAbsent(key, "")
+                if (key !in map) map[key] = ""
             } else {
                 val key = LiveTextUtils.urlDecodePreservingPlus(pair.substring(0, eqIdx))
                 val value = LiveTextUtils.urlDecodePreservingPlus(pair.substring(eqIdx + 1))
-                map.putIfAbsent(key, value)
+                if (key !in map) map[key] = value
             }
         }
         return map

@@ -182,7 +182,7 @@ internal class Fmp4RecordingTimeline {
                             media.firstSync(header, flags, runs.first(), media.int(runs.first(), 8))
                         } else null
                         val clock = Clock(ticks, track.scale)
-                        firstTimes.putIfAbsent(id, clock)
+                        if (id !in firstTimes) firstTimes[id] = clock
                         fragments.add(Fragment(traf.start, clock, time.start + 12,
                             width, track.video, sync, runs.first()))
                     }

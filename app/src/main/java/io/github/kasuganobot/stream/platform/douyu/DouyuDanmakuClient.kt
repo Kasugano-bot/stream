@@ -196,7 +196,7 @@ class DouyuDanmakuClient(
         var lastTcpError: Throwable? = null
         val endpointCount = tcpEndpoints.size
         if (endpointCount > 0) {
-            val startIndex = Math.floorMod(nextTcpEndpointIndex, endpointCount)
+            val startIndex = nextTcpEndpointIndex.mod(endpointCount)
             for (offset in 0 until endpointCount) {
                 if (!running.get()) return SessionOutcome(established = false)
                 val endpointIndex = (startIndex + offset) % endpointCount

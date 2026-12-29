@@ -48,6 +48,21 @@ class TvPreferencesTest {
     }
 
     @Test
+    fun displayWorkaroundSurvivesRestartWithoutChangingDecodersOrDefaultPhoneBackups() = runTest {
+        val store = MemoryStore()
+        val tv = AppPreferencesRepository(store, backgroundScope, isTv = true)
+        tv.awaitLoaded()
+        assertFalse(tv.preferencesFlow.value.tvTextureOutput)
+        tv.updatePreferences { it.copy(tvTextureOutput = true) }
+        val restored = AppPreferencesRepository(store, backgroundScope, isTv = true)
+        restored.awaitLoaded()
+        assertTrue(restored.preferencesFlow.value.tvTextureOutput)
+        assertEquals(DecodeMode.HARDWARE_DEFAULT, restored.preferencesFlow.value.decodeMode)
+        val phone = AppPreferencesRepository.json.encodeToString(AppPreferences.serializer(), AppPreferences())
+        assertFalse(phone.contains("tvTextureOutput"))
+    }
+
+    @Test
     fun partialSettingsMergeWithTvDefaultsAndExplicitChoicesSurviveRestart() = runTest {
         val store = MemoryStore("""{"defaultPlatform":"HUYA","danmakuConfig":{"opacity":0.5}}""")
         val tv = AppPreferencesRepository(store, backgroundScope, isTv = true)

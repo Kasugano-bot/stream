@@ -8,13 +8,27 @@ import io.github.kasuganobot.stream.core.model.PlayableStream
 import io.github.kasuganobot.stream.core.model.PlaybackSleepTimer
 import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.model.StreamQuality
+import io.github.kasuganobot.stream.core.model.VideoAspectMode
+import io.github.kasuganobot.stream.core.network.IpRegion
+import io.github.kasuganobot.stream.core.network.PlaybackEndpoint
+import io.github.kasuganobot.stream.player.diagnostics.PlaybackDetails
 import io.github.kasuganobot.stream.ui.LiveRoomUiState
+import java.io.IOException
+import java.net.InetAddress
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class TvPlayerKeysTest {
     private val hidden = TvPlayerFocus()
     private val bar = TvPlayerFocus(TvPlayerControl.HIDE)
@@ -25,6 +39,44 @@ class TvPlayerKeysTest {
         TvPlayerChoice("c", "线路三", false)
     )
     private val room = LiveRoom(Platform.HUYA, "100", title = "测试直播", streamerName = "测试主播")
+
+    @Test
+    fun softwareWindowRemovesBothTextureActionsEvenWithPreviouslySavedPreferences() {
+        val live = LiveRoomUiState(room = room, aspectMode = VideoAspectMode.COVER)
+        val options = TvPlayerControl.ASPECT.choices(live, null, textureOutput = true, textureAvailable = false)
+        assertEquals(VideoAspectMode.CONTAIN.name, options.single { it.selected }.id)
+        assertFalse(options.any { it.id == TOGGLE_TV_OUTPUT || it.id == VideoAspectMode.COVER.name })
+        assertEquals(VideoAspectMode.entries.size - 1, options.size)
+    }
+
+    @Test
+    fun platformRateLimitHintIsDistinctFromPlayerAndDecoderErrors() {
+        val live = LiveRoomUiState(room = room)
+        val failed = live.afterResolveFailure("解析直播流失败：请求过快，请稍后重试", 30_000L, null)
+        assertTrue(failed.tvRequestLimited())
+        assertEquals(TvTransport.WAIT, failed.tvTransport(10_000L))
+        assertTrue(live.copy(roomDetailFailed = true, errorMessage = "HTTP 429").tvRequestLimited())
+        assertFalse(live.copy(errorMessage = "HTTP 429").tvRequestLimited())
+        assertFalse(failed.copy(errorMessage = "视频格式不支持").tvRequestLimited())
+        assertFalse(failed.copy(errorMessage = "https://example.invalid/429").tvRequestLimited())
+        assertFalse(live.tvRequestLimited())
+    }
+
+    @Test
+    fun displayToggleIsAnActionIndependentOfTheSelectedAspect() {
+        val live = LiveRoomUiState(room = room)
+        val aspect = TvPlayerControl.ASPECT
+        for (on in listOf(false, true)) {
+            val options = aspect.choices(live, null, textureOutput = on)
+            assertEquals(live.aspectMode.name, options.single { it.selected }.id)
+            val action = options.single { it.id == TOGGLE_TV_OUTPUT }
+            assertEquals(on, "恢复" in action.label)
+            val focus = TvPlayerFocus(aspect, action.id)
+            val move = focus.move(TvPlayerKey.OK, false, TvTransport.STOP, options)
+            assertEquals(TvPlayerEffect.Choose(aspect, action.id), move.effect)
+            assertEquals(TvPlayerFocus(aspect), move.focus)
+        }
+    }
 
     private fun TvPlayerFocus.press(
         key: TvPlayerKey,
@@ -146,6 +198,184 @@ class TvPlayerKeysTest {
         val state = LiveRoomUiState(room = room, stream = stream, activePlaybackLine = lines.last())
         assertEquals(listOf(video.id), TvPlayerControl.QUALITY.choices(state, null).map { it.id })
         assertEquals("b", TvPlayerControl.LINE.choices(state, null).single { it.selected }.id)
+
+        val node = TvPlayerControl.NODE
+        assertTrue(node.choices(state, null).isEmpty())
+        val playing = state.copy(hasPlayer = true)
+        assertTrue(node.choices(playing.copy(errorMessage = "断开"), null).isEmpty())
+        val options = node.choices(playing, null)
+        val button = TvPlayerFocus(node)
+        val open = button.move(TvPlayerKey.OK, true, TvTransport.STOP, options)
+        assertNull(open.effect)
+        assertEquals("node", open.focus.optionId)
+        val closed = open.focus.move(TvPlayerKey.OK, true, TvTransport.STOP, emptyList())
+        assertEquals(TvPlayerMove(button), closed)
+    }
+
+    @Test fun nodePanelRequiresExplicitConfirmationAndKeepsRemoteBackAndChannelBindings() {
+        val button = TvPlayerFocus(TvPlayerControl.NODE)
+        val panel = button.press(TvPlayerKey.OK).focus
+        assertEquals(TvPlayerMove(panel, TvPlayerEffect.QueryNode), panel.press(TvPlayerKey.OK))
+        for (key in listOf(TvPlayerKey.RIGHT, TvPlayerKey.UP, TvPlayerKey.DOWN)) {
+            assertEquals(TvPlayerMove(panel), panel.press(key))
+        }
+        assertEquals(TvPlayerMove(button), panel.press(TvPlayerKey.BACK))
+        assertEquals(TvPlayerMove(button), panel.press(TvPlayerKey.LEFT))
+        assertEquals(TvPlayerMove(hidden), panel.press(TvPlayerKey.MENU))
+        assertEquals(TvPlayerEffect.Zap(1), panel.press(TvPlayerKey.NEXT).effect)
+    }
+
+    private val firstIp = InetAddress.getByAddress(byteArrayOf(1, 2, 3, 4))
+    private val secondIp = InetAddress.getByAddress(byteArrayOf(5, 6, 7, 8))
+    private val region = IpRegion("测试地区", "测试网络")
+
+    private fun node(hls: Boolean = false, media: PlaybackEndpoint? = null) = PlaybackDetails(
+        generation = 1, playback = PlaybackEndpoint("https://example.invalid/live?token=test", firstIp, 443),
+        media = media, line = StreamLine("a", "线路一"), isHls = hls, location = "", network = "",
+        speeds = emptyList(), mediaBitrateBps = null, totalBytes = 0, bufferMs = 0, liveOffsetMs = null,
+        speed = 1f, videoCodec = "", videoProfile = "", width = 0, height = 0, sourceFps = null,
+        renderedFps = null, rendered = null, dropped = null, audioCodec = "", sampleRate = null,
+        channels = null, recoveries = 0
+    ).tvPlayerNode()
+
+    @Test fun actualSegmentPeerWinsAndChangingSignedUrlsDoesNotResetTheNode() {
+        assertEquals(TvNodeTransport.FLV, node().transport)
+        assertEquals(TvNodeTransport.PLAYLIST, node(hls = true).transport)
+        val first = node(true, PlaybackEndpoint("https://example.invalid/1.ts?sig=a", secondIp, 443))
+        val next = node(true, PlaybackEndpoint("https://example.invalid/2.ts?sig=b", secondIp, 443))
+        assertEquals(first, next)
+        assertEquals(TvNodeTransport.SEGMENT, first.transport)
+        assertEquals(secondIp, first.address)
+        assertEquals("5.6.7.8:443", first.addressLabel)
+        assertFalse(first.toString().contains("sig="))
+    }
+
+    @Test fun blockedAddressesAndHlsPlaylistsNeverReachTheProvider() = runTest {
+        var calls = 0
+        val panel = TvPlayerNodePanel(this, { it == firstIp }) {
+            calls++
+            region
+        }
+        val current = node()
+        for (item in listOf(
+            null, current.copy(address = null), current.copy(viaProxy = true),
+            current.copy(address = InetAddress.getByAddress(byteArrayOf(10, 0, 0, 1))), node(hls = true)
+        )) {
+            panel.bind(item)
+            assertFalse(panel.canQuery)
+            panel.confirm(panel.node)
+        }
+        advanceUntilIdle()
+        assertEquals(0, calls)
+        assertEquals(TvNodeLookup.Idle, panel.result)
+    }
+
+    @Test fun bindingIsLocalAndConfirmingTwiceStartsOneLookupForTheDisplayedPeer() = runTest {
+        val calls = mutableListOf<InetAddress>()
+        val panel = TvPlayerNodePanel(this, { true }) { address ->
+            calls.add(address)
+            delay(500)
+            region
+        }
+        panel.bind(node())
+        advanceUntilIdle()
+        assertTrue(calls.isEmpty())
+        assertTrue(panel.canQuery)
+        panel.confirm(panel.node)
+        panel.confirm(panel.node)
+        runCurrent()
+        assertEquals(TvNodeLookup.Loading, panel.result)
+        panel.bind(node())
+        panel.confirm(panel.node)
+        advanceUntilIdle()
+        assertEquals(TvNodeLookup.Found(region), panel.result)
+        panel.confirm(panel.node)
+        advanceUntilIdle()
+        assertEquals(listOf(firstIp), calls)
+    }
+
+    @Test fun networkFailuresAllowManualRetryWithoutAutomaticTraffic() = runTest {
+        var calls = 0
+        val panel = TvPlayerNodePanel(this, { true }) {
+            when (++calls) {
+                1 -> throw IOException("模拟网络错误")
+                2 -> null
+                3 -> IpRegion("", "")
+                else -> region
+            }
+        }
+        repeat(3) { index ->
+            panel.bind(node())
+            panel.confirm(panel.node)
+            advanceUntilIdle()
+            assertEquals(index + 1, calls)
+            assertEquals(TvNodeLookup.Failed, panel.result)
+            assertTrue(panel.canQuery)
+        }
+        panel.confirm(panel.node)
+        advanceUntilIdle()
+        assertEquals(TvNodeLookup.Found(region), panel.result)
+    }
+
+    @Test fun sourceChangeBackgroundAndDismissalCancelAndNeverReplayConsent() = runTest {
+        var started = 0
+        var cancelled = 0
+        val panel = TvPlayerNodePanel(this, { true }) {
+            started++
+            try { awaitCancellation() } finally { cancelled++ }
+        }
+        val first = node()
+        val newSource = first.copy(generation = 2)
+        val newLine = newSource.copy(lineId = "b")
+        panel.bind(first)
+        for (next in listOf(newSource, newLine, newLine.copy(address = secondIp), null)) {
+            val previous = started
+            panel.confirm(panel.node)
+            runCurrent()
+            assertEquals(previous + 1, started)
+            panel.bind(next)
+            runCurrent()
+            assertEquals(previous + 1, started)
+            assertEquals(started, cancelled)
+            assertEquals(TvNodeLookup.Idle, panel.result)
+        }
+        panel.bind(first)
+        runCurrent()
+        assertEquals(4, started)
+        panel.confirm(panel.node)
+        runCurrent()
+        panel.close()
+        panel.bind(first)
+        panel.confirm(panel.node)
+        advanceUntilIdle()
+        assertEquals(5, started)
+        assertEquals(5, cancelled)
+        assertNull(panel.node)
+        assertFalse(panel.canQuery)
+    }
+
+    @Test fun staleConfirmationAndLateResultsCannotCrossAConnectionChange() = runTest {
+        val old = node()
+        val current = node(true, PlaybackEndpoint("https://example.invalid/1.ts", secondIp, 443))
+        val calls = mutableListOf<InetAddress>()
+        val panel = TvPlayerNodePanel(this, { true }) { ip ->
+            calls.add(ip)
+            if (ip == firstIp) {
+                try { awaitCancellation() } catch (_: CancellationException) { IpRegion("旧节点", "") }
+            } else region
+        }
+        panel.bind(old)
+        panel.confirm(old)
+        runCurrent()
+        panel.bind(current)
+        panel.confirm(old)
+        runCurrent()
+        assertEquals(TvNodeLookup.Idle, panel.result)
+        assertEquals(listOf(firstIp), calls)
+        panel.confirm(current)
+        advanceUntilIdle()
+        assertEquals(listOf(firstIp, secondIp), calls)
+        assertEquals(TvNodeLookup.Found(region), panel.result)
     }
 
     @Test fun followAndDanmakuStayOnTheirButtonAndTimerCanBeResetOrCancelled() {

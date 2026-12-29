@@ -219,10 +219,36 @@ verify_and_stage_apk() (
       echo "错误：电视 APK 缺少普通桌面入口、TV 桌面入口或横幅，或强制依赖触屏或 Leanback" >&2
       exit 1
     fi
+    if ! grep -Fxq "sdkVersion:'23'" <<<"$badging" ||
+       ! grep -Fxq "targetSdkVersion:'33'" <<<"$badging" ||
+       grep -q '^maxSdkVersion:' <<<"$badging"; then
+      echo "错误：电视 APK 需为最低 API 23、目标 API 33，且允许安装在更新的系统上" >&2
+      exit 1
+    fi
+    local entries abi library
+    entries="$("$tools_dir/aapt" list "$out_apk")"
+    if grep -Eq '^assets/(regions\.psip|ip2region-LICENSE\.txt)$' <<<"$entries"; then
+      echo "错误：电视 APK 包含手机离线 IP 库或其附属资源" >&2
+      exit 1
+    fi
+    # A 32-bit Android system can only load the armeabi-v7a copy, even on a 64-bit SoC.
+    # A single unrelated .so in the directory is not enough.
+    while IFS= read -r library; do
+      for abi in armeabi-v7a arm64-v8a x86 x86_64; do
+        if ! grep -Fxq "lib/$abi/$library" <<<"$entries"; then
+          echo "错误：电视 APK 缺少 $abi 本机库 $library" >&2
+          exit 1
+        fi
+      done
+    done < <(awk -F/ '$1 == "lib" && NF == 3 && $3 ~ /\.so$/ && !seen[$3]++ { print $3 }' <<<"$entries")
   fi
   "$tools_dir/zipalign" -c -P 16 -v 4 "$out_apk" | tail -n 1
   signature_report="$("$tools_dir/apksigner" verify --verbose "$out_apk")"
   grep -E "Verified using v[123] scheme" <<<"$signature_report"
+  if [[ "$FLAVOR" == tv ]] && ! grep -Eq '^Verified using v1 scheme .*: true$' <<<"$signature_report"; then
+    echo "错误：Android 6 所需的电视 APK V1 签名未通过校验" >&2
+    exit 1
+  fi
   if [[ "$FLAVOR" == tv ]] && ! grep -Eq '^Verified using v2 scheme .*: true$' <<<"$signature_report"; then
     echo "错误：Android 7 和 8 所需的电视 APK V2 签名未通过校验" >&2
     exit 1

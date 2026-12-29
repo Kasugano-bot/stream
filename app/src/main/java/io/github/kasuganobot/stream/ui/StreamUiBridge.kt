@@ -259,7 +259,8 @@ data class LiveRoomUiState(
 
     val decoderBadgeLabel: String
         get() {
-            val isSoft = isSoftwareDecodingActive || decodeMode == DecodeMode.SOFTWARE_ONLY
+            val isSoft = isSoftwareDecodingActive ||
+                (decodeMode == DecodeMode.SOFTWARE_ONLY && (!BuildConfig.IS_TV || activeVideoDecoderName.isBlank()))
             val modePrefix = if (isSoft) "软解" else "硬解"
             val shortCodec = shortenCodecName(activeVideoDecoderName)
             return if (shortCodec.isNotEmpty()) "$modePrefix · $shortCodec" else modePrefix

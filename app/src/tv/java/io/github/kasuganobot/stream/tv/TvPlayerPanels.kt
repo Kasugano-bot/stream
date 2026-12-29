@@ -28,14 +28,15 @@ import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.HighQuality
 import androidx.compose.material.icons.filled.HourglassEmpty
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Subtitles
-import androidx.compose.material3.Icon
-import androidx.compose.material3.Text
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -46,6 +47,7 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -59,6 +61,8 @@ import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.PlaybackSleepTimer
 import io.github.kasuganobot.stream.core.model.matchesSameRoom
+import io.github.kasuganobot.stream.player.StreamPlayerController
+import io.github.kasuganobot.stream.player.forVideoOutput
 import io.github.kasuganobot.stream.ui.LiveRoomUiState
 import io.github.kasuganobot.stream.ui.StreamUiBridge
 
@@ -81,12 +85,21 @@ internal fun TvPlayerPanels(
     options: List<TvPlayerChoice>,
     canZap: Boolean,
     intro: Boolean,
+    nodePanel: TvPlayerNodePanel?,
     onSelect: (TvPlayerFocus) -> Unit
 ) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val side = maxWidth * 0.045f
         val edge = maxHeight * 0.05f
         val control = focus.control
+        if (nodePanel != null) {
+            PlayerNodePanel(
+                nodePanel, compact = maxHeight < 400.dp,
+                modifier = Modifier.align(Alignment.CenterEnd).padding(end = side)
+                    .width((maxWidth * 0.44f).coerceIn(356.dp, 422.dp))
+            ) { onSelect(focus) }
+            return@BoxWithConstraints
+        }
         val index = options.indexOfFirst { it.id == focus.optionId }
         if (control != null && index >= 0) {
             PlayerOptions(
@@ -149,10 +162,20 @@ private fun PlayerHeader(live: LiveRoomUiState, side: Dp, edge: Dp, modifier: Mo
     }
 }
 
+// Only surface a fixed hint. Extractor errors can also include network addresses and credentials.
+internal fun LiveRoomUiState.tvRequestLimited(): Boolean {
+    val reason = errorMessage ?: return false
+    if (!roomDetailFailed && !isResolveError) return false
+    return "请求过快" in reason || "请求过于频繁" in reason || "访问过于频繁" in reason ||
+        "请求频繁" in reason || "HTTP 429" in reason
+}
+
 @Composable
 private fun PlayerNotice(live: LiveRoomUiState, transport: TvTransport, modifier: Modifier) {
+    val limited = live.openingNetworkWait == null && live.tvRequestLimited()
     val title = when {
         live.openingNetworkWait != null -> "等待网络恢复"
+        limited -> "平台暂时限制了请求"
         live.roomDetailFailed -> "无法获取直播间信息"
         live.checkingOfflineRoom -> "正在查询开播状态"
         live.roomRetryAtMs != null -> when (live.room?.status) {
@@ -160,6 +183,7 @@ private fun PlayerNotice(live: LiveRoomUiState, transport: TvTransport, modifier
             LiveStatus.REPLAY -> "轮播暂不可用"
             else -> "直播源暂不可用"
         }
+        live.errorMessage == StreamPlayerController.UNSUPPORTED_VIDEO -> StreamPlayerController.UNSUPPORTED_VIDEO
         live.errorMessage != null -> if (live.isResolveError) "无法获取直播源" else "播放遇到问题"
         live.stallRecoveryNotice != null -> "正在恢复播放"
         live.isPlaying -> return
@@ -169,6 +193,8 @@ private fun PlayerNotice(live: LiveRoomUiState, transport: TvTransport, modifier
         else -> "正在准备播放"
     }
     val detail = when {
+        limited -> "请稍后重试，或按返回选择其他平台"
+        live.errorMessage == StreamPlayerController.UNSUPPORTED_VIDEO -> "按确定，选择较低清晰度或切换线路"
         transport == TvTransport.WAIT && (live.roomRetryAtMs != null || live.resolveRetryAtMs != null) ->
             "稍后可在控制栏重试"
         transport == TvTransport.RETRY && live.stream != null -> "可重试或切换线路与解码方式"
@@ -187,7 +213,7 @@ private fun PlayerNotice(live: LiveRoomUiState, transport: TvTransport, modifier
         horizontalArrangement = Arrangement.spacedBy(14.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Icon(icon, contentDescription = null, tint = PlayerMint, modifier = Modifier.size(30.dp))
+        TvIcon(icon, contentDescription = null, tint = PlayerMint, modifier = Modifier.size(30.dp))
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             PlayerText(title, 20, weight = FontWeight.SemiBold)
             if (detail != null) PlayerText(detail, 15, color = PlayerMuted)
@@ -228,7 +254,7 @@ private fun PlayerBar(
         }
         TvPlayerControl.QUALITY -> if (canChooseQuality) "清晰度  ·  ${live.stream.currentQuality.name}" else "暂无可选清晰度"
         TvPlayerControl.LINE -> if (canChooseLine) "线路  ·  ${live.displayedLine?.name}" else "暂无可选线路"
-        TvPlayerControl.ASPECT -> "画面比例  ·  ${live.aspectMode.displayName}"
+        TvPlayerControl.ASPECT -> "画面比例  ·  ${live.aspectMode.forVideoOutput(LocalView.current.isHardwareAccelerated).displayName}"
         TvPlayerControl.DECODE -> if (live.decodeMode == DecodeMode.HARDWARE_DEFAULT) "硬件解码优先" else "软件解码"
         TvPlayerControl.DANMAKU -> if (danmaku) "关闭弹幕" else "开启弹幕"
         TvPlayerControl.FOLLOW -> when {
@@ -236,6 +262,7 @@ private fun PlayerBar(
             followed -> "取消关注此主播"
             else -> "关注此主播"
         }
+        TvPlayerControl.NODE -> if (live.canShowPlaybackDetails) "查看当前播放节点" else "开始播放后可查看节点"
         TvPlayerControl.TIMER -> if (timer == null) "定时停止播放" else {
             val minutes = (timer.remainingSeconds(SystemClock.elapsedRealtime()) + 59) / 60
             "约 $minutes 分钟后停止播放"
@@ -256,6 +283,7 @@ private fun PlayerBar(
                     TvPlayerControl.QUALITY -> canChooseQuality
                     TvPlayerControl.LINE -> canChooseLine
                     TvPlayerControl.FOLLOW -> canFollow
+                    TvPlayerControl.NODE -> live.canShowPlaybackDetails
                     TvPlayerControl.PLAYBACK -> transport != TvTransport.WAIT
                     else -> true
                 }
@@ -283,7 +311,7 @@ private fun PlayerBar(
                     verticalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterVertically),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Icon(item.icon(transport, followed), null, Modifier.size(24.dp), tint = color)
+                    TvIcon(item.icon(transport, followed), null, Modifier.size(24.dp), tint = color)
                     PlayerText(label, 16, color = color, weight = FontWeight.SemiBold)
                 }
             }
@@ -305,7 +333,77 @@ private fun TvPlayerControl.icon(transport: TvTransport, followed: Boolean): Ima
     TvPlayerControl.DECODE -> Icons.Filled.Memory
     TvPlayerControl.DANMAKU -> Icons.Filled.Subtitles
     TvPlayerControl.FOLLOW -> if (followed) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder
+    TvPlayerControl.NODE -> Icons.Filled.Language
     TvPlayerControl.TIMER -> Icons.Filled.Bedtime
+}
+
+@Composable
+private fun PlayerNodePanel(
+    panel: TvPlayerNodePanel,
+    compact: Boolean,
+    modifier: Modifier,
+    onConfirm: () -> Unit
+) {
+    val node = panel.node
+    val result = panel.result
+    val region = (result as? TvNodeLookup.Found)?.region
+    val enabled = panel.canQuery
+    val action = when {
+        node == null -> "暂未获取播放节点"
+        node.viaProxy -> "经代理连接，无法查询源节点"
+        node.transport == TvNodeTransport.PLAYLIST -> "正在等待视频分片"
+        node.address == null -> "尚未获取连接地址"
+        result == TvNodeLookup.Loading -> "正在查询…"
+        result == TvNodeLookup.Failed -> "查询失败，按确定重试"
+        region != null -> "已查询  ·  按返回关闭"
+        !enabled -> "此地址不支持在线查询"
+        else -> "按确定查询属地和运营商"
+    }
+    val unknown = when {
+        result == TvNodeLookup.Loading -> "查询中"
+        region != null -> "未知"
+        result == TvNodeLookup.Failed -> "未获取"
+        enabled -> "未查询"
+        else -> "—"
+    }
+    val gap = if (compact) 7.dp else 13.dp
+    Column(
+        modifier.background(PlayerPanel, RoundedCornerShape(14.dp)).padding(if (compact) 14.dp else 19.dp),
+        verticalArrangement = Arrangement.spacedBy(gap)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            PlayerText("播放节点", 21, Modifier.weight(1f), weight = FontWeight.Bold)
+            PlayerText(node?.transport?.title.orEmpty(), 16, color = PlayerMint)
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(if (compact) 3.dp else 7.dp)) {
+            PlayerNodeRow("线路", node?.lineName.orEmpty().ifBlank { "—" })
+            PlayerNodeRow(if (node?.viaProxy == true) "代理 IP" else "连接 IP", node?.addressLabel ?: "—", 2)
+            PlayerNodeRow("归属地", region?.place.orEmpty().ifBlank { unknown })
+            PlayerNodeRow("运营商", region?.network.orEmpty().ifBlank { unknown })
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            PlayerText("查询服务  ·  ${TvNodeRegions.PROVIDER}", 15, color = PlayerMint)
+            PlayerText(
+                "按确定查询会向该服务发送节点 IP。\n服务方也能看到本机的网络出口 IP。",
+                14, color = PlayerMuted, maxLines = 2
+            )
+        }
+        Box(
+            Modifier.fillMaxWidth().height(if (compact) 42.dp else 48.dp)
+                .playerButton(focused = enabled, enabled = enabled, background = PlayerInk, onClick = onConfirm),
+            contentAlignment = Alignment.Center
+        ) {
+            PlayerText(action, 16, color = if (enabled) PlayerInk else Color.White, weight = FontWeight.Bold)
+        }
+    }
+}
+
+@Composable
+private fun PlayerNodeRow(label: String, value: String, lines: Int = 1) {
+    Row(Modifier.fillMaxWidth()) {
+        PlayerText(label, 16, Modifier.width(74.dp), color = PlayerMuted)
+        PlayerText(value, 16, Modifier.weight(1f), maxLines = lines)
+    }
 }
 
 @Composable
@@ -344,7 +442,7 @@ private fun PlayerOptions(
                 ) {
                     PlayerText(item.label, 17, Modifier.weight(1f), if (focused) PlayerInk else Color.White, FontWeight.Medium)
                     if (item.selected) {
-                        Icon(Icons.Filled.Check, "当前设置", Modifier.size(21.dp), tint = if (focused) PlayerInk else PlayerMint)
+                        TvIcon(Icons.Filled.Check, "当前设置", Modifier.size(21.dp), tint = if (focused) PlayerInk else PlayerMint)
                     }
                 }
             }
@@ -372,10 +470,13 @@ private fun PlayerText(
     size: Int,
     modifier: Modifier = Modifier,
     color: Color = Color.White,
-    weight: FontWeight = FontWeight.Medium
+    weight: FontWeight = FontWeight.Medium,
+    maxLines: Int = 1
 ) {
-    Text(
-        text, modifier, color = color, fontSize = size.sp, lineHeight = (size + 6).sp, fontWeight = weight,
-        maxLines = 1, overflow = TextOverflow.Ellipsis
+    BasicText(
+        text, modifier, style = TextStyle(
+            color = color, fontSize = size.sp, lineHeight = (size + 6).sp, fontWeight = weight
+        ),
+        maxLines = maxLines, overflow = TextOverflow.Ellipsis
     )
 }

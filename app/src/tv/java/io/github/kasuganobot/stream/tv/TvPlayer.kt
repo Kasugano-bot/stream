@@ -9,8 +9,10 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -25,10 +27,12 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.VideoAspectMode
 import io.github.kasuganobot.stream.core.model.matchesSameRoom
+import io.github.kasuganobot.stream.player.LocalTvTextureOutput
 import io.github.kasuganobot.stream.ui.StreamUiBridge
 import kotlinx.coroutines.delay
 
@@ -41,11 +45,15 @@ internal fun TvPlayer(
     onExit: () -> Unit
 ) {
     Box(Modifier.fillMaxSize().background(Color.Black)) {
+        val prefs = bridge.preferences.collectAsStateWithLifecycle()
+        val textureOutput by remember(prefs) { derivedStateOf { prefs.value.tvTextureOutput } }
         // The video surface stays mounted while menus, stream details and focus change.
-        bridge.videoAndDanmakuContent(Modifier.fillMaxSize())
+        CompositionLocalProvider(LocalTvTextureOutput provides textureOutput) {
+            bridge.videoAndDanmakuContent(Modifier.fillMaxSize())
+        }
         // Keep the surface and IR repeat history across a zap. Only the OSD belongs to the room.
         val gate = remember { TvPlayerRepeatGate() }
-        key(session) { TvPlayerRemote(bridge, gate, canZap, onZap, onExit) }
+        key(session) { TvPlayerRemote(bridge, gate, textureOutput, canZap, onZap, onExit) }
     }
 }
 
@@ -53,6 +61,7 @@ internal fun TvPlayer(
 private fun TvPlayerRemote(
     bridge: StreamUiBridge,
     gate: TvPlayerRepeatGate,
+    textureOutput: Boolean,
     canZap: Boolean,
     onZap: (Int) -> Unit,
     onExit: () -> Unit
@@ -74,9 +83,20 @@ private fun TvPlayerRemote(
         }
     }
     val transport = live.tvTransport(now)
-    val options = remember(focus.control, live.stream, live.displayedLine, live.aspectMode, live.decodeMode, timer) {
-        focus.control?.choices(live, timer).orEmpty()
+    val textureAvailable = LocalView.current.isHardwareAccelerated
+    val options = remember(
+        focus.control, live.stream, live.displayedLine, live.aspectMode, live.decodeMode, timer,
+        live.canShowPlaybackDetails, textureOutput, textureAvailable
+    ) {
+        focus.control?.choices(live, timer, textureOutput, textureAvailable).orEmpty()
     }
+    val nodePanel = if (focus.control == TvPlayerControl.NODE && focus.optionId != null && live.canShowPlaybackDetails) {
+        key(bridge, live.displayedLine?.id, live.stream?.currentQuality?.id) {
+            rememberTvPlayerNodePanel(bridge)
+        }
+    } else null
+    // A socket change can arrive between drawing the prompt and receiving the key.
+    val displayedNode = nodePanel?.node
     LaunchedEffect(focus.optionId, options) {
         if (focus.optionId != null && options.none { it.id == focus.optionId }) {
             focus = focus.copy(optionId = null)
@@ -101,7 +121,8 @@ private fun TvPlayerRemote(
     }
 
     fun dispatch(key: TvPlayerKey, from: TvPlayerFocus = focus) {
-        val move = bridge.playerMove(key, from, canZap)
+        val move = bridge.playerMove(key, from, canZap, textureAvailable)
+        if (move.focus.optionId == null) nodePanel?.close()
         intro = false
         interaction++
         focus = move.focus
@@ -112,6 +133,7 @@ private fun TvPlayerRemote(
             TvPlayerEffect.Retry -> bridge.reloadStream()
             TvPlayerEffect.ToggleDanmaku -> bridge.updateDanmakuConfig { it.copy(enabled = !it.enabled) }
             TvPlayerEffect.ToggleFollow -> bridge.toggleTvFollow()
+            TvPlayerEffect.QueryNode -> nodePanel?.confirm(displayedNode)
             is TvPlayerEffect.Choose -> bridge.applyTvChoice(effect)
             null -> Unit
         }
@@ -136,7 +158,7 @@ private fun TvPlayerRemote(
             .pointerInput(Unit) { detectTapGestures { toggleMenu() } }
     ) {
         if (!cinema) {
-            TvPlayerPanels(bridge, live, timer, transport, focus, options, canZap, intro) {
+            TvPlayerPanels(bridge, live, timer, transport, focus, options, canZap, intro, nodePanel) {
                 dispatch(TvPlayerKey.OK, it)
             }
         }
@@ -144,9 +166,11 @@ private fun TvPlayerRemote(
 }
 
 // Read again at dispatch in case a decoder fallback, renewal or user stop raced recomposition.
-private fun StreamUiBridge.playerMove(key: TvPlayerKey, focus: TvPlayerFocus, canZap: Boolean): TvPlayerMove {
+private fun StreamUiBridge.playerMove(
+    key: TvPlayerKey, focus: TvPlayerFocus, canZap: Boolean, textureAvailable: Boolean
+): TvPlayerMove {
     val live = liveRoomState.value
-    val options = focus.control?.choices(live, sleepTimer.value).orEmpty()
+    val options = focus.control?.choices(live, sleepTimer.value, preferences.value.tvTextureOutput, textureAvailable).orEmpty()
     return focus.move(key, canZap, live.tvTransport(SystemClock.elapsedRealtime()), options)
 }
 
@@ -162,7 +186,9 @@ private fun StreamUiBridge.applyTvChoice(choice: TvPlayerEffect.Choose) {
     when (choice.control) {
         TvPlayerControl.QUALITY -> stream?.qualities?.firstOrNull { it.id == choice.id && !it.isAudioOnly }?.let(::selectQuality)
         TvPlayerControl.LINE -> stream?.lines?.firstOrNull { it.id == choice.id }?.let(::selectLine)
-        TvPlayerControl.ASPECT -> setAspectMode(VideoAspectMode.valueOf(choice.id))
+        TvPlayerControl.ASPECT -> if (choice.id == TOGGLE_TV_OUTPUT) {
+            updatePreferences { it.copy(tvTextureOutput = !it.tvTextureOutput) }
+        } else setAspectMode(VideoAspectMode.valueOf(choice.id))
         TvPlayerControl.DECODE -> setDecodeMode(DecodeMode.valueOf(choice.id))
         TvPlayerControl.TIMER -> setSleepTimer(choice.id.toInt().takeIf { it > 0 })
         else -> Unit

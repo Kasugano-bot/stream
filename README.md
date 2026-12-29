@@ -8,11 +8,11 @@
 <p align="center">
   <img alt="Android 17 API 37.2" src="https://img.shields.io/badge/Android_17-API_37.2-3DDC84?logo=android&logoColor=white" />
   <img alt="手机 Android 9+" src="https://img.shields.io/badge/Phone-Android_9+-4CAF50" />
-  <img alt="电视与投影仪 Android 7+" src="https://img.shields.io/badge/TV-Android_7+-00796B" />
+  <img alt="电视与投影仪 Android 6+" src="https://img.shields.io/badge/TV-Android_6+-00796B" />
   <img alt="Kotlin 2.5" src="https://img.shields.io/badge/Kotlin-2.5.0-7F52FF?logo=kotlin&logoColor=white" />
   <img alt="Compose M3 Expressive" src="https://img.shields.io/badge/Material_3_Expressive-1.5.0-0061A4?logo=jetpackcompose&logoColor=white" />
   <img alt="Media3 1.11.1" src="https://img.shields.io/badge/Media3-1.11.1-FF6F00" />
-  <img alt="手机约 10 MiB，电视约 3 MiB" src="https://img.shields.io/badge/APK-Phone_~10_MiB_·_TV_~3_MiB-00BFA5" />
+  <img alt="手机约 10 MiB，电视约 2.8 MiB" src="https://img.shields.io/badge/APK-Phone_~10_MiB_·_TV_~2.8_MiB-00BFA5" />
   <img alt="16KB Page Size" src="https://img.shields.io/badge/Page_Size-16_KB_Compliant-6200EA" />
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-blue.svg" /></a>
 </p>
@@ -21,13 +21,13 @@
 
 ## 项目简介
 
-**PureStream (`流光直播`)** 是一款专为现代 Android 设备设计的开源多平台直播聚合播放器。项目直接面向最新的 **Android 17 (API 37.2)** 与 **Jetpack Compose Material 3 Expressive (`1.5.0`)** 规范构建，在 **零广告、零后台追踪、零臃肿原生依赖** 的前提下，将 **哔哩哔哩、虎牙直播、斗鱼直播、抖音直播、快手直播、Twitch、Kick** 海内外七大主流直播平台的实时看播、120Hz 满帧精灵弹幕、多线路无感切换、长时不断流续期与无损直播录像融于一体。
+**PureStream (`流光直播`)** 是一款专为现代 Android 设备设计的开源多平台直播聚合播放器。手机版面向 **Android 17 (API 37.2)** 与 **Jetpack Compose Material 3 Expressive (`1.5.0`)** 规范构建，在 **零广告、零后台追踪、零臃肿原生依赖** 的前提下，将 **哔哩哔哩、虎牙直播、斗鱼直播、抖音直播、快手直播、Twitch、Kick** 海内外七大主流直播平台的实时看播、120Hz 满帧精灵弹幕、多线路无感切换、长时不断流续期与无损直播录像融于一体。
 
-七个平台共用一套原生播放器。两个版本可以安装在同一台设备上，登录、设置和观看记录各自保存。
+七个平台共用一套原生播放器。两个版本可以安装在同一台设备上，登录、设置和观看记录各自保存。电视版重点适配 Android 6–13，支持遥控器操作。播放时打开「节点」后，可按确定键在线查询当前直播线路的 IP 属地。
 
 | 设备 | 安装包 | 使用方式 |
 | --- | --- | --- |
-| Android 电视、机顶盒、投影仪，Android 7.0 起 | `PureStream-v1.5.0-tv.1-release.apk`，约 3 MiB | [遥控器操作、画质设置和手机备份导入](docs/ANDROID_TV.md) |
+| Android 电视、机顶盒、投影仪，Android 6.0 起，含 32 位 ARMv7 | `PureStream-v1.5.0-tv.1-release.apk`，约 2.7 MiB | [遥控器操作、兼容显示、节点查询和手机备份导入](docs/ANDROID_TV.md) |
 | Android 手机，Android 9 起 | `PureStream-vX.Y.Z-universal-release.apk`，约 10 MiB | 下方的触屏使用指南。包含约 2.95 MiB 的离线 IP 属地与运营商索引 |
 
 > 深入阅读底层协议与多媒体管线设计请参阅：[**架构设计与 2026 协议工程白皮书 (`docs/ARCHITECTURE.md`)**](docs/ARCHITECTURE.md) ｜ 版本演进记录请参阅：[**更新日志 (`CHANGELOG.md`)**](CHANGELOG.md)。
@@ -217,7 +217,7 @@ adb shell am start -n io.github.kasuganobot.stream/.MainActivity \
 
 项目使用本机 CI 完成单元测试、国内五平台实网探测、R8 编译、V3 签名和 GitHub Release 上传。正式发布前还会校验签名及 16 KB 页对齐。
 
-- **完整 CI** 会为选定版本运行 `lintPhoneRelease` 或 `lintTvRelease`、单元测试和 Release 编译，并校验包名、版本、签名、16 KB 页对齐和 SHA-256。产物保存在 `dist/` 下。
+- **完整 CI** 会为选定版本运行 `lintPhoneRelease` 或 `lintTvRelease`、单元测试和 Release 编译，并校验包名、版本、签名、16 KB 页对齐和 SHA-256。电视版另查 API 23 / 33、V1 / V2 签名、双桌面入口、架构和离线 IP 资源。产物保存在 `dist/` 下。
   ```bash
   ./scripts/local-ci.sh ci
   ./scripts/local-ci.sh ci --tv
@@ -280,13 +280,14 @@ adb shell am start -n io.github.kasuganobot.stream/.MainActivity \
 │       │   ├── recorder/            # 单流零阻塞复用 HTTP-FLV 拼接与 HLS (MPEG-TS / fMP4 / LL-HLS) 崩溃安全录像器
 │       │   ├── data/                # DataStore 串行事务持久化与 Android SAF JSON 备份恢复管理器
 │       │   ├── updater/             # SemVer 版本比较器与公私仓通用 GitHub Releases 应用内更新器
-│       │   ├── ui/                  # Material 3 Expressive 主题、独立 :login 进程 WebView 登录与六大功能页面
+│       │   ├── ui/                  # 共用状态接口、二维码生成和图片请求
 │       │   ├── di/                  # RealStreamUiBridge、PlatformSessionCoordinator 与 UiFeedCacheCoordinator
 │       │   └── PureStreamApp.kt     # Application 多进程隔离守卫与 Coil 3 紧凑缓存初始化
-│       ├── phone/                   # 手机 MainActivity、画中画资源和离线 IP 属地库
-│       ├── tv/                      # 大屏 MainActivity、遥控器导航、播放器与双桌面入口
-│       ├── testTv/                  # 遥控器按键、焦点与分页测试
-│       └── test/                    # 全模块 JUnit 单元测试、UI 测试替身与七大平台协议验证套件
+│       ├── phone/                   # 手机界面、画中画、WebView 登录和离线 IP 属地库
+│       ├── tv/                      # 大屏入口、遥控器导航、播放器与节点查询
+│       ├── testPhone/               # 手机端 UI、路由、画中画和交互测试
+│       ├── testTv/                  # 遥控器按键、焦点、节点查询与分页测试
+│       └── test/                    # 共享 JUnit 单元测试与七大平台协议验证套件
 ├── docs/
 │   ├── ANDROID_TV.md                # 电视与投影仪安装、遥控器使用和构建验证
 │   ├── ARCHITECTURE.md              # 架构设计与 2026 协议工程深度白皮书
@@ -312,3 +313,5 @@ adb shell am start -n io.github.kasuganobot.stream/.MainActivity \
 本项目基于 [MIT License](LICENSE) 开源发布。
 
 手机版的 IP 属地索引由 [ip2region 的 IPv4 和 IPv6 数据](https://github.com/lionsoul2014/ip2region/tree/6a53f6acfca7c3a5bdaa953cd1745fc7dc6b920f/data) 转换而来，随包保留[原作者与 MIT 许可声明](app/src/phone/assets/ip2region-LICENSE.txt)。离线索引的生成方式见[播放实测与反馈](docs/PLAYBACK_DIAGNOSTICS.md)。
+
+电视版不打包离线索引。手动查询节点属地时使用 [IP9 免费 IP 查询接口](https://www.ip9.com.cn/)，仅提交当前媒体节点的公网 IP。接口服务方也能看到请求的出口 IP。

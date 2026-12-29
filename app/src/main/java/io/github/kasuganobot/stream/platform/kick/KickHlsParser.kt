@@ -300,7 +300,11 @@ internal object KickHlsParser {
                     id = uniqueId,
                     name = displayName,
                     bitrate = bitrateKbps,
-                    sortOrder = total - index
+                    sortOrder = total - index,
+                    width = candidate.width,
+                    height = candidate.height,
+                    frameRate = candidate.frameRate,
+                    codecs = candidate.codecs.ifBlank { null }
                 ),
                 url = candidate.url,
                 videoGroupId = candidate.videoGroupId,
