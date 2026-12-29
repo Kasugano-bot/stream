@@ -279,7 +279,7 @@ fun PureStreamRootApp(
                             badge = {
                                 when (tab) {
                                     MainNavTab.FAVORITES -> {
-                                        if (liveFollowedCount > 0) {
+                                        if (!selected && liveFollowedCount > 0) {
                                             Badge(
                                                 containerColor = Color(0xFF2EE59D),
                                                 contentColor = Color(0xFF002114)
@@ -364,7 +364,6 @@ fun PureStreamRootApp(
                             FavoritesScreen(
                                 bridge = bridge,
                                 onEnterRoom = { openRoom(it) },
-                                onJumpToExplore = { navigateToTab(MainNavTab.EXPLORE) },
                                 onJumpToSearch = {
                                     navController.navigate(PureStreamRoutes.SEARCH) {
                                         launchSingleTop = true

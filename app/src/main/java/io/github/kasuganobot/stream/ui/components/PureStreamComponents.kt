@@ -750,7 +750,7 @@ fun RoomQuickActionsSheet(
     isFollowed: Boolean,
     isPinned: Boolean,
     onDismiss: () -> Unit,
-    onEnterRoom: () -> Unit,
+    onEnterRoom: (() -> Unit)?,
     onToggleFollow: () -> Unit,
     onTogglePin: () -> Unit,
     onSetGroups: (() -> Unit)? = null
@@ -780,12 +780,12 @@ fun RoomQuickActionsSheet(
             ) {
                 PlatformAsyncImage(
                     url = room.coverUrl.ifBlank { room.streamerAvatar },
-                    contentDescription = room.title,
+                    contentDescription = null,
                     platform = room.platform,
                     widthPx = 320,
                     fallbackText = room.streamerName,
                     modifier = Modifier
-                        .width(116.dp)
+                        .width(88.dp)
                         .aspectRatio(16f / 9f)
                         .clip(RoundedCornerShape(12.dp))
                 )
@@ -793,37 +793,31 @@ fun RoomQuickActionsSheet(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        PlatformBrandPill(platform = room.platform, useFullName = true)
-                        LiveStatusBadge(status = room.status, isPinned = isPinned)
+                    val name = room.streamerName.ifBlank { room.title.ifBlank { room.roomId } }
+                    Text(
+                        text = name,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis
+                    )
+                    if (room.title.isNotBlank() && room.title != name && room.status != LiveStatus.OFFLINE) {
+                        Text(room.title, style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                     Text(
-                        text = room.title.ifBlank { "${room.streamerName} 的直播间" },
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = buildString {
-                            append(room.streamerName)
-                            append(" · 房间号 ")
-                            append(room.roomId)
-                            if (room.areaName.isNotBlank()) {
-                                append(" · ")
-                                append(room.areaName)
-                            }
-                        },
+                        text = buildList {
+                            add("${room.platform.shortName} #${room.roomId}")
+                            if (room.areaName.isNotBlank()) add(room.areaName)
+                            if (room.status == LiveStatus.LIVE && room.viewerCount > 0) add(room.onlineText)
+                        }.joinToString(" · "),
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis
                     )
                 }
             }
 
-            if (room.introduction.isNotBlank()) {
+            if (onEnterRoom != null && room.introduction.isNotBlank()) {
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = MaterialTheme.colorScheme.surfaceContainer
@@ -842,7 +836,7 @@ fun RoomQuickActionsSheet(
                 }
             }
 
-            Button(
+            if (onEnterRoom != null) Button(
                 onClick = {
                     onDismiss()
                     onEnterRoom()
@@ -854,7 +848,7 @@ fun RoomQuickActionsSheet(
             ) {
                 Icon(Icons.Filled.PlayArrow, contentDescription = null)
                 Spacer(Modifier.width(6.dp))
-                Text("立即进入直播间", style = MaterialTheme.typography.titleSmall)
+                Text("进入直播间", style = MaterialTheme.typography.titleSmall)
             }
 
             Row(
@@ -909,7 +903,7 @@ fun RoomQuickActionsSheet(
                 ) {
                     Icon(Icons.Filled.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("设置关注分组")
+                    Text("设置分组")
                 }
             }
 
@@ -920,7 +914,7 @@ fun RoomQuickActionsSheet(
                         context = context,
                         label = "PureStream Room URL",
                         text = shareUrl,
-                        toastMsg = "已复制直播间链接：$shareUrl"
+                        toastMsg = "链接已复制"
                     )
                     onDismiss()
                 },
@@ -929,7 +923,7 @@ fun RoomQuickActionsSheet(
             ) {
                 Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("复制直播间链接 (${room.platform.shortName} #${room.roomId})")
+                Text("复制链接")
             }
         }
     }

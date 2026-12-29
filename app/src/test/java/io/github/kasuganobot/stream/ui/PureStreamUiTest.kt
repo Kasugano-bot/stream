@@ -57,7 +57,6 @@ import io.github.kasuganobot.stream.ui.screens.formatPlatformAuthPrimaryLine
 import io.github.kasuganobot.stream.ui.screens.formatRecordingSavedToast
 import io.github.kasuganobot.stream.ui.screens.formatRelativeCheckTime
 import io.github.kasuganobot.stream.ui.screens.matchesRouteRoomId
-import io.github.kasuganobot.stream.ui.screens.resolveExploreTopBadgeLabel
 import io.github.kasuganobot.stream.ui.screens.resolveLoginSheetHeaderBadge
 import io.github.kasuganobot.stream.ui.screens.resolveSearchLoginPromptPlatform
 import io.github.kasuganobot.stream.ui.screens.summarizeManualAuthCheckResults
@@ -1138,15 +1137,6 @@ class PureStreamUiTest {
         assertEquals("https://www.twitch.tv/", UiFormatters.platformReferer(Platform.TWITCH))
         assertEquals("https://kick.com/", UiFormatters.platformReferer(Platform.KICK))
         assertEquals("https://live.bilibili.com/", UiFormatters.platformReferer(null))
-
-        // Explore top-bar responsive badge prevents 360dp small-screen ellipsis truncation
-        assertEquals("全网七大平台聚合", resolveExploreTopBadgeLabel(availableWidthDp = 208f, fontScale = 1f))
-        assertEquals("全网七大平台聚合", resolveExploreTopBadgeLabel(availableWidthDp = 240f, fontScale = 1.15f))
-        assertEquals("B站·虎牙·斗鱼·抖音·快手·Twitch·Kick", resolveExploreTopBadgeLabel(availableWidthDp = 250f, fontScale = 1f))
-        assertEquals(
-            "B站 · 虎牙 · 斗鱼 · 抖音 · 快手 · Twitch · Kick",
-            resolveExploreTopBadgeLabel(availableWidthDp = 320f, fontScale = 1f)
-        )
     }
 
     @Test

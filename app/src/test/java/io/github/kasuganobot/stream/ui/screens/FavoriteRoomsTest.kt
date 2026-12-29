@@ -1,0 +1,88 @@
+package io.github.kasuganobot.stream.ui.screens
+
+import io.github.kasuganobot.stream.core.model.FollowGroup
+import io.github.kasuganobot.stream.core.model.FollowGroups
+import io.github.kasuganobot.stream.core.model.LiveRoom
+import io.github.kasuganobot.stream.core.model.LiveStatus
+import io.github.kasuganobot.stream.core.model.Platform
+import io.github.kasuganobot.stream.core.model.followKey
+import io.github.kasuganobot.stream.ui.screens.FavoriteStatusFilter.ALL
+import io.github.kasuganobot.stream.ui.screens.FavoriteStatusFilter.LIVE
+import io.github.kasuganobot.stream.ui.screens.FavoriteStatusFilter.OFFLINE
+import io.github.kasuganobot.stream.ui.screens.FavoriteStatusFilter.REPLAY
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class FavoriteRoomsTest {
+    private val live = LiveRoom(Platform.HUYA, "A", title = "下午场", streamerName = "阿甲", viewerCount = 21)
+    private val offline = live.copy(roomId = "b", status = LiveStatus.OFFLINE)
+    private val replay = live.copy(roomId = "c", status = LiveStatus.REPLAY)
+
+    @Test
+    fun statusCountsUseTheSameUniqueOrderedRoomsAsBothLayouts() {
+        val pinned = offline.copy(isPinned = true)
+        val other = live.copy(platform = Platform.DOUYU, viewerCount = 55)
+        val rooms = listOf(replay, offline, live, pinned, live.copy(roomId = "a"), other).orderedFavorites()
+        assertEquals(listOf(pinned, other, live, replay), rooms)
+        assertEquals(listOf(ALL to 4, LIVE to 2, REPLAY to 1, OFFLINE to 1), ALL.choices(rooms))
+        assertEquals(listOf(other, live), LIVE.select(rooms))
+        assertEquals(listOf(replay), REPLAY.select(rooms))
+        assertEquals(listOf(pinned), OFFLINE.select(rooms))
+    }
+
+    @Test
+    fun actionsKeepImportedRoomKeysAndSurviveCanonicalRoomRefresh() {
+        val imported = live.copy(roomId = " A ")
+        val canonical = live.copy(roomId = "123", realRoomId = "A")
+        val rooms = listOf(canonical, imported)
+        assertEquals(imported, rooms.favoriteTarget(imported.followKey))
+        assertEquals(canonical, listOf(canonical).favoriteTarget(live.followKey))
+        assertEquals(imported, rooms.favoriteTarget(live.followKey))
+        assertEquals(live, (rooms + live).favoriteTarget(live.followKey))
+        assertEquals(null, rooms.favoriteTarget(offline.followKey))
+    }
+
+    @Test
+    fun emptyAndSingleStatusViewsHaveNoRedundantFilters() {
+        assertTrue(ALL.choices(emptyList()).isEmpty())
+        assertTrue(LIVE.choices(emptyList()).isEmpty())
+        assertTrue(ALL.choices(listOf(live, live.copy(roomId = "2"))).isEmpty())
+        assertTrue(ALL.choices(listOf(offline)).isEmpty())
+        assertEquals(listOf(ALL to 2, LIVE to 1, OFFLINE to 1), ALL.choices(listOf(offline, live)))
+    }
+
+    @Test
+    fun lastStreamGoingOfflineKeepsAnEscapeFromTheSelectedFilter() {
+        val updated = listOf(offline, live.copy(status = LiveStatus.OFFLINE))
+        assertTrue(LIVE.select(updated).isEmpty())
+        assertEquals(listOf(ALL to 2, LIVE to 0, OFFLINE to 2), LIVE.choices(updated))
+        assertEquals(updated, ALL.select(updated))
+    }
+
+    @Test
+    fun groupFiltersDoNotCountOrRevealUnrelatedFollows() {
+        val rooms = listOf(offline, live, replay).orderedFavorites()
+        val groups = listOf(
+            FollowGroup("a", "日常", setOf(live.followKey, offline.followKey)),
+            FollowGroup("b", "常看", setOf(live.followKey))
+        )
+        val grouped = FollowGroups.select(rooms, groups, "a")
+        assertEquals(listOf(ALL to 2, LIVE to 1, OFFLINE to 1), ALL.choices(grouped))
+        assertEquals(listOf(offline), OFFLINE.select(grouped))
+        assertEquals(listOf(replay), FollowGroups.select(rooms, groups, FollowGroups.UNGROUPED))
+        assertEquals(rooms, FollowGroups.select(rooms, groups, "removed"))
+    }
+
+    @Test
+    fun conciseCaptionsOmitRepeatedOrStaleTitlesAndNeverLoseIdentity() {
+        assertEquals("阿甲", live.favoriteName())
+        assertEquals("虎牙 · 下午场", live.favoriteSubtitle())
+        assertEquals("虎牙", offline.favoriteSubtitle())
+        assertEquals("虎牙", live.copy(title = " 阿甲 ").favoriteSubtitle())
+        val unnamed = live.copy(streamerName = " ")
+        assertEquals("下午场", unnamed.favoriteName())
+        assertEquals("虎牙", unnamed.favoriteSubtitle())
+        assertEquals("A", unnamed.copy(title = "").favoriteName())
+    }
+}

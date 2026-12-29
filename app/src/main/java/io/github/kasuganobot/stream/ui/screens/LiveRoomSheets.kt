@@ -816,8 +816,8 @@ private fun DanmakuSliderRow(
 
 internal val DecodeMode.menuLabel: String
     get() = when (this) {
-        DecodeMode.HARDWARE_DEFAULT -> "硬件解码"
-        DecodeMode.SOFTWARE_ONLY -> "软件解码"
+        DecodeMode.HARDWARE_DEFAULT -> "硬解优先"
+        DecodeMode.SOFTWARE_ONLY -> "软解优先"
     }
 
 /**
