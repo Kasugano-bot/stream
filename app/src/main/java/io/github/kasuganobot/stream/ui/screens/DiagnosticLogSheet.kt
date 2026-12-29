@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -27,6 +28,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -74,6 +76,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -127,7 +130,7 @@ private sealed interface PasteUploadUiState {
 
 /**
  * Material 3 Expressive full-height diagnostic console & log exporter sheet:
- * - Real-time 3.00 MB rolling storage progress bar (`已记录 X KB / 3.00 MB 上限`).
+ * - Real-time 3.00 MB rolling storage progress bar (`X KB / 3 MB`).
  * - Level filter chips (`全部`, `INFO`, `WARN`, `ERROR`), keyword filter, auto-scroll to latest, and `清空日志`.
  * - Monospace color-coded live log viewer (`INFO` cyan/primary, `WARN` amber, `ERROR` coral red).
  * - Zero-permission SAF `.log` file export (`ActivityResultContracts.CreateDocument("text/plain")`).
@@ -264,13 +267,13 @@ fun DiagnosticLogSheet(
                     }
                     Column {
                         Text(
-                            text = "运行诊断日志",
+                            text = "运行日志",
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = "3.00 MB 循环覆盖 · Cookie 与 Token 已自动脱敏",
+                            text = "循环覆盖，Cookie 和令牌已脱敏",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -314,7 +317,7 @@ fun DiagnosticLogSheet(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = "已记录 ${formatQuotaUsed(totalSizeBytes)} / 3.00 MB",
+                            text = "${formatQuotaUsed(totalSizeBytes)} / 3 MB",
                             modifier = Modifier.weight(1f),
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.SemiBold,
@@ -411,7 +414,7 @@ fun DiagnosticLogSheet(
                     onValueChange = { keywordQuery = it },
                     placeholder = {
                         Text(
-                            text = "过滤 Tag / 关键字 / 状态码...",
+                            text = "搜索关键词或状态码",
                             style = MaterialTheme.typography.bodySmall
                         )
                     },
@@ -458,7 +461,7 @@ fun DiagnosticLogSheet(
                     ),
                     modifier = Modifier
                         .clip(RoundedCornerShape(14.dp))
-                        .clickable { autoScrollLatest = !autoScrollLatest }
+                        .toggleable(value = autoScrollLatest, role = Role.Switch) { autoScrollLatest = it }
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
@@ -467,7 +470,7 @@ fun DiagnosticLogSheet(
                     ) {
                         Icon(
                             imageVector = Icons.Filled.VerticalAlignBottom,
-                            contentDescription = "自动滚底",
+                            contentDescription = null,
                             tint = if (autoScrollLatest) {
                                 MaterialTheme.colorScheme.primary
                             } else {
@@ -476,7 +479,7 @@ fun DiagnosticLogSheet(
                             modifier = Modifier.size(16.dp)
                         )
                         Text(
-                            text = "滚底",
+                            text = "自动滚动",
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = if (autoScrollLatest) FontWeight.Bold else FontWeight.Medium,
                             color = if (autoScrollLatest) {
@@ -512,9 +515,9 @@ fun DiagnosticLogSheet(
                     ) {
                         Text(
                             text = if (entries.isEmpty()) {
-                                "暂无日志记录 · 应用网络请求、播放器与弹幕状态将实时记录于此"
+                                "暂无日志"
                             } else {
-                                "没有匹配当前筛选条件的日志条目"
+                                "没有匹配的日志"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -566,13 +569,13 @@ fun DiagnosticLogSheet(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "日志导出与在线分享",
+                                text = "导出与分享",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "导出文件保留完整日志。在线分享默认只向 paste.debian.net 发送播放摘要，含设备型号，不含房间号和请求地址。",
+                                text = "本地导出完整日志。默认只向 paste.debian.net 上传播放摘要，含设备型号，不含房间号和请求地址。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -621,7 +624,7 @@ fun DiagnosticLogSheet(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = "Paste 有效期:",
+                            text = "链接有效期",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -639,7 +642,7 @@ fun DiagnosticLogSheet(
                         OutlinedTextField(
                             value = pasteApiToken,
                             onValueChange = { pasteApiToken = it.trim() },
-                            label = { Text("X-Paste-Token (可选，留空即可匿名上传)") },
+                            label = { Text("X-Paste-Token（留空匿名上传）") },
                             singleLine = true,
                             visualTransformation = if (pasteTokenVisible) {
                                 VisualTransformation.None
@@ -675,9 +678,10 @@ fun DiagnosticLogSheet(
                             },
                             enabled = !isExportingFile,
                             shape = RoundedCornerShape(14.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                             modifier = Modifier
                                 .weight(1f)
-                                .height(46.dp)
+                                .heightIn(min = 48.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.FileDownload,
@@ -685,7 +689,7 @@ fun DiagnosticLogSheet(
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(Modifier.width(6.dp))
-                            Text(if (isExportingFile) "导出中..." else "导出为文件")
+                            Text(if (isExportingFile) "导出中…" else "导出文件")
                         }
 
                         Button(
@@ -716,9 +720,10 @@ fun DiagnosticLogSheet(
                             },
                             enabled = !isUploading,
                             shape = RoundedCornerShape(14.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                             modifier = Modifier
                                 .weight(1.15f)
-                                .height(46.dp)
+                                .heightIn(min = 48.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.CloudUpload,
@@ -726,7 +731,7 @@ fun DiagnosticLogSheet(
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(Modifier.width(6.dp))
-                            Text(if (includeRecentLog) "上传最近日志" else "上传播放摘要")
+                            Text(if (includeRecentLog) "上传最近日志" else "上传摘要")
                         }
                     }
 
@@ -745,7 +750,7 @@ fun DiagnosticLogSheet(
                                 LoadingIndicator(modifier = Modifier.size(24.dp))
                                 Spacer(Modifier.width(10.dp))
                                 Text(
-                                    text = "正在上传脱敏诊断日志至 paste.debian.net...",
+                                    text = "正在上传至 paste.debian.net…",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -781,7 +786,7 @@ fun DiagnosticLogSheet(
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Text(
-                                    text = "${st.message}\n提示：您也可以点击左侧「导出为文件」将完整 3MB 日志保存至本地。",
+                                    text = "${st.message}\n也可点「导出文件」保存完整日志。",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onErrorContainer,
                                     modifier = Modifier.padding(12.dp)
@@ -966,7 +971,7 @@ private fun PasteUploadSuccessCard(
                         modifier = Modifier.size(16.dp)
                     )
                     Spacer(Modifier.width(6.dp))
-                    Text("一键复制链接")
+                    Text("复制链接")
                 }
 
                 OutlinedButton(

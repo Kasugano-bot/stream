@@ -12,6 +12,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -41,6 +42,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Login
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.AccountCircle
+import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.CheckCircle
@@ -57,7 +59,6 @@ import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material.icons.filled.Visibility
@@ -97,8 +98,11 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.core.net.toUri
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -119,7 +123,6 @@ import io.github.kasuganobot.stream.core.model.BackupPreview
 import io.github.kasuganobot.stream.ui.StreamUiBridge
 import io.github.kasuganobot.stream.ui.UiUpdateState
 import io.github.kasuganobot.stream.ui.components.ExpressiveMorphChip
-import io.github.kasuganobot.stream.ui.components.LiveStatusBadge
 import io.github.kasuganobot.stream.ui.components.PlatformAsyncImage
 import io.github.kasuganobot.stream.ui.components.PlatformBrandPill
 import io.github.kasuganobot.stream.ui.components.UiFormatters
@@ -332,53 +335,51 @@ fun ProfileSettingsScreen(
                             modifier = Modifier.size(26.dp)
                         )
                     }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "流光直播 PureStream",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = "v${BuildConfig.VERSION_NAME} · 轻量 · 120Hz · 零广告纯享聚合",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                    Text(
+                        text = "流光直播",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
                 }
 
-                // Quick Entry Grid: 直播录像库 / 观看历史 / 应用升级
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    QuickFeatureStatCard(
-                        icon = Icons.Filled.VideoLibrary,
-                        title = "直播录像",
-                        subtitle = "${recordings.size} 个文件",
-                        onClick = { activeModal = ProfileModalSheet.RECORDINGS },
-                        modifier = Modifier.weight(1f)
-                    )
-                    QuickFeatureStatCard(
-                        icon = Icons.Filled.History,
-                        title = "观看历史",
-                        subtitle = "${watchHistory.size} 条记录",
-                        onClick = { activeModal = ProfileModalSheet.HISTORY },
-                        modifier = Modifier.weight(1f)
-                    )
-                    val hasUpdate = updateState is UiUpdateState.Available || updateState is UiUpdateState.ReadyToInstall
-                    QuickFeatureStatCard(
-                        icon = Icons.Filled.SystemUpdate,
-                        title = "在线升级",
-                        subtitle = if (hasUpdate) "发现新版本!" else "v${BuildConfig.VERSION_NAME}",
-                        highlight = hasUpdate,
-                        onClick = { activeModal = ProfileModalSheet.UPDATE },
-                        modifier = Modifier.weight(1f)
-                    )
-                    DiagnosticLogStatCard(
-                        onClick = { activeModal = ProfileModalSheet.LOGS },
-                        modifier = Modifier.weight(1f)
-                    )
+                // Keep all four shortcuts legible on narrow screens and with larger text.
+                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                    val columns = if (maxWidth < 288.dp * LocalDensity.current.fontScale) 2 else 4
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        maxItemsInEachRow = columns,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        QuickFeatureStatCard(
+                            icon = Icons.Filled.VideoLibrary,
+                            title = "直播录像",
+                            subtitle = "${recordings.size} 个",
+                            onClick = { activeModal = ProfileModalSheet.RECORDINGS },
+                            modifier = Modifier.weight(1f)
+                        )
+                        QuickFeatureStatCard(
+                            icon = Icons.Filled.History,
+                            title = "观看历史",
+                            subtitle = "${watchHistory.size} 条",
+                            onClick = { activeModal = ProfileModalSheet.HISTORY },
+                            modifier = Modifier.weight(1f)
+                        )
+                        val hasUpdate = updateState is UiUpdateState.Available || updateState is UiUpdateState.ReadyToInstall
+                        QuickFeatureStatCard(
+                            icon = Icons.Filled.SystemUpdate,
+                            title = "版本更新",
+                            subtitle = if (hasUpdate) "有新版本" else "v${BuildConfig.VERSION_NAME}",
+                            highlight = hasUpdate,
+                            onClick = { activeModal = ProfileModalSheet.UPDATE },
+                            modifier = Modifier.weight(1f)
+                        )
+                        DiagnosticLogStatCard(
+                            onClick = { activeModal = ProfileModalSheet.LOGS },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
             }
         }
@@ -391,8 +392,8 @@ fun ProfileSettingsScreen(
         }
 
         SettingsGroupCard(
-            title = "平台账号登录",
-            subtitle = "五大平台均支持扫码 / 网页 / Cookie 导入，支持静默自动续期与过期无损降级保护",
+            title = "平台账号",
+            subtitle = "部分原画需登录",
             icon = Icons.Filled.AccountCircle,
             headerTrailing = {
                 OutlinedButton(
@@ -420,7 +421,7 @@ fun ProfileSettingsScreen(
                     enabled = !isAnyPlatformVerifying,
                     shape = RoundedCornerShape(12.dp),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    modifier = Modifier.height(34.dp)
+                    modifier = Modifier.heightIn(min = 34.dp)
                 ) {
                     if (isAnyPlatformVerifying) {
                         CircularProgressIndicator(
@@ -428,7 +429,7 @@ fun ProfileSettingsScreen(
                             modifier = Modifier.size(14.dp)
                         )
                         Spacer(Modifier.width(6.dp))
-                        Text("检测中...", style = MaterialTheme.typography.labelMedium)
+                        Text("检测中…", style = MaterialTheme.typography.labelMedium)
                     } else {
                         Icon(
                             imageVector = Icons.Filled.Refresh,
@@ -436,7 +437,7 @@ fun ProfileSettingsScreen(
                             modifier = Modifier.size(15.dp)
                         )
                         Spacer(Modifier.width(4.dp))
-                        Text("立即检测", style = MaterialTheme.typography.labelMedium)
+                        Text("检查状态", style = MaterialTheme.typography.labelMedium)
                     }
                 }
             }
@@ -464,7 +465,7 @@ fun ProfileSettingsScreen(
                             modifier = Modifier.size(20.dp)
                         )
                         Text(
-                            text = "检测到 ${expiredPlatforms.joinToString("、") { it.displayName }} 登录已过期，当前已自动降级为游客模式，请重新登录以恢复高画质与完整功能",
+                            text = "${expiredPlatforms.joinToString("、") { it.displayName }}登录已过期。当前为游客模式，请重新登录。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onErrorContainer,
                             fontWeight = FontWeight.Medium
@@ -534,23 +535,27 @@ fun ProfileSettingsScreen(
                                 .background(indicatorColor)
                         )
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            val loggedOut = health.status == PlatformAuthStatus.NOT_LOGGED_IN && !hasSavedCookie
+                            val status = formatPlatformAuthPrimaryLine(health)
                             Text(
                                 text = platform.displayName,
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurface
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = if (loggedOut) Modifier.semantics { stateDescription = status } else Modifier
                             )
-                            Text(
-                                text = formatPlatformAuthPrimaryLine(health),
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = if (isExpiredOrInvalid) FontWeight.SemiBold else FontWeight.Normal,
-                                color = when {
-                                    isValid -> Color(0xFF2EE59D)
-                                    isExpiredOrInvalid -> MaterialTheme.colorScheme.error
-                                    isVerifying -> MaterialTheme.colorScheme.primary
-                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
-                                }
-                            )
+                            if (!loggedOut) {
+                                Text(
+                                    text = status,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = if (isExpiredOrInvalid) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = when {
+                                        isExpiredOrInvalid -> MaterialTheme.colorScheme.error
+                                        isValid || isVerifying -> MaterialTheme.colorScheme.primary
+                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                )
+                            }
                             if (isValid && (health.lastCheckedAtEpochMs > 0L || health.lastAutoRenewedAtEpochMs > 0L)) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -566,12 +571,12 @@ fun ProfileSettingsScreen(
                                     if (health.lastAutoRenewedAtEpochMs > 0L) {
                                         Surface(
                                             shape = RoundedCornerShape(999.dp),
-                                            color = Color(0xFF2EE59D).copy(alpha = 0.16f)
+                                            color = MaterialTheme.colorScheme.secondaryContainer
                                         ) {
                                             Text(
                                                 text = "已自动续期",
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = Color(0xFF2EE59D),
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer,
                                                 fontWeight = FontWeight.SemiBold,
                                                 modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp)
                                             )
@@ -673,7 +678,7 @@ fun ProfileSettingsScreen(
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
             Text(
-                text = "Twitch 与 Kick 免登录即可完整使用最高原画直播、全网搜索与实时弹幕，无需配置账号",
+                text = "Twitch 和 Kick 无需登录",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 4.dp)
@@ -682,15 +687,9 @@ fun ProfileSettingsScreen(
 
         // 3. 外观与省电主题 (ThemeModePreference + AMOLED #000000 + Dynamic Color)
         SettingsGroupCard(
-            title = "主题外观与 AMOLED 省电",
-            subtitle = "Material 3 Expressive 动态配色与纯黑像素级省电",
+            title = "外观",
             icon = Icons.Filled.Palette
         ) {
-            Text(
-                text = "主题色彩模式",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurface
-            )
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -699,7 +698,12 @@ fun ProfileSettingsScreen(
                 ThemeModePreference.entries.forEach { mode ->
                     ExpressiveMorphChip(
                         selected = preferences.themeMode == mode,
-                        label = mode.displayName,
+                        label = when (mode) {
+                            ThemeModePreference.SYSTEM -> "跟随系统"
+                            ThemeModePreference.LIGHT -> "浅色"
+                            ThemeModePreference.DARK -> "深色"
+                            ThemeModePreference.AMOLED -> "纯黑"
+                        },
                         onClick = {
                             bridge.updatePreferences { it.copy(themeMode = mode) }
                         }
@@ -709,8 +713,7 @@ fun ProfileSettingsScreen(
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 SettingsSwitchRow(
-                    title = "Material You 系统动态取色",
-                    subtitle = "跟随壁纸主色调生成 Expressive 配色方案",
+                    title = "跟随系统动态配色",
                     checked = preferences.dynamicColor,
                     onCheckedChange = { enabled ->
                         bridge.updatePreferences { it.copy(dynamicColor = enabled) }
@@ -721,12 +724,11 @@ fun ProfileSettingsScreen(
 
         // 4. 播放解码与 120Hz 高刷屏幕设置
         SettingsGroupCard(
-            title = "播放解码与高刷显示",
-            subtitle = "硬件加速解码优先，异常自动无缝回退软解",
+            title = "播放与显示",
             icon = Icons.Filled.Memory
         ) {
             Text(
-                text = "默认视频解码引擎",
+                text = "默认解码方式",
                 style = MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.onSurface
             )
@@ -740,7 +742,7 @@ fun ProfileSettingsScreen(
                 DecodeMode.entries.forEach { mode ->
                     ExpressiveMorphChip(
                         selected = preferences.decodeMode == mode,
-                        label = mode.displayName,
+                        label = mode.menuLabel,
                         onClick = {
                             bridge.setDecodeMode(mode)
                         }
@@ -749,15 +751,15 @@ fun ProfileSettingsScreen(
             }
 
             Text(
-                text = "默认首选清晰度",
+                text = "默认画质",
                 style = MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.onSurface
             )
             val qualityRanks = listOf(
-                0 to "原画 / 最高",
-                1 to "蓝光 1080P",
-                2 to "超清 720P",
-                3 to "流畅省流"
+                0 to "原画",
+                1 to "蓝光",
+                2 to "超清",
+                3 to "流畅"
             )
             Row(
                 modifier = Modifier
@@ -778,7 +780,7 @@ fun ProfileSettingsScreen(
             }
 
             Text(
-                text = "分区页默认展示平台",
+                text = "分区默认平台",
                 style = MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.onSurface
             )
@@ -806,8 +808,8 @@ fun ProfileSettingsScreen(
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
 
             SettingsSwitchRow(
-                title = "120Hz 高刷屏幕适配",
-                subtitle = "操作和滚动弹幕优先高刷。竖屏、全屏或小窗静看时，普通帧率视频会尝试降至 60Hz 省电",
+                title = "自适应高刷新率",
+                subtitle = "操作和弹幕优先高刷，静看时按需降低刷新率",
                 checked = preferences.highRefreshRate,
                 onCheckedChange = { enabled ->
                     bridge.updatePreferences { it.copy(highRefreshRate = enabled) }
@@ -816,8 +818,7 @@ fun ProfileSettingsScreen(
             )
 
             SettingsSwitchRow(
-                title = "直播卡顿 2 秒自动刷新恢复",
-                subtitle = "检测到缓冲停滞或画面卡住满 2 秒时自动刷新直播流恢复画面",
+                title = "卡顿时自动刷新",
                 checked = preferences.autoRefreshOnStall,
                 onCheckedChange = { enabled ->
                     bridge.updatePreferences { it.copy(autoRefreshOnStall = enabled) }
@@ -825,8 +826,8 @@ fun ProfileSettingsScreen(
             )
 
             SettingsSwitchRow(
-                title = "后台持续播放",
-                subtitle = "切至后台或息屏时保持直播音频不中断",
+                title = "后台播放",
+                subtitle = "离开应用或锁屏后继续听直播",
                 checked = preferences.backgroundPlay,
                 onCheckedChange = { enabled ->
                     bridge.updatePreferences { it.copy(backgroundPlay = enabled) }
@@ -834,8 +835,7 @@ fun ProfileSettingsScreen(
             )
 
             SettingsSwitchRow(
-                title = "返回桌面自动画中画 (PiP)",
-                subtitle = "在直播间按 Home 键或上滑回桌面时自动进入悬浮小窗",
+                title = "返回桌面时自动进入画中画",
                 checked = preferences.autoPiP,
                 onCheckedChange = { enabled ->
                     bridge.updatePreferences { it.copy(autoPiP = enabled) }
@@ -846,11 +846,11 @@ fun ProfileSettingsScreen(
             }
         }
 
-        // 5. 数据备份导出与恢复 + GitHub Release 升级入口
+        // 5. 数据备份导出与恢复
         SettingsGroupCard(
-            title = "数据备份与版本升级",
-            subtitle = "本地备份含 ${followedRooms.size} 个关注、分组、历史和屏蔽规则，不含登录 Cookie 和 GitHub 令牌",
-            icon = Icons.Filled.Speed
+            title = "数据备份",
+            subtitle = "包含 ${followedRooms.size} 个关注、分组、历史和屏蔽规则，不含登录 Cookie 和 GitHub 令牌",
+            icon = Icons.Filled.Backup
         ) {
             Row(
                 modifier = Modifier
@@ -868,7 +868,7 @@ fun ProfileSettingsScreen(
                 ) {
                     Icon(Icons.Filled.FileDownload, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("导出备份 JSON")
+                    Text("导出备份")
                 }
 
                 OutlinedButton(
@@ -883,34 +883,6 @@ fun ProfileSettingsScreen(
                     Spacer(Modifier.width(6.dp))
                     Text(if (readingBackup) "读取中…" else "恢复备份")
                 }
-            }
-
-            Spacer(Modifier.height(6.dp))
-
-            FilledTonalButton(
-                onClick = { activeModal = ProfileModalSheet.LOGS },
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp)
-            ) {
-                Icon(Icons.Filled.BugReport, contentDescription = null, modifier = Modifier.size(19.dp))
-                Spacer(Modifier.width(8.dp))
-                DiagnosticLogButtonLabel()
-            }
-
-            Spacer(Modifier.height(6.dp))
-
-            Button(
-                onClick = { activeModal = ProfileModalSheet.UPDATE },
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp)
-            ) {
-                Icon(Icons.Filled.SystemUpdate, contentDescription = null, modifier = Modifier.size(19.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("检查 GitHub Release 在线更新 (当前 v${BuildConfig.VERSION_NAME})")
             }
         }
 
@@ -978,10 +950,10 @@ internal fun formatAccountLoginSubtitle(
 
 internal fun formatPlatformAuthPrimaryLine(health: PlatformAuthHealth): String = when (health.status) {
     PlatformAuthStatus.VALID -> {
-        val summary = health.displayAccountSummary.ifBlank { "Cookie 凭证有效" }
-        "已登录 · $summary"
+        val summary = health.displayAccountSummary
+        if (summary.isBlank()) "已登录" else "已登录 · $summary"
     }
-    PlatformAuthStatus.VERIFYING -> "正在校验并尝试自动续期..."
+    PlatformAuthStatus.VERIFYING -> "正在校验并尝试续期…"
     PlatformAuthStatus.UNVERIFIED -> {
         if (health.statusMessage.isNotBlank()) {
             "已保存凭证 · ${health.statusMessage}"
@@ -1001,7 +973,7 @@ internal fun formatPlatformAuthPrimaryLine(health: PlatformAuthHealth): String =
         val reason = health.statusMessage.ifBlank { "凭证缺少核心字段" }
         "登录已过期 · $reason(已降级游客)"
     }
-    PlatformAuthStatus.NOT_LOGGED_IN -> "未登录（部分高码率原画需登录）"
+    PlatformAuthStatus.NOT_LOGGED_IN -> "未登录"
 }
 
 internal fun formatRelativeCheckTime(
@@ -1052,16 +1024,10 @@ private fun DiagnosticLogStatCard(
     QuickFeatureStatCard(
         icon = Icons.Filled.BugReport,
         title = "运行日志",
-        subtitle = "${UiFormatters.formatByteSize(logTotalBytes)} / 3M",
+        subtitle = UiFormatters.formatByteSize(logTotalBytes),
         onClick = onClick,
         modifier = modifier
     )
-}
-
-@Composable
-private fun DiagnosticLogButtonLabel() {
-    val logTotalBytes by AppLog.totalSizeBytes.collectAsState()
-    Text("运行日志与诊断导出 (${UiFormatters.formatByteSize(logTotalBytes)} / 3MB · 文件 & paste.debian)")
 }
 
 @Composable
@@ -1090,7 +1056,8 @@ private fun QuickFeatureStatCard(
             .clickable(onClick = onClick)
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Icon(
@@ -1122,7 +1089,7 @@ private fun QuickFeatureStatCard(
 @Composable
 private fun SettingsGroupCard(
     title: String,
-    subtitle: String,
+    subtitle: String? = null,
     icon: ImageVector,
     headerTrailing: (@Composable () -> Unit)? = null,
     content: @Composable () -> Unit
@@ -1163,11 +1130,13 @@ private fun SettingsGroupCard(
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onSurface
                     )
-                    Text(
-                        text = subtitle,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    if (subtitle != null) {
+                        Text(
+                            text = subtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
                 headerTrailing?.invoke()
             }
@@ -1180,7 +1149,7 @@ private fun SettingsGroupCard(
 @Composable
 internal fun SettingsSwitchRow(
     title: String,
-    subtitle: String,
+    subtitle: String? = null,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit
 ) {
@@ -1207,11 +1176,13 @@ internal fun SettingsSwitchRow(
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.onSurface
             )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            if (subtitle != null) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
         Switch(
             checked = checked,
@@ -1273,7 +1244,7 @@ fun RecordingsSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                text = "直播录像库 (${recordings.size})",
+                text = "直播录像 (${recordings.size})",
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold
             )
@@ -1286,7 +1257,7 @@ fun RecordingsSheet(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "暂无直播录像 · 在直播间右上角点击「● 录像」即可边看边录",
+                        text = "暂无录像，在直播间点「录像」开始录制",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1651,7 +1622,7 @@ fun HistorySheet(
 /**
  * GitHub Release 内置在线升级 Bottom Sheet:
  * - Current version (`BuildConfig.VERSION_NAME`)
- * - "检查 GitHub Release 更新" button
+ * - "检查更新" button
  * - Optional GitHub Token configuration for private repository releases
  * - Formatted Release Notes changelog
  * - LinearProgressIndicator download progress + "安装更新" CTA
@@ -1696,14 +1667,14 @@ fun UpdateSheet(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "GitHub Release 在线升级",
+                        text = "版本更新",
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "当前版本 v${BuildConfig.VERSION_NAME} · 仓库 ${preferences.githubOwner}/${preferences.githubRepo}",
+                        text = "当前版本 v${BuildConfig.VERSION_NAME} · GitHub ${preferences.githubOwner}/${preferences.githubRepo}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1722,8 +1693,7 @@ fun UpdateSheet(
             }
 
             SettingsSwitchRow(
-                title = "启动时自动检查新版本",
-                subtitle = "通过 GitHub Releases API 检测最新稳定版 APK",
+                title = "启动时自动检查更新",
                 checked = preferences.autoCheckUpdate,
                 onCheckedChange = { enabled ->
                     bridge.updatePreferences { it.copy(autoCheckUpdate = enabled) }
@@ -1742,12 +1712,12 @@ fun UpdateSheet(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = "GitHub 访问令牌 (私有仓库可选)",
+                            text = "GitHub 访问令牌",
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "若仓库设为公开 (Public) 无需填写；若为私有仓库 (Private)，可配置只读 Contents Fine-grained Token 以拉取 Release 与 APK。",
+                            text = "公开仓库无需填写。私有仓库可使用仅授予该仓库 Contents 只读权限的细粒度令牌。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -1794,7 +1764,7 @@ fun UpdateSheet(
                     ) {
                         Icon(Icons.Filled.SystemUpdate, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
-                        Text("检查 GitHub Release 更新")
+                        Text("检查更新")
                     }
                 }
 
@@ -1808,7 +1778,7 @@ fun UpdateSheet(
                     ) {
                         LoadingIndicator(modifier = Modifier.size(28.dp))
                         Spacer(Modifier.width(12.dp))
-                        Text("正在向 GitHub Releases 查询最新版本...")
+                        Text("正在检查更新…")
                     }
                 }
 
@@ -1830,7 +1800,7 @@ fun UpdateSheet(
                                 tint = Color(0xFF2EE59D)
                             )
                             Text(
-                                text = "当前 v${st.currentVersion} 已是最新版本！",
+                                text = "v${st.currentVersion} 已是最新版本",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold
                             )
@@ -1932,7 +1902,7 @@ fun UpdateSheet(
                         shape = RoundedCornerShape(16.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("重新检查 GitHub Release 更新")
+                        Text("重新检查")
                     }
                 }
             }
