@@ -641,7 +641,8 @@ fun SearchAndDirectJumpScreen(
                         modifier = Modifier
                             .fillMaxSize()
                             .weight(1f)
-                            .padding(32.dp),
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 24.dp, vertical = 12.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Column(
