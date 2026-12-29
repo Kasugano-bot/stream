@@ -12,7 +12,7 @@
   <img alt="Kotlin 2.5" src="https://img.shields.io/badge/Kotlin-2.5.0-7F52FF?logo=kotlin&logoColor=white" />
   <img alt="Compose M3 Expressive" src="https://img.shields.io/badge/Material_3_Expressive-1.5.0-0061A4?logo=jetpackcompose&logoColor=white" />
   <img alt="Media3 1.11.1" src="https://img.shields.io/badge/Media3-1.11.1-FF6F00" />
-  <img alt="手机约 10 MiB，电视约 2.8 MiB" src="https://img.shields.io/badge/APK-Phone_~10_MiB_·_TV_~2.8_MiB-00BFA5" />
+  <img alt="手机约 10 MiB，电视约 2.7 MiB" src="https://img.shields.io/badge/APK-Phone_~10_MiB_·_TV_~2.7_MiB-00BFA5" />
   <img alt="16KB Page Size" src="https://img.shields.io/badge/Page_Size-16_KB_Compliant-6200EA" />
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-blue.svg" /></a>
 </p>

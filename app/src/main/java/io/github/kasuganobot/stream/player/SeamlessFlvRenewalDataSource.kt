@@ -277,6 +277,7 @@ class SeamlessFlvRenewalDataSource internal constructor(
 
     private fun createSplicer(): FlvTagSplicer = FlvTagSplicer(
         enableAvSync = enableAvSync,
+        compactPlaybackGaps = true,
         telemetryCounters = flvTelemetryCounters,
         onHeaderEmitted = onFlvHeaderEmitted?.let { cb ->
             { headerBytes ->
