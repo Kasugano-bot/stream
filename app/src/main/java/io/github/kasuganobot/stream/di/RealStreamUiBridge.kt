@@ -293,7 +293,7 @@ class RealStreamUiBridge(
         initialRoomActive = false,
         onCloseRoom = { dismissLiveRoomFromSystem("media_notification_close") },
         roomSession = { activeRoomSessionToken },
-        deferBackgroundPlayback = { wants, network -> playbackIntent.pauseForBackground(wants, network) },
+        reconcileBackgroundPlayback = ::reconcileBackgroundPlayback,
         scope = appScope
     )
 
@@ -943,6 +943,30 @@ class RealStreamUiBridge(
         if (!keep) closeLiveRoom()
     }
 
+    /** Also run after a delayed foreground-service rejection, when Home has already returned. */
+    private fun reconcileBackgroundPlayback() {
+        if (playerController.isHostInForeground.value) return
+        // Foreground network failure or a rejected FGS start can leave the preference
+        // enabled without a service. Defer recovery until the activity is visible again.
+        if (!playbackIntent.mayPlayInBackground(
+                preferences.value.backgroundPlay, playbackServiceController.ownsBackgroundPlayback()
+            )
+        ) {
+            playbackIntent.pauseForBackground(
+                wantsPlayback = playerController.wantsActivePlayback.value,
+                awaitingNetwork = playerController.isAwaitingNetworkRestore.value
+            )
+            playerController.pause()
+        }
+        if (!playerController.wantsActivePlayback.value &&
+            !playerController.isAudioFocusInterrupted.value &&
+            !streamRecorder.isRecording &&
+            !playbackServiceController.ownsBackgroundPlayback()
+        ) {
+            playerController.suspendPausedPlayer("app_backgrounded_paused")
+        }
+    }
+
     override fun onAppBackgrounded(inPiP: Boolean) {
         playerController.setHostForegroundState(inForegroundOrPiP = inPiP)
         if (!inPiP) {
@@ -952,25 +976,7 @@ class RealStreamUiBridge(
             _isDanmakuActivelyAnimating.value = false
             (appContext as? PureStreamApp)?.trimImageMemoryCache(0L)
             feedCacheCoordinator.clearAll(cancelInFlight = true)
-            // Foreground network failure or a rejected FGS start can leave the preference
-            // enabled without a service. Defer recovery until the activity is visible again.
-            if (!playbackIntent.mayPlayInBackground(
-                    preferences.value.backgroundPlay, playbackServiceController.ownsBackgroundPlayback()
-                )
-            ) {
-                playbackIntent.pauseForBackground(
-                    wantsPlayback = playerController.wantsActivePlayback.value,
-                    awaitingNetwork = playerController.isAwaitingNetworkRestore.value
-                )
-                playerController.pause()
-            }
-            if (!playerController.wantsActivePlayback.value &&
-                !playerController.isAudioFocusInterrupted.value &&
-                !streamRecorder.isRecording &&
-                !playbackServiceController.ownsBackgroundPlayback()
-            ) {
-                playerController.suspendPausedPlayer("app_backgrounded_paused")
-            }
+            reconcileBackgroundPlayback()
             if (_liveRoomState.value.room != null && (activeDanmakuClient != null || danmakuSessionJob != null)) {
                 danmakuSuspendedForBackground = true
                 AppLog.i("Danmaku", "App backgrounded (non-PiP): suspending danmaku session")
