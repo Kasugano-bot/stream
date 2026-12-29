@@ -2474,6 +2474,11 @@ class StreamPlayerController internal constructor(
 
     private data class FlvBackup(val stream: PlayableStream, val ordered: List<StreamCandidateUrl>, val index: Int)
 
+    // FLV data sources try the selected index and subsequent candidates. Moving a newly
+    // resolved URL to the front keeps usable backups even if it arrived last.
+    private fun preferFlv(ordered: List<StreamCandidateUrl>, next: StreamCandidateUrl): List<StreamCandidateUrl> =
+        if (ordered.firstOrNull() === next) ordered else listOf(next) + ordered.filterNot { it === next }
+
     private fun freshFlvBackup(fresh: PlayableStream): FlvBackup? {
         val stream = _currentStream.value ?: return null
         if (!isSameLiveRoom(stream, fresh) || fresh.currentQuality.id != stream.currentQuality.id) return null
@@ -2486,8 +2491,7 @@ class StreamPlayerController internal constructor(
                 candidate.url.toHttpUrlOrNull()?.host.orEmpty() !in deferred &&
                 flvDeadline(fresh, candidate.url) > needValidUntil
         } ?: return null
-        // Keep every fallback, even when the replacement is the final FLV in the resolver's list.
-        return FlvBackup(fresh, listOf(next) + ordered.filterNot { it === next }, 0)
+        return FlvBackup(fresh, preferFlv(ordered, next), 0)
     }
 
     private suspend fun resolveForStall(renewer: suspend () -> StreamRenewResult): StreamRenewResult =
@@ -3338,16 +3342,16 @@ class StreamPlayerController internal constructor(
                             // Some resolvers update the primary but echo an old backup. Prefer the
                             // new URL at the ordinary deadline too, retaining every usable fallback.
                             val chosen = ordered.getOrNull(next)
-                            val fresh = if (chosen != null && !isHlsCandidate(chosen) && !recentFlvList(clockMs()) &&
-                                activeCandidates.any { it.url == chosen.url }
-                            ) {
-                                ordered.indexOfFirst { candidate ->
+                            val fresh = when {
+                                chosen == null || isHlsCandidate(chosen) || recentFlvList(clockMs()) -> null
+                                activeCandidates.none { it.url == chosen.url } -> chosen
+                                else -> ordered.firstOrNull { candidate ->
                                     !isHlsCandidate(candidate) && candidate.line.videoCodec == chosen.line.videoCodec &&
                                         activeCandidates.none { it.url == candidate.url }
                                 }
-                            } else -1
-                            activeCandidates = ordered
-                            activeCandidateIndex = if (fresh >= 0) fresh else next
+                            }
+                            activeCandidates = if (fresh != null) preferFlv(ordered, fresh) else ordered
+                            activeCandidateIndex = if (fresh != null) 0 else next
                             stallRefresh = null
                             prepareCurrentCandidate(targetStream)
                         }

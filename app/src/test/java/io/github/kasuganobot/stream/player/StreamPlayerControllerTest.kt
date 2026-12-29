@@ -6023,6 +6023,7 @@ class StreamPlayerControllerTest {
     fun longRunningFlvRefreshesAfterRepeatedShortStallsAndUsesOnlyNewCompatibleAddresses() {
         checkLongFlvBurst(BurstResult.NEW)
         checkLongFlvBurst(BurstResult.REUSED)
+        checkLongFlvBurst(BurstResult.REORDERED)
         checkLongFlvBurst(BurstResult.EXPIRED)
         checkLongFlvBurst(BurstResult.OTHER_CODEC)
         checkLongFlvBurst(BurstResult.HLS)
@@ -6036,14 +6037,18 @@ class StreamPlayerControllerTest {
         checkLongFlvBurst(BurstResult.RECORDING)
     }
 
-    private enum class BurstResult { NEW, REUSED, EXPIRED, OTHER_CODEC, HLS, RECOVERED, BACKGROUND, SPLICING, RECORDING }
+    private enum class BurstResult {
+        NEW, REUSED, REORDERED, EXPIRED, OTHER_CODEC, HLS, RECOVERED, BACKGROUND, SPLICING, RECORDING
+    }
 
     private fun checkLongFlvBurst(outcome: BurstResult) = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
         val prepared = mutableListOf<StreamCandidateUrl>()
+        val calls = mutableListOf<Request>()
         val controller = StreamPlayerController(
-            ContextWrapper(null), dummyCallFactory, dispatcher, dispatcher,
+            ContextWrapper(null), if (outcome == BurstResult.REORDERED) rejectFirstRequest(calls) else dummyCallFactory,
+            dispatcher, dispatcher,
             exoPlayerFactory = { player.proxy },
             mediaSourceBuilder = { _, candidate -> prepared += candidate; fakeMediaSource() },
             clockMs = { testScheduler.currentTime }
@@ -6102,7 +6107,14 @@ class StreamPlayerControllerTest {
                 BurstResult.RECOVERED -> ready()
                 else -> Unit
             }
-            pending.complete(stream.copy(url = "https://one.example/live.flv?fresh", candidateUrls = listOf(fresh)))
+            val renewedUrl = "https://one.example/live.flv?fresh"
+            val resolved = if (outcome == BurstResult.REORDERED) {
+                stream.copy(
+                    currentLine = backup.line, url = backup.url,
+                    candidateUrls = listOf(StreamCandidateUrl(initial.currentLine, renewedUrl, StreamFormat.FLV))
+                )
+            } else stream.copy(url = renewedUrl, candidateUrls = listOf(fresh))
+            pending.complete(resolved)
             runCurrent()
             if (outcome == BurstResult.NEW) {
                 assertEquals(2, prepared.size)
@@ -6118,7 +6130,7 @@ class StreamPlayerControllerTest {
                     assertEquals(1, lookups)
                     assertEquals(1, prepared.size)
                 }
-                if (outcome == BurstResult.REUSED || outcome == BurstResult.EXPIRED) {
+                if (outcome in listOf(BurstResult.REUSED, BurstResult.REORDERED, BurstResult.EXPIRED)) {
                     advanceTimeBy(3_299)
                     runCurrent()
                     assertEquals(1, prepared.size)
@@ -6126,7 +6138,13 @@ class StreamPlayerControllerTest {
                     runCurrent()
                     assertEquals(2, prepared.size)
                     assertEquals(1, lookups)
-                    assertEquals("https://one.example/live.flv?fresh", prepared.last().url)
+                    assertEquals(renewedUrl, prepared.last().url)
+                    if (outcome == BurstResult.REORDERED) {
+                        openControllerSource(controller.buildFlvDataSourceFactory(
+                            resolved, prepared.last(), controller.currentPlaybackGeneration, controller.currentMediaSourceGeneration
+                        ))
+                        assertEquals(listOf(renewedUrl, backup.url), calls.map { it.url.toString() })
+                    }
                 }
             }
         } finally {
@@ -6148,13 +6166,7 @@ class StreamPlayerControllerTest {
             lines = base.lines + b.line, candidateUrls = listOf(a, b), headers = mapOf("X-Common" to "common")
         )
         val calls = mutableListOf<Request>()
-        val client = OkHttpClient.Builder().addInterceptor { chain ->
-            val request = chain.request()
-            calls += request
-            Response.Builder().protocol(Protocol.HTTP_1_1).request(request)
-                .code(if (request.url.host == "a.example") 503 else 200)
-                .message("test").body(ByteArray(0).toResponseBody()).build()
-        }.build()
+        val client = rejectFirstRequest(calls)
         lateinit var factory: SeamlessFlvRenewalDataSource.Factory
         lateinit var controller: StreamPlayerController
         controller = StreamPlayerController(
@@ -6170,16 +6182,7 @@ class StreamPlayerControllerTest {
         )
         try {
             controller.playStream(stream)
-            val unsafe = Unsafe::class.java.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null) as Unsafe
-            val spec = unsafe.allocateInstance(DataSpec::class.java) as DataSpec
-            val field = DataSpec::class.java.getDeclaredField("httpRequestHeaders")
-            unsafe.putObject(spec, unsafe.objectFieldOffset(field), mapOf("X-Spec" to "shared"))
-            val source = factory.createDataSource()
-            try {
-                source.open(spec)
-            } finally {
-                source.close()
-            }
+            openControllerSource(factory)
             runCurrent()
             assertEquals(listOf(a.url, b.url), calls.map { it.url.toString() })
             assertEquals("a", calls.first().header("X-A"))
@@ -6192,6 +6195,28 @@ class StreamPlayerControllerTest {
             assertEquals(expiry + 300L, recording.expiresAtEpochSec)
         } finally {
             controller.release()
+        }
+    }
+
+    private fun rejectFirstRequest(calls: MutableList<Request>) =
+        OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            calls += request
+            Response.Builder().protocol(Protocol.HTTP_1_1).request(request)
+                .code(if (calls.size == 1) 503 else 200)
+                .message("test").body(ByteArray(0).toResponseBody()).build()
+        }.build()
+
+    private fun openControllerSource(factory: SeamlessFlvRenewalDataSource.Factory) {
+        val unsafe = Unsafe::class.java.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null) as Unsafe
+        val spec = unsafe.allocateInstance(DataSpec::class.java) as DataSpec
+        val field = DataSpec::class.java.getDeclaredField("httpRequestHeaders")
+        unsafe.putObject(spec, unsafe.objectFieldOffset(field), mapOf("X-Spec" to "shared"))
+        val source = factory.createDataSource()
+        try {
+            source.open(spec)
+        } finally {
+            source.close()
         }
     }
 }
