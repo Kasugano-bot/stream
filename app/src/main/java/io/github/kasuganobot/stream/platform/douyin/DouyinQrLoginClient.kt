@@ -12,6 +12,7 @@ import io.github.kasuganobot.stream.core.platform.PlatformSessionCheckResult
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
 import io.github.kasuganobot.stream.core.text.LiveTextUtils
+import io.github.kasuganobot.stream.core.text.standardBase64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -36,7 +37,6 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
-import java.util.Base64
 import java.util.Locale
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
@@ -138,7 +138,7 @@ class DouyinQrLoginClient(
             put("bd-ticket-guard-ree-public-key", rawPubB64)
             put("bd-ticket-guard-web-version", 2)
         }.toString()
-        val guardClientB64 = Base64.getEncoder().encodeToString(guardClientJson.toByteArray(Charsets.UTF_8))
+        val guardClientB64 = standardBase64.encode(guardClientJson.toByteArray(Charsets.UTF_8))
         val guardClientCookieVal = encodeTicketGuardCookieValue(guardClientB64)
 
         val seedCookies = LinkedHashMap<String, String>()
@@ -732,7 +732,7 @@ class DouyinQrLoginClient(
             raw65[0] = 0x04
             copyBigIntegerUnsigned32(point.affineX, raw65, 1)
             copyBigIntegerUnsigned32(point.affineY, raw65, 33)
-            return Base64.getEncoder().encodeToString(raw65)
+            return standardBase64.encode(raw65)
         }
 
         internal fun copyBigIntegerUnsigned32(value: BigInteger, dest: ByteArray, destOffset: Int) {
@@ -757,7 +757,7 @@ class DouyinQrLoginClient(
                 .replace("\n", "")
                 .trim()
             if (cleaned.isEmpty()) return null
-            val bytes = runCatching { Base64.getDecoder().decode(cleaned) }.getOrNull() ?: return null
+            val bytes = runCatching { standardBase64.decode(cleaned) }.getOrNull() ?: return null
             if (!hasPngSignature(bytes)) return null
             return "$DATA_URI_PNG_PREFIX$cleaned"
         }

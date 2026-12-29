@@ -37,6 +37,11 @@ internal class DouyuSessionMaintainer(
     private val executeRawText: suspend (Request) -> String
 ) {
 
+    private fun MutableMap<String, String>.ensureDeviceIds(did: String) {
+        if ("dy_did" !in this) this["dy_did"] = did
+        if ("acf_did" !in this) this["acf_did"] = did
+    }
+
     internal sealed interface SafeAuthOutcome {
         data class Renewed(val updatedCookies: LinkedHashMap<String, String>) : SafeAuthOutcome
         data object Rejected : SafeAuthOutcome
@@ -163,8 +168,7 @@ internal class DouyuSessionMaintainer(
             honorDeletions = true,
             protectedKeys = SAFE_AUTH_PROTECTED_KEYS
         )
-        merged.putIfAbsent("dy_did", sessionDid)
-        merged.putIfAbsent("acf_did", sessionDid)
+        merged.ensureDeviceIds(sessionDid)
 
         val normalizedBase = when {
             rawCallbackUrl.startsWith("//") -> "https:$rawCallbackUrl"
@@ -213,8 +217,7 @@ internal class DouyuSessionMaintainer(
             honorDeletions = true,
             protectedKeys = SAFE_AUTH_PROTECTED_KEYS
         )
-        merged.putIfAbsent("dy_did", sessionDid)
-        merged.putIfAbsent("acf_did", sessionDid)
+        merged.ensureDeviceIds(sessionDid)
 
         val callbackDataNick = callbackJson.objectField("data")?.let { d ->
             d.stringField("nickname")
@@ -274,8 +277,7 @@ internal class DouyuSessionMaintainer(
         val resolvedDid = cookieMap["dy_did"]?.takeIf(String::isNotBlank)
             ?: cookieMap["acf_did"]?.takeIf(String::isNotBlank)
             ?: deviceDid
-        cookieMap.putIfAbsent("dy_did", resolvedDid)
-        cookieMap.putIfAbsent("acf_did", resolvedDid)
+        cookieMap.ensureDeviceIds(resolvedDid)
 
         val nowMs = clockMs()
         val nowSec = nowMs / 1000L
@@ -445,8 +447,7 @@ internal class DouyuSessionMaintainer(
         wasRenewed: Boolean
     ): PlatformSessionCheckResult.Valid {
         val mapWithDid = LinkedHashMap(workingMap)
-        mapWithDid.putIfAbsent("dy_did", resolvedDid)
-        mapWithDid.putIfAbsent("acf_did", resolvedDid)
+        mapWithDid.ensureDeviceIds(resolvedDid)
         val encoded = PlatformCookieUtils.encodeCookieHeader(mapWithDid)
         val nick = DouyuCookieSanitizer.extractUserSummary(encoded)
         val uid = DouyuCookieSanitizer.extractUid(encoded)
@@ -474,8 +475,7 @@ internal class DouyuSessionMaintainer(
         nowMs: Long
     ): SafeAuthOutcome {
         val reqMap = LinkedHashMap(sourceCookies)
-        reqMap.putIfAbsent("dy_did", resolvedDid)
-        reqMap.putIfAbsent("acf_did", resolvedDid)
+        reqMap.ensureDeviceIds(resolvedDid)
         val fullCookieHeader = PlatformCookieUtils.encodeCookieHeader(reqMap)
 
         val primaryUrl = SAFE_AUTH_PRIMARY_URL.toHttpUrl().newBuilder()
@@ -512,8 +512,7 @@ internal class DouyuSessionMaintainer(
             honorDeletions = true,
             protectedKeys = SAFE_AUTH_PROTECTED_KEYS
         )
-        updatedMap.putIfAbsent("dy_did", resolvedDid)
-        updatedMap.putIfAbsent("acf_did", resolvedDid)
+        updatedMap.ensureDeviceIds(resolvedDid)
 
         val newAcfAuth = updatedMap["acf_auth"]?.trim().orEmpty()
         val newAcfJwt = updatedMap["acf_jwt_token"]?.trim().orEmpty()
@@ -587,8 +586,7 @@ internal class DouyuSessionMaintainer(
         resolvedDid: String
     ): SpecialHeadListOutcome = withContext(Dispatchers.IO) {
         val reqCookies = LinkedHashMap(cookieMap)
-        reqCookies.putIfAbsent("dy_did", resolvedDid)
-        reqCookies.putIfAbsent("acf_did", resolvedDid)
+        reqCookies.ensureDeviceIds(resolvedDid)
 
         val request = Request.Builder()
             .url(SPECIAL_HEAD_LIST_URL)

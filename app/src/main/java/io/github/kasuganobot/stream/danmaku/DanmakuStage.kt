@@ -1,5 +1,6 @@
 package io.github.kasuganobot.stream.danmaku
 
+import android.app.ActivityManager
 import android.content.ComponentCallbacks2
 import android.content.res.Configuration
 import androidx.compose.foundation.Canvas
@@ -29,6 +30,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import io.github.kasuganobot.stream.BuildConfig
+import io.github.kasuganobot.stream.PureStreamApp
 import io.github.kasuganobot.stream.core.model.DanmakuConfig
 import io.github.kasuganobot.stream.core.model.DanmakuMessage
 import kotlinx.coroutines.CancellationException
@@ -44,7 +47,7 @@ import kotlinx.coroutines.withTimeoutOrNull
  *
  * Performance & Battery Architecture:
  * - Pre-bakes each unique `(text, fillColorRgb)` sprite once at opaque `alpha = 255` inside a
- *   4 MB byte-bounded LRU [DanmakuSpriteCache], reducing the 120fps draw phase to a single
+ *   byte-bounded LRU [DanmakuSpriteCache], reducing the 120fps draw phase to a single
  *   GPU texture quad blit (`drawImage`) per active bullet with zero per-frame text shaping.
  * - Suppresses 120Hz VSYNC wakeups whenever only stationary `TOP`/`BOTTOM` bullets are visible
  *   by sleeping until expiry or new input. Parks when idle, paused, or disabled.
@@ -67,7 +70,13 @@ fun DanmakuStage(
     val latestIsPaused by rememberUpdatedState(isPaused)
     val latestOnActiveStateChanged by rememberUpdatedState(onActiveStateChanged)
 
-    val spriteCache = remember { DanmakuSpriteCache() }
+    val budget = remember {
+        val am = if (BuildConfig.IS_TV) context.getSystemService(ActivityManager::class.java) else null
+        val lowRam = BuildConfig.IS_TV && (context.applicationContext as? PureStreamApp)?.lowMemoryTv == true
+        danmakuBudget(BuildConfig.IS_TV, lowRam, am?.memoryClass ?: 0)
+    }
+    val displayConfig = remember(config, budget) { budget.limit(config) }
+    val spriteCache = remember { DanmakuSpriteCache(maxCacheBytes = budget.cacheBytes) }
     val allocator = remember { DanmakuLaneAllocator<ImageBitmap>(spriteCache::measureWidth) }
     val wakeSignal = remember { Channel<Unit>(Channel.CONFLATED) }
     val activeStateEmitter = remember { ActiveStateEmitter() }
@@ -158,7 +167,7 @@ fun DanmakuStage(
                 viewportHeightPx = stageSize.height.toFloat(),
                 widthDp = widthDp,
                 fontSizePx = fontSizePx,
-                config = config,
+                config = displayConfig,
                 strokeWidthPx = strokeWidthPx,
                 remeasureActive = measureBullet
             )
@@ -221,7 +230,7 @@ fun DanmakuStage(
                     val visualChanged = allocator.stepFrame(
                         dtSec = dtSec,
                         nowMs = nowNanos / NANOS_PER_MILLI,
-                        maxSpawnsPerFrame = MAX_SPAWNS_PER_FRAME,
+                        maxSpawnsPerFrame = budget.maxSpawnsPerFrame,
                         measurer = measureBullet
                     )
                     lastStepChanged = visualChanged || (woken && allocator.queuedCount > 0)
@@ -246,7 +255,7 @@ fun DanmakuStage(
                         val visualChanged = allocator.stepFrame(
                             dtSec = dtSec,
                             nowMs = frameTimeNanos / NANOS_PER_MILLI,
-                            maxSpawnsPerFrame = MAX_SPAWNS_PER_FRAME,
+                            maxSpawnsPerFrame = budget.maxSpawnsPerFrame,
                             measurer = measureBullet
                         )
                         lastStepChanged = visualChanged
@@ -362,7 +371,19 @@ internal class ActiveStateEmitter {
     }
 }
 
-private const val MAX_SPAWNS_PER_FRAME: Int = 6
+// Active bullets can outlive their cache entries. Limit their count and the number
+// of new sprites per frame as well as the LRU, without changing stored preferences.
+internal enum class DanmakuBudget(val cacheBytes: Int, val maxSpawnsPerFrame: Int, val maxOnScreen: Int) {
+    STANDARD(DanmakuByteLruCache.MAX_CACHE_BYTES, 6, Int.MAX_VALUE),
+    LOW_MEMORY_TV(2 * 1024 * 1024, 2, 12);
+
+    fun limit(config: DanmakuConfig): DanmakuConfig =
+        if (config.maxOnScreen > maxOnScreen) config.copy(maxOnScreen = maxOnScreen) else config
+}
+
+internal fun danmakuBudget(isTv: Boolean, lowRam: Boolean, memoryClassMb: Int): DanmakuBudget =
+    if (isTv && (lowRam || memoryClassMb in 1..128)) DanmakuBudget.LOW_MEMORY_TV else DanmakuBudget.STANDARD
+
 private const val NANOS_PER_MILLI: Long = 1_000_000L
 private const val MAX_FRAME_DELTA_NANOS: Long = 100_000_000L
 private const val NANOS_PER_SECOND_FLOAT: Float = 1_000_000_000f

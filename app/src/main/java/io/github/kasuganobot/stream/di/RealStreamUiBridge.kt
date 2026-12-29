@@ -8,6 +8,7 @@ import android.content.IntentFilter
 import androidx.core.content.ContextCompat
 import android.net.Uri
 import android.graphics.Rect
+import android.os.Build
 import android.os.SystemClock
 import android.widget.Toast
 import androidx.compose.foundation.layout.Box
@@ -24,6 +25,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import io.github.kasuganobot.stream.BuildConfig
 import io.github.kasuganobot.stream.PureStreamApp
 import io.github.kasuganobot.stream.core.log.AppLog
+import io.github.kasuganobot.stream.core.media.rankedVideoQuality
 import io.github.kasuganobot.stream.core.model.AppPreferences
 import io.github.kasuganobot.stream.core.model.BackupPreview
 import io.github.kasuganobot.stream.core.model.DanmakuConfig
@@ -102,6 +104,7 @@ import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
@@ -117,6 +120,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
@@ -180,6 +185,36 @@ internal fun playbackRefreshPolicy(
     return if (cadence > 65f) DisplayRefreshPolicy.HIGH_120HZ else DisplayRefreshPolicy.ADAPTIVE_VIDEO_60HZ
 }
 
+// TV has no separate chat panel. Wait for confirmed room metadata and a video
+// source so a cached alias, failed lookup or stopped player never opens a socket.
+internal fun LiveRoomUiState.tvDanmakuRoom(enabled: Boolean, foreground: Boolean): LiveRoom? {
+    if (!enabled || !foreground || isInPictureInPicture || !canResumeRoom || isLoadingRoom ||
+        !wantsPlayback || isListening || errorMessage != null || resolveRetryAtMs != null
+    ) return null
+    val video = stream ?: return null
+    return room?.takeIf {
+        it.matchesRoomId(video.platform, video.roomId) || it.matchesRoomId(video.platform, video.realRoomId)
+    }
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
+internal fun tvDanmakuTargets(
+    states: Flow<LiveRoomUiState>, foreground: Flow<Boolean>, config: Flow<DanmakuConfig>
+): Flow<LiveRoom?> = config.map { it.enabled }.distinctUntilChanged().flatMapLatest { enabled ->
+    // Always deliver the explicit stop. A foreground callback may have opened a
+    // session before the corresponding non-null target reached this collector.
+    if (!enabled) flowOf(null)
+    else combine(states, foreground) { state, visible -> state.tvDanmakuRoom(enabled, visible) }
+        .distinctUntilChanged()
+}
+
+internal fun bilibiliQualityForRank(rank: Int): String? = when {
+    rank <= 0 -> null
+    rank == 1 -> BilibiliExtractor.QN_BLURAY.toString()
+    rank == 2 -> BilibiliExtractor.QN_ULTRA.toString()
+    else -> BilibiliExtractor.QN_SMOOTH.toString()
+}
+
 class RealStreamUiBridge(
     context: Context
 ) : StreamUiBridge {
@@ -207,7 +242,7 @@ class RealStreamUiBridge(
     val prefsRepo = AppPreferencesRepository(appContext)
     val libraryRepo = UserLibraryRepository(appContext)
     val backupManager = BackupManager(prefsRepo, libraryRepo)
-    val updater = GithubReleaseUpdater(appContext, NetworkClientFactory.apiClient)
+    val updater by lazy { GithubReleaseUpdater(appContext, NetworkClientFactory.apiClient) }
 
     val bilibiliExtractor = BilibiliExtractor(prefsRepo, NetworkClientFactory.apiClient)
     val huyaExtractor = HuyaExtractor(prefsRepo, NetworkClientFactory.apiClient)
@@ -313,7 +348,8 @@ class RealStreamUiBridge(
         private set
     private val playbackIntent = RoomPlaybackIntent()
 
-    val playbackServiceController = LivePlaybackServiceController(
+    // The TV app pauses on Home and has no foreground service or notification controls.
+    private val playbackServiceController = if (BuildConfig.IS_TV) null else LivePlaybackServiceController(
         context = appContext,
         playerController = playerController,
         backgroundPlayFlow = prefsRepo.preferencesFlow.map { it.backgroundPlay }.distinctUntilChanged(),
@@ -326,9 +362,11 @@ class RealStreamUiBridge(
         scope = appScope
     )
 
+    private fun ownsBackgroundPlayback(): Boolean = playbackServiceController?.ownsBackgroundPlayback() == true
+
     private val _danmakuBus = MutableSharedFlow<DanmakuMessage>(
         replay = 0,
-        extraBufferCapacity = 256,
+        extraBufferCapacity = if (BuildConfig.IS_TV) 64 else 256,
         onBufferOverflow = BufferOverflow.DROP_OLDEST
     )
     override val incomingDanmakuFlow: Flow<DanmakuMessage> = _danmakuBus.asSharedFlow()
@@ -436,11 +474,6 @@ class RealStreamUiBridge(
         val danmakuConfig by danmakuConfigFlow.collectAsState(
             initial = remember { preferences.snapshotMapped { it.danmakuConfig } }
         )
-        val isDanmakuPaused by isDanmakuPausedFlow.collectAsState(
-            initial = remember { _liveRoomState.snapshotMapped { !it.isPlaying } }
-        )
-        val wantsPlayback by playerController.wantsActivePlayback.collectAsState()
-        val generation by chatGeneration.collectAsState()
         val isInPiP by isInPiPFlow.collectAsState(
             initial = remember { _liveRoomState.snapshotMapped { it.isInPictureInPicture } }
         )
@@ -448,8 +481,14 @@ class RealStreamUiBridge(
             LiveVideoSurface(
                 controller = playerController,
                 modifier = Modifier.fillMaxSize(),
-                allowZoom = !isInPiP
+                allowZoom = !BuildConfig.IS_TV && !isInPiP
             )
+            if (BuildConfig.IS_TV && !danmakuConfig.enabled) return@Box
+            val isDanmakuPaused by isDanmakuPausedFlow.collectAsState(
+                initial = remember { _liveRoomState.snapshotMapped { !it.isPlaying } }
+            )
+            val wantsPlayback by playerController.wantsActivePlayback.collectAsState()
+            val generation by chatGeneration.collectAsState()
             // Drop already flying sprites on a rule change without touching the video surface.
             val filters by danmakuFiltersFlow.collectAsState(
                 initial = remember { preferences.snapshotMapped { it.danmakuFilters } }
@@ -470,7 +509,19 @@ class RealStreamUiBridge(
     }
 
     init {
-        appScope.launch { chatHistory.observePanel() }
+        if (BuildConfig.IS_TV) {
+            appScope.launch {
+                tvDanmakuTargets(_liveRoomState, _isAppInForeground, danmakuConfigFlow).collect {
+                    // Read current values again in case a room switch or Home overtook
+                    // a queued settings update. Never retain the previous room in a job.
+                    val target = currentTvDanmakuRoom()
+                    if (target == null) stopDanmakuSession()
+                    else if (activeDanmakuClient == null) startDanmakuSession(target)
+                }
+            }
+        } else {
+            appScope.launch { chatHistory.observePanel() }
+        }
         // Reconcile any interrupted two-phase backup restore transaction on startup
         appScope.launch(Dispatchers.IO) {
             try {
@@ -680,7 +731,7 @@ class RealStreamUiBridge(
         }
 
         // Mirror GitHub Release updater state into UI contract
-        appScope.launch {
+        if (!BuildConfig.IS_TV) appScope.launch {
             updater.state.collect { st ->
                 _updateState.value = when (st) {
                     is UpdateDownloadState.Idle -> UiUpdateState.Idle
@@ -705,8 +756,8 @@ class RealStreamUiBridge(
             }
         }
 
-        // Periodic followed-rooms live status polling (gated by foreground & non-live-room state)
-        appScope.launch {
+        // TV only refreshes on demand. A timed reorder would move the focused card under the remote.
+        if (!BuildConfig.IS_TV) appScope.launch {
             libraryRepo.awaitLoaded()
             val intervalFlow = prefsRepo.preferencesFlow
                 .map { it.favoritesRefreshIntervalSec.coerceIn(15, 300) * 1000L }
@@ -748,7 +799,7 @@ class RealStreamUiBridge(
 
         // Optional silent startup GitHub update check when enabled (at-most-once + 60s (repo, token) dedup).
         // Defer checking autoCheckUpdate until triggerSilentStartupUpdateCheck() reconciles any pending backup restore.
-        appScope.launch {
+        if (!BuildConfig.IS_TV) appScope.launch {
             prefsRepo.awaitLoaded()
             if (!didRunStartupUpdateCheck.compareAndSet(false, true)) return@launch
             delay(2000L)
@@ -941,7 +992,9 @@ class RealStreamUiBridge(
         ) {
             danmakuSuspendedForBackground = false
             danmakuSuspendedForPiP = false
-            AppLog.i("Danmaku", "App foregrounded: restoring danmaku immediately for ${room.platform.id}#${room.realRoomId}")
+            if (!BuildConfig.IS_TV) {
+                AppLog.i("Danmaku", "App foregrounded: restoring danmaku immediately for ${room.platform.id}#${room.realRoomId}")
+            }
             startDanmakuSession(room, token = activeRoomSessionToken)
         }
 
@@ -966,7 +1019,7 @@ class RealStreamUiBridge(
     internal fun onHostDestroyed(changingConfiguration: Boolean, finishing: Boolean, inPiP: Boolean) {
         val keep = retainPlaybackOnDestroy(
             changingConfiguration, finishing, inPiP,
-            preferences.value.backgroundPlay && playbackServiceController.ownsBackgroundPlayback()
+            preferences.value.backgroundPlay && ownsBackgroundPlayback()
         )
         playerController.monitor?.hostDestroyed(changingConfiguration, finishing, inPiP, keep)
         if (!keep) closeLiveRoom()
@@ -978,7 +1031,7 @@ class RealStreamUiBridge(
         // Foreground network failure or a rejected FGS start can leave the preference
         // enabled without a service. Defer recovery until the activity is visible again.
         if (!playbackIntent.mayPlayInBackground(
-                preferences.value.backgroundPlay, playbackServiceController.ownsBackgroundPlayback()
+                preferences.value.backgroundPlay, ownsBackgroundPlayback()
             )
         ) {
             playbackIntent.pauseForBackground(
@@ -990,7 +1043,7 @@ class RealStreamUiBridge(
         if (!playerController.wantsActivePlayback.value &&
             !playerController.isAudioFocusInterrupted.value &&
             !streamRecorder.isRecording &&
-            !playbackServiceController.ownsBackgroundPlayback()
+            !ownsBackgroundPlayback()
         ) {
             playerController.suspendPausedPlayer("app_backgrounded_paused")
         }
@@ -1210,10 +1263,15 @@ class RealStreamUiBridge(
         }
     }
 
-    override suspend fun deleteRecording(item: RecordedVideoItem): Result<Unit> =
-        appScope.async(Dispatchers.IO) {
+    override suspend fun deleteRecording(item: RecordedVideoItem): Result<Unit> {
+        // File deletion relies on NOFOLLOW_LINKS and accurate file-absence probes.
+        if (BuildConfig.IS_TV || Build.VERSION.SDK_INT < 26) {
+            return Result.failure(UnsupportedOperationException("此版本不支持管理录像"))
+        }
+        return appScope.async(Dispatchers.IO) {
             libraryRepo.deleteRecording(appContext, item)
         }.await()
+    }
 
     override fun openLiveRoom(platform: Platform, roomId: String, initialRoom: LiveRoom?) {
         val cleanId = roomId.trim()
@@ -1226,7 +1284,7 @@ class RealStreamUiBridge(
         playbackIntent.request()
         AppLog.i("LiveRoom", "Opening live room: platform=${platform.id} roomId=$cleanId sessionToken=$token")
         // Proactively reclaim explore/category cover textures and cached feed pages on entering live playback
-        (appContext as? PureStreamApp)?.trimImageMemoryCache(1L * 1024L * 1024L)
+        (appContext as? PureStreamApp)?.trimImageMemoryCache(if (BuildConfig.IS_TV) 0L else 1024L * 1024L)
         feedCacheCoordinator.clearAll(cancelInFlight = true)
 
         // Stop any previous room playback, recording, and danmaku cleanly
@@ -1566,7 +1624,7 @@ class RealStreamUiBridge(
         fun canStart() = playbackIntent.canStart(
             hostVisible = playerController.isHostInForeground.value,
             backgroundPlay = preferences.value.backgroundPlay,
-            hasPlaybackService = playbackServiceController.ownsBackgroundPlayback(),
+            hasPlaybackService = ownsBackgroundPlayback(),
             retry = retry
         )
         _liveRoomState.update {
@@ -1590,13 +1648,9 @@ class RealStreamUiBridge(
             val preselectedQualityId: String? = if (applyRankPreference && rank > 0 && preferredQualityId == null) {
                 when (room.platform) {
                     Platform.HUYA -> withContext(Dispatchers.IO) {
-                        huyaExtractor.resolveQualityIdForRank(targetId, rank)
+                        huyaExtractor.resolveQualityIdForRank(targetId, rank, isTv = BuildConfig.IS_TV)
                     }
-                    Platform.BILIBILI -> when (rank) {
-                        1 -> BilibiliExtractor.QN_BLURAY.toString()
-                        2 -> BilibiliExtractor.QN_ULTRA.toString()
-                        else -> BilibiliExtractor.QN_SMOOTH.toString()
-                    }
+                    Platform.BILIBILI -> bilibiliQualityForRank(rank)
                     Platform.DOUYU, Platform.DOUYIN, Platform.KUAISHOU, Platform.TWITCH, Platform.KICK -> null
                 }
             } else {
@@ -1619,11 +1673,8 @@ class RealStreamUiBridge(
             if (applyRankPreference && rank > 0 && preselectedQualityId == null) {
                 val initial = streamResult.getOrNull()
                 if (initial != null && initial.qualities.size > 1) {
-                    val videoQualities = initial.qualities
-                        .filterNot { it.isAudioOnly }
-                        .ifEmpty { initial.qualities }
-                    val chosenQuality = videoQualities[rank.coerceAtMost(videoQualities.lastIndex)]
-                    if (chosenQuality.id != initial.currentQuality.id) {
+                    val chosenQuality = rankedVideoQuality(initial.qualities, rank, BuildConfig.IS_TV)
+                    if (chosenQuality != null && chosenQuality.id != initial.currentQuality.id) {
                         val rankedResult = withContext(Dispatchers.IO) {
                             extractor.resolvePlayableStream(
                                 roomId = targetId,
@@ -1747,29 +1798,41 @@ class RealStreamUiBridge(
         }
     }
 
-    private fun startDanmakuSession(room: LiveRoom, token: Long = activeRoomSessionToken) {
+    private fun currentTvDanmakuRoom(): LiveRoom? = _liveRoomState.value.tvDanmakuRoom(
+        preferences.value.danmakuConfig.enabled, _isAppInForeground.value
+    )
+
+    private fun startDanmakuSession(
+        room: LiveRoom,
+        token: Long = activeRoomSessionToken,
+        refreshCredentials: Boolean = false
+    ) {
         if (token != activeRoomSessionToken || !_liveRoomState.value.canResumeRoom) return
+        if (BuildConfig.IS_TV) {
+            if (currentTvDanmakuRoom() != room) return
+            if (!refreshCredentials && activeDanmakuClient != null) return
+        }
         stopDanmakuSession()
         val client = registry.get(room.platform).createDanmakuClient(room)
         activeDanmakuClient = client
 
         danmakuSessionJob = appScope.launch {
             var filter = DanmakuFilter(preferences.value.danmakuFilters, room.platform)
-            chatHistory.removeBlocked(filter::blocks)
+            if (!BuildConfig.IS_TV) chatHistory.removeBlocked(filter::blocks)
             // Both collectors run on the same main dispatcher. Re-filter retained chat
             // even when the room is quiet, without reconnecting or polling.
             launch {
                 danmakuFiltersFlow.collect { rules ->
                     if (token != activeRoomSessionToken || activeDanmakuClient !== client) return@collect
                     filter = DanmakuFilter(rules, room.platform)
-                    chatHistory.removeBlocked(filter::blocks)
+                    if (!BuildConfig.IS_TV) chatHistory.removeBlocked(filter::blocks)
                 }
             }
-            val chatFlushSignal = Channel<Unit>(Channel.CONFLATED)
+            val chatFlushSignal = if (BuildConfig.IS_TV) null else Channel<Unit>(Channel.CONFLATED)
             var lastPopularityUpdateAtMs = 0L
 
             // Coalesce chat list snapshots: 0ms flush after idle, 110ms window during bursts (<= 9 Hz UI updates, 0% CPU when quiet)
-            launch {
+            if (chatFlushSignal != null) launch {
                 var lastFlushAtMs = 0L
                 for (signal in chatFlushSignal) {
                     if (token != activeRoomSessionToken || activeDanmakuClient !== client) break
@@ -1821,7 +1884,7 @@ class RealStreamUiBridge(
                             }
 
                             // Decoupled 200-capacity ring buffer + conflated wakeup for chat UI panel
-                            if (chatHistory.append(chatSequence.append(event.message))) {
+                            if (chatFlushSignal != null && chatHistory.append(chatSequence.append(event.message))) {
                                 chatFlushSignal.trySend(Unit)
                             }
                         }
@@ -1854,6 +1917,10 @@ class RealStreamUiBridge(
             _liveRoomState.update { it.copy(danmakuConnected = false) }
         }
         if (oldClient != null) {
+            if (BuildConfig.IS_TV) {
+                _isDanmakuActivelyAnimating.value = false
+                chatGeneration.value++
+            }
             appScope.launch(Dispatchers.IO) {
                 try {
                     oldClient.disconnect()
@@ -2080,7 +2147,7 @@ class RealStreamUiBridge(
             } else if (_isAppInForeground.value) {
                 danmakuSuspendedForPiP = false
                 danmakuSuspendedForBackground = false
-                startDanmakuSession(currentRoom, token = token)
+                startDanmakuSession(currentRoom, token = token, refreshCredentials = true)
             } else {
                 danmakuSuspendedForBackground = true
             }
@@ -2128,7 +2195,7 @@ class RealStreamUiBridge(
         val updatedStream = currentStream?.takeIf { it.platform == currentRoom.platform }?.cachedLineForPlayback(line)
         if (updatedStream != null &&
             (playerController.isHostInForeground.value ||
-                (preferences.value.backgroundPlay && playbackServiceController.ownsBackgroundPlayback()))
+                (preferences.value.backgroundPlay && ownsBackgroundPlayback()))
         ) {
             streamResolveJob?.cancel()
             streamResolveJob = null
@@ -2466,6 +2533,7 @@ class RealStreamUiBridge(
     }
 
     override fun downloadUpdate(info: ReleaseUpdateInfo, githubToken: String) {
+        if (BuildConfig.IS_TV || Build.VERSION.SDK_INT < 26) return
         appScope.launch {
             val prefs = preferences.value
             val token = githubToken.ifBlank { prefs.githubToken }
@@ -2474,6 +2542,7 @@ class RealStreamUiBridge(
     }
 
     override fun installUpdate(apkFilePath: String) {
+        if (BuildConfig.IS_TV || Build.VERSION.SDK_INT < 26) return
         updater.launchInstaller(File(apkFilePath)) { intent ->
             onLaunchIntent?.invoke(intent) ?: appContext.startActivity(intent)
         }

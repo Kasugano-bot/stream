@@ -52,14 +52,18 @@ internal class DeviceSampler(private val context: Context) {
             keyguard = read { context.service<KeyguardManager>()?.isKeyguardLocked },
             saver = read { pm?.isPowerSaveMode },
             idle = read { pm?.isDeviceIdleMode },
-            restricted = read { context.service<ActivityManager>()?.isBackgroundRestricted },
+            restricted = if (Build.VERSION.SDK_INT >= 28) {
+                read { context.service<ActivityManager>()?.isBackgroundRestricted }
+            } else null,
             exempt = read { pm?.isIgnoringBatteryOptimizations(context.packageName) },
             // Distinct from power saver and Doze. Enabled does not imply enforcement right now.
             lowPowerStandby = lowPowerStandby,
             standbyExempt = if (Build.VERSION.SDK_INT >= 34 && lowPowerStandby == true) {
                 read { pm?.isExemptFromLowPowerStandby }
             } else null,
-            standbyBucket = read { context.service<UsageStatsManager>()?.appStandbyBucket }?.takeIf { it in 0..100 },
+            standbyBucket = if (Build.VERSION.SDK_INT >= 28) {
+                read { context.service<UsageStatsManager>()?.appStandbyBucket }?.takeIf { it in 0..100 }
+            } else null,
             network = read { networkLabel(context.service<ConnectivityManager>()) } ?: "unknown",
             brightness = if (interactive == true) read { brightness(windowBrightness) } ?: "-" else "-",
             refreshHz = if (interactive == true) read {

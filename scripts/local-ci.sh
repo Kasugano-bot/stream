@@ -7,9 +7,11 @@
 #
 # 用法：
 #   ./scripts/local-ci.sh                     # 默认执行完整本机 CI（单元测试 + Release 编译签名 + 产物校验）
-#   ./scripts/local-ci.sh ci [vX.Y.Z]         # 同上，可选指定版本号标签
-#   ./scripts/local-ci.sh test                # 仅运行本机全量单元测试（含实网协议验证）
-#   ./scripts/local-ci.sh build [vX.Y.Z]      # 仅本机编译签名 Release APK 并输出至 dist/
+#   ./scripts/local-ci.sh ci [vX.Y.Z] [--tv]  # 默认手机版，--tv 为电视与投影仪版
+#   ./scripts/local-ci.sh lint [--tv]         # 仅静态审查所选版本
+#   ./scripts/local-ci.sh test [--tv] [--tests PATTERN]  # 单元测试，可按类或方法筛选
+#   ./scripts/local-ci.sh build [vX.Y.Z] [--tv] # 编译签名所选版本的 Release APK 至 dist/
+#   ./scripts/local-ci.sh release vX.Y.Z-tv.N --tv  # 电视版专属预发布标签，独立于手机更新通道
 #   ./scripts/local-ci.sh release <vX.Y.Z> [--skip-tests] [--version-code N] [--notes-file FILE] [--publish --confirm-exclusive-writer] [--replace-assets]
 #                                             # 本机测试 + 本机编译签名 APK + 创建已核验私有草稿 Release (draft=true) + 自动清理已合并分支
 #                                             # （新 Release 默认停在已完成标签与资产核验的私有草稿，不自动公开，避免外部并发写入导致半成品公开或不可变 Release 无法修复；
@@ -64,7 +66,19 @@ export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
 export GRADLE_OPTS="${GRADLE_OPTS:--Xmx2048m -Dfile.encoding=UTF-8}"
 
 read_default_version_name() {
+  if [[ "$FLAVOR" == tv ]]; then
+    sed -n 's/^val tvVersionName *= *"\([^"]*\)".*/\1/p' "$PROJECT_ROOT/app/build.gradle.kts"
+    return
+  fi
   sed -n 's/.*versionName *= *.*?: *"\([^"]*\)".*/\1/p' "$PROJECT_ROOT/app/build.gradle.kts" | head -n 1
+}
+
+read_default_version_code() {
+  if [[ "$FLAVOR" == tv ]]; then
+    sed -n 's/^val tvVersionCode *= *\([0-9][0-9]*\) *$/\1/p' "$PROJECT_ROOT/app/build.gradle.kts"
+  else
+    sed -n 's/^[[:space:]]*versionCode *= *.*?: *\([0-9][0-9]*\) *$/\1/p' "$PROJECT_ROOT/app/build.gradle.kts"
+  fi
 }
 
 has_formal_release_keystore() {
@@ -139,7 +153,7 @@ verify_and_stage_apk() (
   local version_tag="$1"
   local stage_dir="${2:-}"
   local build_dir="${3:-$PROJECT_ROOT/app/build}"
-  local release_apk_dir="${build_dir}/outputs/apk/release"
+  local release_apk_dir="${build_dir}/outputs/apk/${FLAVOR}/release"
   if [[ ! -d "$release_apk_dir" ]]; then
     echo "错误：未在 ${release_apk_dir} 下找到编译产物目录" >&2
     exit 1
@@ -157,7 +171,7 @@ verify_and_stage_apk() (
     exit 1
   fi
 
-  local out_name="PureStream-${version_tag}-universal-release.apk"
+  local out_name="$OUT_APK_NAME"
   local destination="${stage_dir:-$PROJECT_ROOT/dist}"
   mkdir -p "$destination"
   # Validate a private copy before replacing a previously good dist package.
@@ -190,15 +204,55 @@ verify_and_stage_apk() (
     echo "错误：缺少 Android Build Tools ${tools_version} 的 aapt、apksigner 或 zipalign" >&2
     exit 1
   fi
-  local package_row
-  package_row="$("$tools_dir/aapt" dump badging "$out_apk" | sed -n '1p')"
-  if [[ "$package_row" != "package: name='io.github.kasuganobot.stream' versionCode='${EXPECTED_VERSION_CODE}' versionName='${version_tag#v}'"* ]]; then
+  local badging package_row
+  badging="$("$tools_dir/aapt" dump badging "$out_apk")"
+  package_row="${badging%%$'\n'*}"
+  if [[ "$package_row" != "package: name='${EXPECTED_PACKAGE}' versionCode='${EXPECTED_VERSION_CODE}' versionName='${version_tag#v}'"* ]]; then
     echo "错误：APK 包名、版本号或版本码与本次构建不一致" >&2
     exit 1
+  fi
+  if [[ "$FLAVOR" == tv ]]; then
+    if ! grep -q '^launchable-activity: ' <<<"$badging" ||
+       ! grep -Eq "^leanback-launchable-activity: .*banner='[^']+'" <<<"$badging" ||
+       ! grep -Fq "uses-feature-not-required: name='android.hardware.touchscreen'" <<<"$badging" ||
+       ! grep -Fq "uses-feature-not-required: name='android.software.leanback'" <<<"$badging"; then
+      echo "错误：电视 APK 缺少普通桌面入口、TV 桌面入口或横幅，或强制依赖触屏或 Leanback" >&2
+      exit 1
+    fi
+    if ! grep -Fxq "sdkVersion:'23'" <<<"$badging" ||
+       ! grep -Fxq "targetSdkVersion:'33'" <<<"$badging" ||
+       grep -q '^maxSdkVersion:' <<<"$badging"; then
+      echo "错误：电视 APK 需为最低 API 23、目标 API 33，且允许安装在更新的系统上" >&2
+      exit 1
+    fi
+    local entries abi library
+    entries="$("$tools_dir/aapt" list "$out_apk")"
+    if grep -Eq '^assets/(regions\.psip|ip2region-LICENSE\.txt)$' <<<"$entries"; then
+      echo "错误：电视 APK 包含手机离线 IP 库或其附属资源" >&2
+      exit 1
+    fi
+    # A 32-bit Android system can only load the armeabi-v7a copy, even on a 64-bit SoC.
+    # A single unrelated .so in the directory is not enough.
+    while IFS= read -r library; do
+      for abi in armeabi-v7a arm64-v8a x86 x86_64; do
+        if ! grep -Fxq "lib/$abi/$library" <<<"$entries"; then
+          echo "错误：电视 APK 缺少 $abi 本机库 $library" >&2
+          exit 1
+        fi
+      done
+    done < <(awk -F/ '$1 == "lib" && NF == 3 && $3 ~ /\.so$/ && !seen[$3]++ { print $3 }' <<<"$entries")
   fi
   "$tools_dir/zipalign" -c -P 16 -v 4 "$out_apk" | tail -n 1
   signature_report="$("$tools_dir/apksigner" verify --verbose "$out_apk")"
   grep -E "Verified using v[123] scheme" <<<"$signature_report"
+  if [[ "$FLAVOR" == tv ]] && ! grep -Eq '^Verified using v1 scheme .*: true$' <<<"$signature_report"; then
+    echo "错误：Android 6 所需的电视 APK V1 签名未通过校验" >&2
+    exit 1
+  fi
+  if [[ "$FLAVOR" == tv ]] && ! grep -Eq '^Verified using v2 scheme .*: true$' <<<"$signature_report"; then
+    echo "错误：Android 7 和 8 所需的电视 APK V2 签名未通过校验" >&2
+    exit 1
+  fi
 
   if has_formal_release_keystore; then
     if ! grep -Eq '^Verified using v3 scheme .*: true$' <<<"$signature_report"; then
@@ -231,7 +285,7 @@ verify_and_stage_apk() (
 )
 
 usage() {
-  sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 normalize_remote_host() {
@@ -437,6 +491,9 @@ if mode == "targetCommitish":
     print(norm_str(data.get("targetCommitish")))
 elif mode == "tagName":
     print(norm_str(data.get("tagName")))
+elif mode == "isPrerelease":
+    val = data.get("isPrerelease")
+    print("true" if val is True else "false" if val is False else "unknown")
 elif mode == "isDraft":
     val = data.get("isDraft")
     if val is None and "draft" in data:
@@ -594,6 +651,11 @@ else:
         ;;
       tagName)
         jq -Rsr "${JQ_PARSE_STRICT_INT_JSON}"'parse_strict_json | if type != "object" then error("not object") else (.tagName // "") end' <<<"$json_input"
+        ;;
+      isPrerelease)
+        jq -Rsr "${JQ_PARSE_STRICT_INT_JSON}"'parse_strict_json | if type != "object" then error("not object")
+               elif (.isPrerelease | type) == "boolean" then (.isPrerelease | tostring)
+               else "unknown" end' <<<"$json_input"
         ;;
       isDraft)
         jq -Rsr "${JQ_PARSE_STRICT_INT_JSON}"'parse_strict_json | if type != "object" then error("not object")
@@ -4113,7 +4175,7 @@ inspect_github_release() {
 
   RELEASE_EXISTS=false
   GH_VIEW_OUTPUT=""
-  if GH_VIEW_OUTPUT="$(run_gh release view "$tag_name" --json id,databaseId,tagName,targetCommitish,assets,apiUrl,uploadUrl,isDraft ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"} 2>&1)"; then
+  if GH_VIEW_OUTPUT="$(run_gh release view "$tag_name" --json id,databaseId,tagName,targetCommitish,assets,apiUrl,uploadUrl,isDraft,isPrerelease ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"} 2>&1)"; then
     RELEASE_EXISTS=true
   else
     local gh_view_exit=$?
@@ -4133,6 +4195,10 @@ inspect_github_release() {
       exit 1
     fi
     is_draft="$(parse_release_json "isDraft" "$GH_VIEW_OUTPUT" 2>/dev/null || echo "unknown")"
+    if [[ "$FLAVOR" == tv ]] && [[ "$(parse_release_json isPrerelease "$GH_VIEW_OUTPUT")" != true ]]; then
+      echo "错误（${stage}）：仅允许替换明确标记为预发布的电视版本，已中止发布！" >&2
+      exit 1
+    fi
     if [[ "$target_commitish" =~ ^[0-9a-fA-F]{40}$ ]]; then
       local tc_lc ec_lc
       tc_lc="$(printf '%s' "$target_commitish" | tr '[:upper:]' '[:lower:]')"
@@ -4398,9 +4464,23 @@ CONFIRM_EXCLUSIVE_WRITER=false
 VERSION_ARG=""
 VERSION_CODE_ARG=""
 NOTES_FILE=""
+FLAVOR=phone
+TEST_FILTER=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --tv)
+      FLAVOR=tv
+      shift
+      ;;
+    --tests)
+      if [[ "$CMD" != test || -z "${2:-}" || "${2:-}" == -* || -n "$TEST_FILTER" ]]; then
+        echo "错误：仅 test 支持一个 --tests 筛选条件，ci 和 release 不接受筛选" >&2
+        exit 1
+      fi
+      TEST_FILTER="$2"
+      shift 2
+      ;;
     --skip-tests)
       SKIP_TESTS=true
       shift
@@ -4456,6 +4536,9 @@ done
 DEFAULT_VER="$(read_default_version_name)"
 if [[ -n "$VERSION_ARG" ]]; then
   RAW_VER="${VERSION_ARG#v}"
+elif [[ "$FLAVOR" == tv && -z "$DEFAULT_VER" ]]; then
+  echo "错误：无法确认电视版默认版本" >&2
+  exit 1
 else
   RAW_VER="${DEFAULT_VER:-1.0.0}"
 fi
@@ -4466,9 +4549,31 @@ if [[ ! "$RAW_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?
   exit 1
 fi
 FORMAL_SIGNING=false
+EXPECTED_PACKAGE=io.github.kasuganobot.stream
+OUT_APK_NAME="PureStream-${TAG_NAME}-universal-release.apk"
+VARIANT=Phone
+if [[ "$FLAVOR" == tv ]]; then
+  VARIANT=Tv
+  EXPECTED_PACKAGE+=.tv
+  OUT_APK_NAME="PureStream-${TAG_NAME}-tv-release.apk"
+  # The phone updater uses GitHub's latest stable release. Give TV its own prerelease
+  # tags and asset namespace, including when replacing assets on an existing release.
+  if [[ "$RAW_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+-tv\.[1-9][0-9]*$ ]]; then
+    OUT_APK_NAME="PureStream-${TAG_NAME}-release.apk"
+  elif [[ "$CMD" == release ]]; then
+    echo "错误：电视版 release 必须使用独立标签 vX.Y.Z-tv.N（N 从 1 开始）" >&2
+    exit 1
+  fi
+elif [[ "$OUT_APK_NAME" =~ (^|[-_.])[Tt][Vv][-_.] ]]; then
+  echo "错误：电视版标签请配合 --tv 使用" >&2
+  exit 1
+fi
+TEST_TASK="test${VARIANT}DebugUnitTest"
+BUILD_TASK="assemble${VARIANT}Release"
+LINT_TASK="lint${VARIANT}Release"
 GRADLE_VER_ARGS=("-PappVersionName=${RAW_VER}")
 if [[ "$CMD" == "build" || "$CMD" == "ci" || "$CMD" == "release" ]]; then
-  EXPECTED_VERSION_CODE="${VERSION_CODE_ARG:-$(sed -n 's/^[[:space:]]*versionCode *= *.*?: *\([0-9][0-9]*\) *$/\1/p' "$PROJECT_ROOT/app/build.gradle.kts")}"
+  EXPECTED_VERSION_CODE="${VERSION_CODE_ARG:-$(read_default_version_code)}"
   if [[ ! "$EXPECTED_VERSION_CODE" =~ ^[1-9][0-9]{0,9}$ ]] || (( EXPECTED_VERSION_CODE > 2100000000 )); then
     echo "错误：无法确认构建使用的版本码" >&2
     exit 1
@@ -4491,20 +4596,27 @@ if [[ "$CMD" == "build" || "$CMD" == "ci" || "$CMD" == "release" ]]; then
   fi
 fi
 
-echo "==> 本机环境: JAVA_HOME=${JAVA_HOME:-system} | ANDROID_HOME=${ANDROID_HOME:-unset} | 目标版本=${TAG_NAME}"
+echo "==> 本机环境: JAVA_HOME=${JAVA_HOME:-system} | ANDROID_HOME=${ANDROID_HOME:-unset} | 目标版本=${TAG_NAME} (${FLAVOR})"
 
 case "$CMD" in
+  lint)
+    ./gradlew "$LINT_TASK" --no-daemon --stacktrace
+    ;;
   test)
-    ./gradlew testDebugUnitTest --no-daemon --stacktrace
+    if [[ -n "$TEST_FILTER" ]]; then
+      ./gradlew "$TEST_TASK" --tests "$TEST_FILTER" --no-daemon --stacktrace
+    else
+      ./gradlew "$TEST_TASK" --no-daemon --stacktrace
+    fi
     ;;
 
   build)
-    ./gradlew assembleRelease "${GRADLE_VER_ARGS[@]}" --no-daemon --stacktrace
+    ./gradlew "$BUILD_TASK" "${GRADLE_VER_ARGS[@]}" --no-daemon --stacktrace
     verify_and_stage_apk "$TAG_NAME"
     ;;
 
   ci)
-    ./gradlew lintRelease testDebugUnitTest assembleRelease "${GRADLE_VER_ARGS[@]}" --no-daemon --stacktrace
+    ./gradlew "$LINT_TASK" "$TEST_TASK" "$BUILD_TASK" "${GRADLE_VER_ARGS[@]}" --no-daemon --stacktrace
     verify_and_stage_apk "$TAG_NAME"
     ;;
 
@@ -4722,14 +4834,13 @@ case "$CMD" in
 
     RELEASE_GRADLE_ARGS=("${GRADLE_VER_ARGS[@]}" "-PpureStreamBuildDir=${RELEASE_BUILD_DIR}")
     if [[ "$SKIP_TESTS" == "true" ]]; then
-      ./gradlew assembleRelease "${RELEASE_GRADLE_ARGS[@]}" --no-daemon --stacktrace
+      ./gradlew "$BUILD_TASK" "${RELEASE_GRADLE_ARGS[@]}" --no-daemon --stacktrace
     else
-      ./gradlew lintRelease testDebugUnitTest assembleRelease "${RELEASE_GRADLE_ARGS[@]}" --no-daemon --stacktrace
+      ./gradlew "$LINT_TASK" "$TEST_TASK" "$BUILD_TASK" "${RELEASE_GRADLE_ARGS[@]}" --no-daemon --stacktrace
     fi
 
     verify_and_stage_apk "$TAG_NAME" "$RELEASE_STAGE_DIR" "$RELEASE_BUILD_DIR"
 
-    OUT_APK_NAME="PureStream-${TAG_NAME}-universal-release.apk"
     OUT_SHA_NAME="${OUT_APK_NAME}.sha256"
     STAGED_APK="${RELEASE_STAGE_DIR}/${OUT_APK_NAME}"
     STAGED_SHA="${RELEASE_STAGE_DIR}/${OUT_SHA_NAME}"
@@ -5252,11 +5363,15 @@ case "$CMD" in
         local phase_label="$1"
         local out_var_name="$2"
         local view_out=""
-        if ! view_out="$(run_gh release view "$TAG_NAME" --json id,databaseId,tagName,targetCommitish,assets,apiUrl,uploadUrl,url,isDraft ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"} 2>&1)"; then
+        if ! view_out="$(run_gh release view "$TAG_NAME" --json id,databaseId,tagName,targetCommitish,assets,apiUrl,uploadUrl,url,isDraft,isPrerelease ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"} 2>&1)"; then
           echo "警告（${phase_label}）：查询 Release ${TAG_NAME} (releaseId=${PRE_RELEASE_DATABASE_ID}) 状态失败，无法确认远端资产状态：${view_out}" >&2
           return 1
         fi
         local cur_identity cur_db_id cur_is_draft
+        if [[ "$FLAVOR" == tv ]] && [[ "$(parse_release_json isPrerelease "$view_out")" != true ]]; then
+          echo "警告（${phase_label}）：电视版预发布状态已变更或无法确认" >&2
+          return 1
+        fi
         cur_identity="$(parse_release_json "releaseIdentity" "$view_out" 2>/dev/null || true)"
         cur_db_id="$(parse_release_json "releaseDatabaseId" "$view_out" 2>/dev/null || true)"
         cur_is_draft="$(parse_release_json "isDraft" "$view_out" 2>/dev/null || echo "unknown")"

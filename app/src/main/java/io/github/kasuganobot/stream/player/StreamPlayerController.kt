@@ -5,6 +5,7 @@ import android.media.MediaCodec
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -23,6 +24,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
+import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
@@ -43,6 +45,7 @@ import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener
 import androidx.media3.extractor.ExtractorsFactory
 import androidx.media3.extractor.flv.FlvExtractor
+import io.github.kasuganobot.stream.BuildConfig
 import io.github.kasuganobot.stream.core.log.AppLog
 import io.github.kasuganobot.stream.core.model.PlaybackSleepTimer
 import io.github.kasuganobot.stream.core.model.DecodeMode
@@ -227,6 +230,9 @@ class StreamPlayerController internal constructor(
     private var screenInteractive = true
     private var awaitingRestoredFrame = false
     private var restoredFrameJob: Job? = null
+    private var unsupportedVideoJob: Job? = null
+    // A TV format failure narrows this playback session, including future signed URLs.
+    private var avcFallbackActive = false
     internal val videoDisabled: Boolean
         get() = backgroundVideoSuspended || _videoTrackDisabled.value
     private val listening: Boolean
@@ -465,6 +471,7 @@ class StreamPlayerController internal constructor(
 
     private var connectivityManager: ConnectivityManager? = null
     private var registeredNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    private var networkMonitor23: AutoCloseable? = null
     private val defaultNetwork = DefaultNetworkValidation<Network>()
     internal val validatedNetwork = defaultNetwork.validated
     private val networkRestoreGate = NetworkRestoreGate<Network>(
@@ -478,6 +485,15 @@ class StreamPlayerController internal constructor(
     }
 
     private val playerListener = object : Player.Listener {
+        override fun onEvents(player: Player, events: Player.Events) {
+            if (BuildConfig.IS_TV && (events.contains(Player.EVENT_TRACKS_CHANGED) ||
+                    events.contains(Player.EVENT_PLAYBACK_STATE_CHANGED) ||
+                    events.contains(Player.EVENT_IS_PLAYING_CHANGED))
+            ) {
+                checkUnsupportedVideo(player)
+            }
+        }
+
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             if (isPlaying && reconcileSleepTimer()) return
             val effectivePlaying = isPlaying && !isAudioFocusSuppressed()
@@ -816,8 +832,9 @@ class StreamPlayerController internal constructor(
             initializationDurationMs: Long
         ) {
             _activeVideoDecoderName.value = decoderName
-            val isSoft = AdaptiveDecodeCodecSelector.isSoftwareDecoderName(decoderName) ||
-                _decodeMode.value == DecodeMode.SOFTWARE_ONLY
+            val hardware = if (BuildConfig.IS_TV) codecSelector.actualVideoHardware(decoderName) else null
+            val isSoft = hardware?.not() ?: (AdaptiveDecodeCodecSelector.isSoftwareDecoderName(decoderName) ||
+                _decodeMode.value == DecodeMode.SOFTWARE_ONLY)
             _isSoftwareDecodingActive.value = isSoft
             AppLog.i(
                 "Player",
@@ -1017,7 +1034,7 @@ class StreamPlayerController internal constructor(
      * is available (no-op in pure JVM unit tests where `Context` has no system services).
      */
     private fun registerNetworkCallbackIfAvailable() {
-        if (released || registeredNetworkCallback != null) return
+        if (released || registeredNetworkCallback != null || networkMonitor23 != null) return
         try {
             val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
                 ?: return
@@ -1053,6 +1070,10 @@ class StreamPlayerController internal constructor(
                     }
                 }
             }
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
+                networkMonitor23 = watchDefaultNetwork23(appContext, cm, controllerScope, callback)
+                return
+            }
             cm.registerDefaultNetworkCallback(callback)
             connectivityManager = cm
             registeredNetworkCallback = callback
@@ -1062,6 +1083,8 @@ class StreamPlayerController internal constructor(
     }
 
     private fun unregisterNetworkCallbackIfNeeded() {
+        networkMonitor23?.close()
+        networkMonitor23 = null
         val cm = connectivityManager
         val cb = registeredNetworkCallback
         connectivityManager = null
@@ -1161,6 +1184,8 @@ class StreamPlayerController internal constructor(
 
         val previousStream = _currentStream.value
         val isSameRoom = isSameLiveRoom(previousStream, stream)
+        // Only a new play request gets another fallback, never an automatic URL refresh.
+        avcFallbackActive = false
         // Resolving a native audio variant (or restoring video from it) is asynchronous.
         // Respect a pause made before or during that lookup, including a background pause.
         val keepPaused = isSameRoom && !userWantsPlay && (listening || stream.currentQuality.isAudioOnly)
@@ -1522,7 +1547,7 @@ class StreamPlayerController internal constructor(
                         is StreamRenewResult.Success -> {
                             val targetStream = result.stream
                             _currentStream.value = targetStream
-                            val ordered = buildOrderedCandidates(targetStream)
+                            val ordered = sessionCandidates(targetStream)
                             activeCandidates = ordered
                             activeCandidateIndex = selectPreservedCandidateIndex(
                                 candidates = ordered,
@@ -1535,7 +1560,7 @@ class StreamPlayerController internal constructor(
 
                         is StreamRenewResult.TransientError -> {
                             _currentStream.value = stream
-                            val ordered = buildOrderedCandidates(stream)
+                            val ordered = sessionCandidates(stream)
                             activeCandidates = ordered
                             activeCandidateIndex = selectPreservedCandidateIndex(
                                 candidates = ordered,
@@ -1554,7 +1579,7 @@ class StreamPlayerController internal constructor(
             }
         } else {
             if (activeCandidates.isEmpty()) {
-                activeCandidates = buildOrderedCandidates(stream)
+                activeCandidates = sessionCandidates(stream)
             }
             activeCandidateIndex = selectPreservedCandidateIndex(
                 candidates = activeCandidates,
@@ -2254,11 +2279,21 @@ class StreamPlayerController internal constructor(
 
     private fun prepareCurrentCandidate(baseStream: PlayableStream) {
         cancelRestoredFrameCheck()
+        cancelUnsupportedVideoCheck()
         if (reconcileSleepTimer()) {
             requiresPrepareAfterPause = true
             return
         }
-        val candidate = activeCandidates.getOrNull(activeCandidateIndex) ?: return
+        val candidate = activeCandidates.getOrNull(activeCandidateIndex)
+        if (candidate == null) {
+            // A renewal can remove all compatible variants. Do not spin on an empty
+            // playlist or re-enter a codec already rejected by this device.
+            if (avcFallbackActive) {
+                cancelHlsRenewal()
+                terminateAfterEof(UNSUPPORTED_VIDEO, isNetworkError = false)
+            }
+            return
+        }
         requiresPrepareAfterPause = false
         val exo = ensurePlayer()
         val wasHlsWithNonUnitSpeed = activeCandidateIsHls && _activePlaybackSpeed.value != 1.0f
@@ -2449,7 +2484,85 @@ class StreamPlayerController internal constructor(
         }
     }
 
+    // Media3 may enter READY and play only audio when no decoder accepts the video.
+    // Check again after track selection settles. Never treat unknown formats as a failure.
+    internal fun checkUnsupportedVideo(player: Player) {
+        cancelUnsupportedVideoCheck()
+        if (!shouldCheckUnsupportedVideo(player)) return
+        val source = mediaSourceGeneration.get()
+        unsupportedVideoJob = controllerScope.launch {
+            delay(1_000)
+            unsupportedVideoJob = null
+            if (source != mediaSourceGeneration.get() || !shouldCheckUnsupportedVideo(player)) return@launch
+            val stream = _currentStream.value ?: return@launch
+            cancelHlsRenewal()
+            if (!tryAvcFallback(stream)) {
+                terminateAfterEof(UNSUPPORTED_VIDEO, isNetworkError = false)
+            }
+        }
+    }
+
+    private fun cancelUnsupportedVideoCheck() {
+        unsupportedVideoJob?.cancel()
+        unsupportedVideoJob = null
+    }
+
+    private fun shouldCheckUnsupportedVideo(player: Player): Boolean {
+        if (released || !userWantsPlay || !_isHostInForeground.value || listening || isAudioFocusSuppressed() ||
+            player !== _exoPlayer.value || player.playbackState != Player.STATE_READY || !player.playWhenReady ||
+            _playerError.value != null || _currentStream.value == null || stallRefreshInFlight
+        ) return false
+        val tracks: Tracks = player.currentTracks
+        if (tracks.isTypeSelected(C.TRACK_TYPE_VIDEO) || tracks.isTypeSupported(C.TRACK_TYPE_VIDEO)) return false
+        return tracks.groups.any { group ->
+            group.type == C.TRACK_TYPE_VIDEO && (0 until group.length).any { index ->
+                group.getTrackFormat(index).sampleMimeType?.startsWith("video/") == true
+            }
+        }
+    }
+
+    private fun tryAvcFallback(stream: PlayableStream): Boolean {
+        if (avcFallbackActive || !userWantsPlay || listening || !_isHostInForeground.value) return false
+        val current = activeCandidates.getOrNull(activeCandidateIndex) ?: return false
+        if (current.line.isAvc()) return false
+        // Continue forward through the untried CDNs. A new signature can make
+        // previously failed AVC endpoints usable again.
+        val compatible = activeCandidates.drop(activeCandidateIndex + 1).filter { it.line.isAvc() }
+        if (compatible.isEmpty()) return false
+        avcFallbackActive = true
+        activeCandidates = compatible
+        activeCandidateIndex = 0
+        prepareCurrentCandidate(stream)
+        return true
+    }
+
+    private fun sessionCandidates(stream: PlayableStream, servingFlvUrl: String? = null): List<StreamCandidateUrl> {
+        if (!avcFallbackActive) return buildOrderedCandidates(stream)
+        // A fully expired FLV list keeps its first entry for one guarded refresh.
+        // Exclude incompatible codecs first so HEVC cannot displace that AVC entry.
+        val ordered = candidatesWithHeaders(stream)
+        val advertised = ordered.filter { it.line.isAvc() }
+        val unmarked = ordered.filter { it.line.videoCodec.isNullOrBlank() }
+        if (unmarked.isEmpty()) return usableFlvCandidates(stream, advertised)
+        val usable = usableFlvCandidates(stream, advertised + unmarked)
+        val avc = usable.takeWhile { it.line.isAvc() }
+        if (avc.isEmpty()) return usable
+        // An in-place FLV renewal may still be serving an unmarked line. Keep
+        // it at index zero so the next network error tries the first new AVC.
+        if (servingFlvUrl != null) {
+            val serving = unmarked.firstOrNull { it.url == servingFlvUrl }
+            if (serving != null) return listOf(serving) + avc
+        }
+        return avc
+    }
+
+    private fun StreamLine.isAvc(): Boolean = when (videoCodec?.lowercase()?.substringBefore('.')) {
+        "avc", "avc1", "avc3", "h264" -> true
+        else -> false
+    }
+
     private fun cancelStallWatchdogJobs() {
+        cancelUnsupportedVideoCheck()
         cancelRestoredFrameCheck()
         lastSlowFlvRecoveryAtMs = -1L
         resetFlvStallBurst()
@@ -2520,7 +2633,7 @@ class StreamPlayerController internal constructor(
         val stream = _currentStream.value ?: return null
         if (!isSameLiveRoom(stream, fresh) || fresh.currentQuality.id != stream.currentQuality.id) return null
         val current = activeCandidates.getOrNull(activeCandidateIndex) ?: return null
-        val ordered = buildOrderedCandidates(fresh)
+        val ordered = sessionCandidates(fresh)
         val deferred = flvRouteHealth.deprioritized(fresh.platform)
         val needValidUntil = (System.currentTimeMillis() + INITIAL_CONNECT_MAX_TIMEOUT_MS) / 1_000L
         val next = ordered.firstOrNull { candidate ->
@@ -2966,7 +3079,8 @@ class StreamPlayerController internal constructor(
                 val peer = transport.address?.takeUnless { transport.viaProxy }
                 if (peer != lastPeer) {
                     lastPeer = peer
-                    region = if (peer == null) null else withContext(ioDispatcher) {
+                    // The offline IP index is packaged only with the phone diagnostics UI.
+                    region = if (BuildConfig.IS_TV || peer == null) null else withContext(ioDispatcher) {
                         OfflineRegions.lookup(peer) {
                             appContext.assets.open("regions.psip", android.content.res.AssetManager.ACCESS_RANDOM)
                         }
@@ -3374,7 +3488,7 @@ class StreamPlayerController internal constructor(
                             playbackGeneration.incrementAndGet()
                             val targetStream = result.stream
                             _currentStream.value = targetStream
-                            val ordered = buildOrderedCandidates(targetStream)
+                            val ordered = sessionCandidates(targetStream)
                             val next = selectNextCandidateIndexAfterStall(ordered, previousCandidate, previousCandidateIndex)
                             // Some resolvers update the primary but echo an old backup. Prefer the
                             // new URL at the ordinary deadline too, retaining every usable fallback.
@@ -3396,7 +3510,7 @@ class StreamPlayerController internal constructor(
                         is StreamRenewResult.TransientError -> {
                             playbackGeneration.incrementAndGet()
                             _currentStream.value = stream
-                            val ordered = buildOrderedCandidates(stream)
+                            val ordered = sessionCandidates(stream)
                             activeCandidates = ordered
                             activeCandidateIndex = selectNextCandidateIndexAfterStall(
                                 candidates = ordered,
@@ -3418,7 +3532,7 @@ class StreamPlayerController internal constructor(
         } else {
             playbackGeneration.incrementAndGet()
             activeCandidates = if (activeCandidates.isEmpty()) {
-                buildOrderedCandidates(stream)
+                sessionCandidates(stream)
             } else {
                 usableFlvCandidates(stream, activeCandidates)
             }
@@ -4009,8 +4123,8 @@ class StreamPlayerController internal constructor(
                     // including the distinct backups that can share a line identifier.
                     // Only an activated renewal has the new unfiltered candidate list and
                     // headers. The initial effectiveStream excludes other formats by design.
-                    if (opened !== effectiveStream && opened !== _currentStream.value) {
-                        activeCandidates = buildOrderedCandidates(opened)
+                    if (opened !== effectiveStream && (opened !== _currentStream.value || avcFallbackActive)) {
+                        activeCandidates = sessionCandidates(opened, servingFlvUrl = requested)
                         _currentStream.value = opened
                     }
                     resetFlvStallBurst()
@@ -4249,8 +4363,17 @@ class StreamPlayerController internal constructor(
                 is StreamRenewResult.Success -> {
                     if (_currentStream.value?.roomId == stream.roomId) {
                         val previous = activeCandidates.getOrNull(activeCandidateIndex)
+                        val renewed = sessionCandidates(result.stream)
+                        // An expired FLV address may trigger a guarded lookup on a forced
+                        // reopen, but should never displace a still playable HLS source.
+                        if (avcFallbackActive) {
+                            val now = System.currentTimeMillis() / 1_000L
+                            if (renewed.none { isHlsCandidate(it) || flvDeadline(result.stream, it.url) > now }) {
+                                return@launch
+                            }
+                        }
                         _currentStream.value = result.stream
-                        activeCandidates = buildOrderedCandidates(result.stream)
+                        activeCandidates = renewed
                         activeCandidateIndex = selectPreservedCandidateIndex(activeCandidates, previous, result.stream)
                         prepareCurrentCandidate(result.stream)
                     }
@@ -4305,6 +4428,7 @@ class StreamPlayerController internal constructor(
         // Error recovery owns this source now. A proactive response must never
         // start a second prepare or terminate the stream selected by the retry.
         cancelHlsRenewal()
+        if (BuildConfig.IS_TV && error.isUnsupportedFormat() && tryAvcFallback(stream)) return
         if (isDecoderPlaybackError(error) && _decodeMode.value == DecodeMode.HARDWARE_DEFAULT) {
             _decodeMode.value = DecodeMode.SOFTWARE_ONLY
             codecSelector.mode = DecodeMode.SOFTWARE_ONLY
@@ -4367,7 +4491,7 @@ class StreamPlayerController internal constructor(
                 when (result) {
                     is StreamRenewResult.Success -> {
                         _currentStream.value = result.stream
-                        activeCandidates = buildOrderedCandidates(result.stream)
+                        activeCandidates = sessionCandidates(result.stream)
                         activeCandidateIndex = 0
                         prepareCurrentCandidate(result.stream)
                     }
@@ -4501,7 +4625,7 @@ class StreamPlayerController internal constructor(
                                 isSameLiveRoom(stream, result.stream)
                             ) {
                                 _currentStream.value = result.stream
-                                activeCandidates = buildOrderedCandidates(result.stream)
+                                activeCandidates = sessionCandidates(result.stream)
                                 activeCandidateIndex = 0
                                 prepareCurrentCandidate(result.stream)
                             } else {
@@ -4596,6 +4720,12 @@ class StreamPlayerController internal constructor(
     }
 
     companion object {
+        internal const val UNSUPPORTED_VIDEO = "设备不支持当前视频格式"
+
+        private fun PlaybackException.isUnsupportedFormat() =
+            errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
+                errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES
+
         internal const val BACKGROUND_VIDEO_GRACE_MS = 12_000L
         internal const val SCREEN_OFF_VIDEO_GRACE_MS = 5_000L
         internal const val RESTORED_FRAME_TIMEOUT_MS = 8_000L
@@ -4856,7 +4986,10 @@ class StreamPlayerController internal constructor(
             return false
         }
 
-        internal fun buildOrderedCandidates(stream: PlayableStream): List<StreamCandidateUrl> {
+        internal fun buildOrderedCandidates(stream: PlayableStream): List<StreamCandidateUrl> =
+            usableFlvCandidates(stream, candidatesWithHeaders(stream))
+
+        private fun candidatesWithHeaders(stream: PlayableStream): List<StreamCandidateUrl> {
             val seen = LinkedHashSet<String>()
             val list = ArrayList<StreamCandidateUrl>()
 
@@ -4890,7 +5023,7 @@ class StreamPlayerController internal constructor(
                     list.add(cand.copy(url = trimmed, headers = mergeHeaders(cand.headers)))
                 }
             }
-            return usableFlvCandidates(stream, list)
+            return list
         }
 
         private fun usableFlvCandidates(
@@ -4905,6 +5038,7 @@ class StreamPlayerController internal constructor(
         }
 
         private fun formatPlaybackError(error: PlaybackException): String {
+            if (BuildConfig.IS_TV && error.isUnsupportedFormat()) return UNSUPPORTED_VIDEO
             return when (error.errorCode) {
                 PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
                 PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,

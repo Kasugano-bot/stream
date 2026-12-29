@@ -2,6 +2,7 @@ package io.github.kasuganobot.stream
 
 import android.app.ActivityManager
 import android.app.Application
+import android.os.Build
 import android.webkit.WebView
 import coil3.ImageLoader
 import coil3.PlatformContext
@@ -19,18 +20,42 @@ import io.github.kasuganobot.stream.core.log.AppLog
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.di.RealStreamUiBridge
 
+private const val MIB = 1024L * 1024L
+
+// A vendor may grant a 256 MiB heap even on a 1 GiB projector. An unknown size is not low RAM.
+internal fun limitedTvMemory(lowRam: Boolean, totalBytes: Long): Boolean =
+    lowRam || totalBytes in 1L..1024L * MIB
+
+internal fun imageMemoryBudgetBytes(memoryClassMb: Int, isTv: Boolean, lowRam: Boolean): Long {
+    val heap = memoryClassMb.coerceAtLeast(64).toLong() * MIB
+    if (!isTv) return (heap * 5 / 100).coerceIn(4 * MIB, 8 * MIB)
+    if (lowRam) return 2 * MIB
+    return (heap * 3 / 100).coerceIn(2 * MIB, 4 * MIB)
+}
+
 class PureStreamApp : Application(), SingletonImageLoader.Factory {
 
     lateinit var uiBridge: RealStreamUiBridge
         private set
 
+    // A deep link can start playback without ever showing a cover. Memory trim
+    // callbacks must not initialize Coil and open its disk cache in that case.
+    @Volatile private var coverCache: MemoryCache? = null
+
+    internal val lowMemoryTv by lazy {
+        if (!BuildConfig.IS_TV) return@lazy false
+        val am = getSystemService(ActivityManager::class.java) ?: return@lazy false
+        val totalBytes = runCatching { ActivityManager.MemoryInfo().also(am::getMemoryInfo).totalMem }.getOrDefault(0L)
+        limitedTvMemory(am.isLowRamDevice, totalBytes)
+    }
+
     override fun onCreate() {
         super.onCreate()
-        if (isIsolatedWebViewProcess()) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && isIsolatedWebViewProcess()) {
             // Dedicated `:login` process hosts Chromium WebView completely outside the main
             // player process. Skip DataStore / AppLog / RealStreamUiBridge / Coil initialization
             // to guarantee zero multi-process lock conflicts and immediate teardown after exit.
-            runCatching { WebView.setDataDirectorySuffix("login_isolated") }
+            val _ = runCatching { WebView.setDataDirectorySuffix("login_isolated") }
             return
         }
         AppLog.init(this)
@@ -38,7 +63,10 @@ class PureStreamApp : Application(), SingletonImageLoader.Factory {
     }
 
     override fun newImageLoader(context: PlatformContext): ImageLoader {
-        val memoryBudgetBytes = computeCompactImageMemoryCacheBytes()
+        val am = getSystemService(ActivityManager::class.java)
+        val memoryBudgetBytes = imageMemoryBudgetBytes(
+            am?.memoryClass ?: 192, BuildConfig.IS_TV, BuildConfig.IS_TV && lowMemoryTv
+        )
         return ImageLoader.Builder(context)
             .components {
                 add(OkHttpNetworkFetcherFactory(callFactory = { NetworkClientFactory.imageClient }))
@@ -50,25 +78,18 @@ class PureStreamApp : Application(), SingletonImageLoader.Factory {
             }
             .memoryCacheMaxSizePercentWhileInBackground(0.0)
             .diskCache {
-                // Trade local disk cache (192 MiB) for tiny RAM residency: feed covers reload
-                // from local flash in <10 ms after being trimmed during live playback.
+                // Prefer reloading from flash to retaining cover textures during playback.
                 DiskCache.Builder()
                     .directory(cacheDir.resolve("image_cache"))
-                    .maxSizeBytes(IMAGE_DISK_CACHE_MAX_BYTES)
+                    .maxSizeBytes(if (BuildConfig.IS_TV) 64 * MIB else 192 * MIB)
                     .build()
             }
             .allowHardware(true)
             .allowRgb565(true)
-            .bitmapFactoryMaxParallelism(2)
-            .crossfade(true)
+            .bitmapFactoryMaxParallelism(if (BuildConfig.IS_TV) 1 else 2)
+            .crossfade(!BuildConfig.IS_TV)
             .build()
-    }
-
-    private fun computeCompactImageMemoryCacheBytes(): Long {
-        val am = getSystemService(ActivityManager::class.java)
-        val memClassMb = (am?.memoryClass ?: 192).coerceAtLeast(64)
-        val fivePercent = memClassMb.toLong() * 1024L * 1024L * 5L / 100L
-        return fivePercent.coerceIn(IMAGE_MEM_CACHE_MIN_BYTES, IMAGE_MEM_CACHE_MAX_BYTES)
+            .also { coverCache = it.memoryCache }
     }
 
     /**
@@ -77,8 +98,8 @@ class PureStreamApp : Application(), SingletonImageLoader.Factory {
      */
     fun trimImageMemoryCache(targetBytes: Long) {
         if (isIsolatedWebViewProcess()) return
-        runCatching {
-            val cache = SingletonImageLoader.get(this).memoryCache ?: return
+        val _ = runCatching {
+            val cache = coverCache ?: return
             if (targetBytes <= 0L) {
                 cache.clear()
             } else {
@@ -91,7 +112,7 @@ class PureStreamApp : Application(), SingletonImageLoader.Factory {
         super.onTrimMemory(level)
         if (isIsolatedWebViewProcess()) return
         val _ = runCatching {
-            val cache = SingletonImageLoader.get(this).memoryCache
+            val cache = coverCache
             if (cache != null) {
                 @Suppress("DEPRECATION")
                 if (level >= TRIM_MEMORY_RUNNING_LOW) {
@@ -110,7 +131,7 @@ class PureStreamApp : Application(), SingletonImageLoader.Factory {
         super.onLowMemory()
         if (isIsolatedWebViewProcess()) return
         val _ = runCatching {
-            SingletonImageLoader.get(this).memoryCache?.clear()
+            coverCache?.clear()
         }
         if (::uiBridge.isInitialized) {
             @Suppress("DEPRECATION")
@@ -119,12 +140,8 @@ class PureStreamApp : Application(), SingletonImageLoader.Factory {
     }
 
     companion object {
-        private const val IMAGE_MEM_CACHE_MIN_BYTES = 4L * 1024L * 1024L
-        private const val IMAGE_MEM_CACHE_MAX_BYTES = 8L * 1024L * 1024L
-        private const val IMAGE_DISK_CACHE_MAX_BYTES = 192L * 1024L * 1024L
-
         internal fun isIsolatedWebViewProcess(): Boolean =
-            runCatching { Application.getProcessName() }
+            !BuildConfig.IS_TV && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && runCatching { Application.getProcessName() }
                 .getOrDefault("")
                 .endsWith(":login")
     }

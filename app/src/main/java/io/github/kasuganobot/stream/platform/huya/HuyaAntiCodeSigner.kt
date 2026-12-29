@@ -5,6 +5,7 @@ import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.network.readBytesLimited
 import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.text.LiveTextUtils
+import io.github.kasuganobot.stream.core.text.standardBase64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -15,7 +16,6 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.URLEncoder
-import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -643,7 +643,7 @@ object HuyaAntiCodeSigner {
         if (mod != 0) {
             std += "=".repeat(4 - mod)
         }
-        val decoded = Base64.getDecoder().decode(std)
+        val decoded = standardBase64.decode(std)
         return String(decoded, Charsets.UTF_8)
     }
 
@@ -655,11 +655,11 @@ object HuyaAntiCodeSigner {
             val eqIdx = pair.indexOf('=')
             if (eqIdx < 0) {
                 val key = LiveTextUtils.urlDecodePreservingPlus(pair)
-                map.putIfAbsent(key, "")
+                if (key !in map) map[key] = ""
             } else {
                 val key = LiveTextUtils.urlDecodePreservingPlus(pair.substring(0, eqIdx))
                 val value = LiveTextUtils.urlDecodePreservingPlus(pair.substring(eqIdx + 1))
-                map.putIfAbsent(key, value)
+                if (key !in map) map[key] = value
             }
         }
         return map

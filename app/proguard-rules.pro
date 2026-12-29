@@ -7,6 +7,5 @@
 -keep class org.brotli.dec.** { *; }
 -dontwarn com.google.zxing.**
 
-# Media3 Notification & Session compatibility (all MediaSources and Extractors are instantiated directly without reflection)
--keep class androidx.media3.session.MediaStyleNotificationHelper$** { *; }
+# Media3 compatibility (all MediaSources and Extractors are instantiated directly without reflection)
 -dontwarn androidx.media3.**

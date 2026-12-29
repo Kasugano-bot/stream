@@ -6,6 +6,7 @@ import android.content.res.Resources
 import android.os.Build
 import android.os.ext.SdkExtensions
 import android.provider.Settings
+import androidx.annotation.RequiresApi
 import androidx.core.content.FileProvider
 import androidx.core.net.toUri
 import io.github.kasuganobot.stream.BuildConfig
@@ -206,14 +207,26 @@ class GithubReleaseUpdater internal constructor(
                 val latestUrl = "$base/repos/$cleanOwner/$cleanRepo/releases/latest"
                 val latestResponse = executeApiGet(latestUrl, cleanToken)
 
-                val selectedRelease: GithubReleaseDto? = when (latestResponse.code) {
-                    200 -> parseSingleRelease(latestResponse.body).takeUnless { it.draft }
-                    404 -> {
-                        // Fallback to /releases?per_page=5 in case only pre-releases exist
+                val latest = if (latestResponse.code == 200) parseSingleRelease(latestResponse.body) else null
+                val selectedRelease: GithubReleaseDto? = when {
+                    latest != null && !latest.isTvOnly() -> latest.takeUnless { it.draft }
+                    latestResponse.code == 404 || latest != null -> {
+                        // A custom repository may mark TV as latest or publish only prereleases.
+                        // Keep each JSON response small and only page past TV-only batches.
                         val listUrl = "$base/repos/$cleanOwner/$cleanRepo/releases?per_page=5"
-                        val listResponse = executeApiGet(listUrl, cleanToken)
+                        var listResponse = executeApiGet(listUrl, cleanToken)
+                        var page = 1
+                        var releases = emptyList<GithubReleaseDto>()
+                        while (listResponse.code == 200) {
+                            releases = parseReleaseList(listResponse.body)
+                            if (releases.size < 5 || releases.any { !it.isTvOnly() && !it.draft }) break
+                            // Do not cache a false "up to date" on an unbounded or repeating feed.
+                            if (page == 5) throw IOException("最近的发布中没有手机版，请确认更新仓库")
+                            page++
+                            listResponse = executeApiGet("$listUrl&page=$page", cleanToken)
+                        }
                         when (listResponse.code) {
-                            200 -> selectNewestRelease(parseReleaseList(listResponse.body))
+                            200 -> selectNewestRelease(releases)
                             404 -> {
                                 val hint = buildNotFoundOrPrivateHint(
                                     owner = cleanOwner,
@@ -323,6 +336,7 @@ class GithubReleaseUpdater internal constructor(
         val deduped = ArrayList<ResolvedDownloadCandidate>(rawCandidates.size)
         val seenKeys = HashSet<String>(rawCandidates.size)
         for (candidate in rawCandidates) {
+            if (tvAsset.containsMatchIn(candidate.apkAssetName)) continue
             val apiUrl = candidate.apiAssetUrl?.takeIf { it.isNotBlank() }
             val useAuthApi = cleanToken.isNotEmpty() && apiUrl != null
             val resolvedUrl = if (useAuthApi) {
@@ -358,6 +372,7 @@ class GithubReleaseUpdater internal constructor(
      *   across hosts!).
      * - When `githubToken.isBlank()`: downloads directly from `browserDownloadUrl`.
      */
+    @RequiresApi(26)
     suspend fun downloadUpdate(
         info: ReleaseUpdateInfo,
         githubToken: String = ""
@@ -377,6 +392,7 @@ class GithubReleaseUpdater internal constructor(
         throw UpdateStorageException(err)
     }
 
+    @RequiresApi(26)
     private suspend fun downloadRelease(info: ReleaseUpdateInfo, githubToken: String): Result<File> {
         val cleanToken = githubToken.trim()
         val orderedCandidates = buildOrderedDownloadCandidates(info, cleanToken)
@@ -553,7 +569,8 @@ class GithubReleaseUpdater internal constructor(
                                 deviceSdkCodename = deviceSdkCodename,
                                 deviceActiveCodenames = deviceActiveCodenames,
                                 deviceExtensionVersion = deviceExtensionVersionProvider,
-                                deviceResourcesSdkInt = deviceResourcesSdkInt
+                                deviceResourcesSdkInt = deviceResourcesSdkInt,
+                                expectedPackage = context.packageName
                             )
                             if (archiveError != null) {
                                 tempFile.delete()
@@ -623,6 +640,7 @@ class GithubReleaseUpdater internal constructor(
         }
     }
 
+    @RequiresApi(26)
     internal fun launchInstaller(apkFile: File, launch: (Intent) -> Unit) {
         try {
             if (!apkFile.isFile || apkFile.length() == 0L) {
@@ -643,6 +661,7 @@ class GithubReleaseUpdater internal constructor(
      * Builds the system APK installation `Intent` (or redirects to Unknown App Sources settings
      * if `canRequestPackageInstalls()` has not been granted yet).
      */
+    @RequiresApi(26)
     fun installApk(apkFile: File): Intent {
         val packageName = context.packageName
         if (!context.packageManager.canRequestPackageInstalls()) {
@@ -721,6 +740,7 @@ class GithubReleaseUpdater internal constructor(
 
     internal data class BinaryManifestInspection(
         val error: String?,
+        val packageName: String? = null,
         val isDebuggable: Boolean = false,
         val minSdkVersion: Int = 1,
         val minSdkCodename: String? = null,
@@ -874,8 +894,18 @@ class GithubReleaseUpdater internal constructor(
             )
         }
 
+        // Only the phone edition has an in-app updater. The fallback list can include TV
+        // prereleases, and a custom repository can list both editions as universal APKs.
+        private val tvAsset = Regex("""(?:^|[-_.])tv(?:[-_.]|$)""", RegexOption.IGNORE_CASE)
+
+        private fun GithubReleaseDto.isTvOnly(): Boolean {
+            if (tvAsset.containsMatchIn(tagName)) return true
+            val apks = assets.filter { it.name.endsWith(".apk", ignoreCase = true) }
+            return apks.isNotEmpty() && apks.all { tvAsset.containsMatchIn(it.name) }
+        }
+
         internal fun selectNewestRelease(releases: List<GithubReleaseDto>): GithubReleaseDto? {
-            val published = releases.filter { !it.draft && it.tagName.isNotBlank() }
+            val published = releases.filter { !it.draft && it.tagName.isNotBlank() && !it.isTvOnly() }
             if (published.isEmpty()) return null
             return published.maxWithOrNull { a, b ->
                 VersionComparator.compareVersions(a.tagName, b.tagName)
@@ -1138,7 +1168,7 @@ class GithubReleaseUpdater internal constructor(
             val normalizedAbis = normalizeSupportedAbis(supportedAbis)
             return assets
                 .asSequence()
-                .filter { it.name.endsWith(".apk", ignoreCase = true) }
+                .filter { it.name.endsWith(".apk", ignoreCase = true) && !tvAsset.containsMatchIn(it.name) }
                 .mapNotNull { asset ->
                     val score = scoreApkAsset(asset.name, normalizedAbis) ?: return@mapNotNull null
                     asset to score
@@ -2404,6 +2434,7 @@ class GithubReleaseUpdater internal constructor(
             }
             return BinaryManifestInspection(
                 error = null,
+                packageName = manifestPackageName,
                 isDebuggable = isDebuggable,
                 minSdkVersion = minSdkVersion,
                 minSdkCodename = minSdkCodename,
@@ -2918,7 +2949,8 @@ class GithubReleaseUpdater internal constructor(
             deviceSdkCodename: String = deviceSdkCodename(),
             deviceActiveCodenames: Set<String>? = null,
             deviceExtensionVersion: (Int) -> Int? = { GithubReleaseUpdater.deviceExtensionVersion(it) },
-            deviceResourcesSdkInt: Int? = null
+            deviceResourcesSdkInt: Int? = null,
+            expectedPackage: String? = null
         ): String? {
             if (!isValidApkFile(file)) {
                 return "下载文件校验失败：文件为空或不是有效的 APK 安装包（ZIP Magic 校验未通过）"
@@ -3021,6 +3053,9 @@ class GithubReleaseUpdater internal constructor(
                     )
                     if (manifestInspection.error != null) {
                         return manifestInspection.error
+                    }
+                    if (expectedPackage != null && expectedPackage != manifestInspection.packageName) {
+                        return "下载文件校验失败：安装包与当前应用的包名不一致"
                     }
 
                     // Match AOSP FrameworkParsingPackageUtils#computeMinSdkVersion:

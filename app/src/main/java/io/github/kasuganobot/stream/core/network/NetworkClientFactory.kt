@@ -1,5 +1,6 @@
 package io.github.kasuganobot.stream.core.network
 
+import android.os.Build
 import io.github.kasuganobot.stream.core.log.DiagnosticHttpInterceptor
 import io.github.kasuganobot.stream.core.log.PlaybackNetwork
 import okhttp3.Call
@@ -40,6 +41,7 @@ object NetworkClientFactory {
             .followSslRedirects(true)
             .sslSocketFactory(validatingSslFactory, trustManager)
             .eventListenerFactory(PlaybackNetwork)
+            .applyAndroid6CleartextPolicy(Build.VERSION.SDK_INT)
             .addNetworkInterceptor(PlaybackConnectionInterceptor)
             .addInterceptor(DiagnosticHttpInterceptor())
             .addInterceptor(IllegalTlsHostnameInterceptor())

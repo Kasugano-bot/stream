@@ -26,6 +26,48 @@ class PlaybackDigestTest {
         "2026-12-16 11:18:09.112 I/Watch$tag [main]: $content\n"
 
     @Test
+    fun tvVersionsKeepSessionAndWaitEventsTogetherWithoutCopyingEventText() {
+        val tv = "run=$id platform=twitch v=1.5.0-tv.1 "
+        val next = tv.replace("tv.1 ", "tv.12 ")
+        val digest = PlaybackDigest()
+        digest.collect(
+            record("Session", tv + "why=open pid=77") +
+                record("Event", tv + "event=player state=PLAYING atMs=50") +
+                record("Event", tv + "event=player state=BUFFERING atMs=100") +
+                record("Event", next + "event=player state=PLAYING atMs=2300") +
+                record("Event", tv + "event=player state=PLAYING atMs=2700 detail=PrivateRoom") +
+                record("Session", tv + "why=end pid=77 wallMs=6000 playMs=3000") +
+                record("Session", next.replace(id.toString(), (id + 1).toString()) + "why=open pid=78")
+        )
+        val text = digest.render()
+        assertTrue(text, tv + "why=end pid=77" in text)
+        assertTrue(text, "WatchVersion v=1.5.0-tv.1 runs=1 playedRuns=1" in text)
+        assertTrue(text, "WatchVersion v=1.5.0-tv.12 runs=1" in text)
+        assertTrue(text, "WatchRecentWait platform=twitch v=1.5.0-tv.1 run=$id startAtMs=100 waitMs=2600 result=resumed" in text)
+        assertFalse("PrivateRoom" in text)
+    }
+
+    @Test
+    fun tvExitLookupAcceptsOnlyBoundedOfficialReleaseVersions() {
+        fun session(version: String) = LogEntry(
+            0, 0, "", LogLevel.INFO, "WatchSession", "main", "run=$id platform=twitch v=$version why=open pid=77"
+        )
+        val pending = PlaybackDigest.unfinished(listOf(session("1.5.0-tv.12")))
+        assertEquals("run=$id platform=twitch v=1.5.0-tv.12 ", pending?.prefix)
+        for (version in listOf(
+            "1.5.0-tv", "1.5.0-tv.", "1.5.0-tv.0", "1.5.0-tv.01", "1.5.0-TV.1", "1.5.0-tv.１",
+            "1.5-tv.1", "1.5.0.2-tv.1", "1..0-tv.1", "1.5.0-tv.1.2", "1.5.0-tv.1+private",
+            "1.5.0-tv.1/PrivateRoom", "1.5.0-beta.1", "1.5.0-tv.1234567890", "1234567890.5.0-tv.1"
+        )) {
+            val entry = session(version)
+            assertNull(version, PlaybackDigest.unfinished(listOf(entry)))
+            val digest = PlaybackDigest()
+            digest.collect(record("Session", entry.message))
+            assertEquals(version, "", digest.render())
+        }
+    }
+
+    @Test
     fun recentWaitIncludesOnlyObservedRecoveriesAndNeverCopiesFreeFormEvents() {
         val digest = PlaybackDigest()
         fun event(at: Long, phase: String) = record(

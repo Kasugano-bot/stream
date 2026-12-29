@@ -234,6 +234,9 @@ internal class PlaybackMonitor(
         AppLog.i("WatchEvent", "$prefix event=trimMemory trim=$level atMs=${SystemClock.elapsedRealtime() - opened}")
     }
 
+    private val serviceActive: Boolean
+        get() = !BuildConfig.IS_TV && LivePlaybackService.isForegroundActive
+
     fun activity(why: String) {
         if (closed) return
         val at = SystemClock.elapsedRealtime() - opened
@@ -266,7 +269,7 @@ internal class PlaybackMonitor(
         val before = health.state
         transition(state(before.phase), why, extra)
         if (before == health.state) {
-            AppLog.i("WatchEvent", "$prefix event=$why fgs=${LivePlaybackService.isForegroundActive.flag()} atMs=${SystemClock.elapsedRealtime() - opened}$extra")
+            AppLog.i("WatchEvent", "$prefix event=$why fgs=${serviceActive.flag()} atMs=${SystemClock.elapsedRealtime() - opened}$extra")
         }
     }
 
@@ -412,8 +415,8 @@ internal class PlaybackMonitor(
             audio = tracks?.isTypeSelected(C.TRACK_TYPE_AUDIO) == true,
             video = tracks?.isTypeSelected(C.TRACK_TYPE_VIDEO) == true,
             muted = exo?.volume == 0f,
-            backgroundAllowed = preferences().backgroundPlay,
-            service = LivePlaybackService.isForegroundActive
+            backgroundAllowed = !BuildConfig.IS_TV && preferences().backgroundPlay,
+            service = serviceActive
         )
     }
 

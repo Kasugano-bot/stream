@@ -314,7 +314,11 @@ object TwitchHlsMasterParser {
                     id = uniqueId,
                     name = finalName,
                     bitrate = kbps,
-                    sortOrder = sortOrder
+                    sortOrder = sortOrder,
+                    width = candidate.width,
+                    height = candidate.height,
+                    frameRate = candidate.frameRate,
+                    codecs = candidate.codecs.ifBlank { null }
                 ),
                 url = candidate.url,
                 category = candidate.category,

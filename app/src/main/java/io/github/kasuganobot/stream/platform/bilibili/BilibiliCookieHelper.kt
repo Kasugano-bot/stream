@@ -1,10 +1,10 @@
 package io.github.kasuganobot.stream.platform.bilibili
 
+import io.github.kasuganobot.stream.core.text.urlBase64
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.net.URLDecoder
-import java.util.Base64
 import java.util.Locale
 
 object BilibiliCookieHelper {
@@ -264,7 +264,7 @@ object BilibiliCookieHelper {
                 if (pad > 0) {
                     payload += "=".repeat(pad)
                 }
-                val jsonBytes = Base64.getUrlDecoder().decode(payload)
+                val jsonBytes = urlBase64.decode(payload)
                 val obj = BilibiliJson.parseObject(String(jsonBytes, Charsets.UTF_8))
                 val exp = obj.long("exp", 0L)
                 if (exp in MIN_VALID_EPOCH_SEC..MAX_VALID_EPOCH_SEC) {

@@ -252,28 +252,6 @@ private fun PlaybackDetailRows(
 
 private fun decimal(number: Float): String = String.format(Locale.ROOT, "%.1f", number)
 
-/** Keep the selected HLS URL stable even if the next segment arrives during a long press. */
-internal class AddressSelection<T : Any> {
-    var sample by mutableStateOf<T?>(null)
-        private set
-    var pinned by mutableStateOf(false)
-        private set
-
-    fun begin(data: T) {
-        if (!pinned) sample = data
-    }
-
-    fun finish(longPress: Boolean) {
-        if (pinned) return
-        if (longPress) pinned = sample != null else sample = null
-    }
-
-    fun resume() {
-        pinned = false
-        sample = null
-    }
-}
-
 @Composable
 private fun DetailLine(
     label: String, value: String, font: Int, color: Color = Color.White,

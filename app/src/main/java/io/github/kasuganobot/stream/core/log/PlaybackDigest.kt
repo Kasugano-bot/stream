@@ -239,8 +239,13 @@ internal class PlaybackDigest {
         private val LINE = Regex(
             """^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} I/Watch(Session|Net|Sample|Power|Mixed|Exit|Audio) \[[^\]\r\n]{1,80}]: """
         )
+        // Keep the legacy phone grammar. Only admit the release script's X.Y.Z-tv.N
+        // suffix, with bounded decimal fields, since the version is copied into public text.
+        private const val TV_VERSION = """[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}-tv\.[1-9][0-9]{0,8}"""
+        private const val RUN_HEADER = """run=(\d{13}) platform=([a-z]{1,12}) v=([0-9.]{1,20}|$TV_VERSION) """
+        private val PREFIX = Regex("^$RUN_HEADER")
         private val EVENT = Regex(
-            """^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} [IW]/WatchEvent \[[^\]\r\n]{1,80}]: run=(\d{13}) platform=([a-z]{1,12}) v=([0-9.]{1,20}) """
+            """^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} [IW]/WatchEvent \[[^\]\r\n]{1,80}]: $RUN_HEADER"""
         )
         // Do not carry arbitrary strings, URLs or user fields from old/multiline logs to the clipboard.
         private val numericKeys = """
@@ -305,7 +310,6 @@ internal class PlaybackDigest {
             }
         }
 
-        private val PREFIX = Regex("""^run=(\d{13}) platform=([a-z]{1,12}) v=([0-9.]{1,20}) """)
         private fun token(text: String, key: String): String? {
             val offset = if (text.startsWith("$key=")) 0 else {
                 val marker = text.indexOf(" $key=")

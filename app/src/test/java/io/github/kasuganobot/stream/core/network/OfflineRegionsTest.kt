@@ -9,7 +9,7 @@ import java.net.InetAddress
 
 class OfflineRegionsTest {
     private fun lookup(ip: String) = OfflineRegions.lookup(InetAddress.getByName(ip)) {
-        val path = "src/main/assets/regions.psip"
+        val path = "src/phone/assets/regions.psip"
         listOf(File(path), File("app/$path")).first(File::isFile).inputStream()
     }
 

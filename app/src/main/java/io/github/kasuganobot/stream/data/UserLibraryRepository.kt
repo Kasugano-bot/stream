@@ -6,6 +6,8 @@ import android.content.Context
 import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
+import androidx.annotation.RequiresApi
+import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.MutablePreferences
@@ -359,7 +361,7 @@ class UserLibraryRepository(
                 val freshFirstIdxByKey = HashMap<String, Int>(freshList.size * 2)
                 for (idx in freshList.indices) {
                     for (key in freshList[idx].identityKeys()) {
-                        freshFirstIdxByKey.putIfAbsent(key, idx)
+                        if (key !in freshFirstIdxByKey) freshFirstIdxByKey[key] = idx
                     }
                 }
                 val refreshed = current.map { saved ->
@@ -532,6 +534,7 @@ class UserLibraryRepository(
         fun deleteFile(file: File): Boolean = file.delete()
     }
 
+    @RequiresApi(26)
     internal class AndroidRecordingStorageAccess(
         private val context: Context
     ) : RecordingStorageAccess {
@@ -566,6 +569,7 @@ class UserLibraryRepository(
         }
     }
 
+    @RequiresApi(26)
     suspend fun deleteRecording(context: Context, item: RecordedVideoItem): Result<Unit> {
         return deleteRecording(item, AndroidRecordingStorageAccess(context))
     }
@@ -595,7 +599,7 @@ class UserLibraryRepository(
             val fileTargets = LinkedHashMap<String, File>()
             fun addFileTarget(file: File) {
                 val key = runCatching { file.canonicalFile.path }.getOrElse { file.absoluteFile.path }
-                fileTargets.putIfAbsent(key, file)
+                if (key !in fileTargets) fileTargets[key] = file
             }
 
             if (isFileUri) {
@@ -955,6 +959,7 @@ class UserLibraryRepository(
             "/mnt/runtime"
         )
 
+        @RequiresApi(26)
         internal fun probeFileAttributes(file: File): StoragePresence {
             return try {
                 Files.readAttributes(
@@ -976,6 +981,7 @@ class UserLibraryRepository(
             }
         }
 
+        @RequiresApi(26)
         internal fun probeDirectoryAccess(dir: File): DirectoryProbeState {
             val attrs = try {
                 Files.readAttributes(
@@ -1010,6 +1016,7 @@ class UserLibraryRepository(
             }
         }
 
+        @RequiresApi(26)
         internal fun probeNearestExistingAncestorAccess(file: File): DirectoryProbeState {
             val parent = file.parentFile ?: return DirectoryProbeState.INACCESSIBLE
             return when (probeDirectoryAccess(parent)) {
@@ -1044,6 +1051,7 @@ class UserLibraryRepository(
             }
         }
 
+        @RequiresApi(26)
         internal fun probeFileWith(
             fileExists: () -> Boolean,
             externalStorageStateProvider: () -> String?,
@@ -1193,7 +1201,7 @@ class UserLibraryRepository(
             val internalDirs = listOfNotNull(
                 runCatching { context.filesDir }.getOrNull(),
                 runCatching { context.cacheDir }.getOrNull(),
-                runCatching { context.dataDir }.getOrNull()
+                runCatching { ContextCompat.getDataDir(context) }.getOrNull()
             )
             if (internalDirs.any { isWithinDir(filePath, it) }) {
                 return false
@@ -1222,6 +1230,7 @@ class UserLibraryRepository(
                 filePath.contains("/Android/media/")
         }
 
+        @RequiresApi(26)
         internal fun isStorageRootAvailable(context: Context, file: File): Boolean {
             val filePath = normalizedPath(file)
 
@@ -1244,7 +1253,7 @@ class UserLibraryRepository(
             val internalRoots = listOfNotNull(
                 runCatching { context.filesDir }.getOrNull(),
                 runCatching { context.cacheDir }.getOrNull(),
-                runCatching { context.dataDir }.getOrNull()
+                runCatching { ContextCompat.getDataDir(context) }.getOrNull()
             )
             val matchedInternalRoot = internalRoots.firstOrNull { isWithinDir(filePath, it) }
             if (matchedInternalRoot != null) {
@@ -1504,30 +1513,16 @@ class UserLibraryRepository(
             }
 
             val keyOwner = HashMap<String, Int>(rooms.size * 2)
+            fun registerKey(key: String, index: Int) {
+                val owner = keyOwner.getOrPut(key) { index }
+                if (owner != index) union(owner, index)
+            }
             for (i in rooms.indices) {
                 val candidate = rooms[i]
                 val keys = candidate.identityKeys()
-                if (keys.isEmpty()) {
-                    val fKey = candidate.followKey
-                    val existingFollow = keyOwner.putIfAbsent(fKey, i)
-                    if (existingFollow != null) {
-                        union(existingFollow, i)
-                    }
-                } else {
-                    for (key in keys) {
-                        val existing = keyOwner.putIfAbsent(key, i)
-                        if (existing != null) {
-                            union(existing, i)
-                        }
-                    }
-                    val fKey = candidate.followKey
-                    if (fKey !in keys) {
-                        val existingFollow = keyOwner.putIfAbsent(fKey, i)
-                        if (existingFollow != null) {
-                            union(existingFollow, i)
-                        }
-                    }
-                }
+                for (key in keys) registerKey(key, i)
+                val followKey = candidate.followKey
+                if (followKey !in keys) registerKey(followKey, i)
             }
 
             val components = LinkedHashMap<Int, MutableList<Int>>(rooms.size)

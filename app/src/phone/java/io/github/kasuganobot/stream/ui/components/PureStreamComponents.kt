@@ -10,7 +10,6 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -62,7 +61,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.foundation.verticalScroll
@@ -72,7 +70,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
@@ -85,107 +82,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil3.compose.AsyncImage
-import coil3.network.NetworkHeaders
-import coil3.network.httpHeaders
-import coil3.request.ImageRequest
-import coil3.request.allowHardware
-import coil3.request.crossfade
-import coil3.size.Precision
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.Platform
-import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.ui.theme.ExpressiveMotionSpecs
 import io.github.kasuganobot.stream.ui.theme.LocalIsAmoledTheme
 import io.github.kasuganobot.stream.ui.theme.adaptiveBrandColor
 import io.github.kasuganobot.stream.ui.theme.brandColor
-import java.util.Locale
-
-object UiFormatters {
-    fun formatDurationClock(durationSec: Long): String {
-        val safe = durationSec.coerceAtLeast(0L)
-        val hours = safe / 3600L
-        val minutes = (safe % 3600L) / 60L
-        val seconds = safe % 60L
-        return if (hours > 0L) {
-            String.format(Locale.US, "%02d:%02d:%02d", hours, minutes, seconds)
-        } else {
-            String.format(Locale.US, "%02d:%02d", minutes, seconds)
-        }
-    }
-
-    fun formatByteSize(bytes: Long): String {
-        val safe = bytes.coerceAtLeast(0L)
-        return when {
-            safe >= 1_073_741_824L -> String.format(Locale.US, "%.2f GB", safe / 1_073_741_824.0)
-            safe >= 1_048_576L -> String.format(Locale.US, "%.1f MB", safe / 1_048_576.0)
-            safe >= 1024L -> String.format(Locale.US, "%.1f KB", safe / 1024.0)
-            else -> "$safe B"
-        }
-    }
-
-    fun formatMediaBitrate(bps: Long): String {
-        val safe = bps.coerceAtLeast(0L)
-        return when {
-            safe >= 1_000_000L -> String.format(Locale.US, "%.1f Mbps", safe / 1_000_000.0)
-            safe >= 1_000L -> String.format(Locale.US, "%d kbps", (safe + 500L) / 1_000L)
-            else -> "0 kbps"
-        }
-    }
-
-    fun formatNetworkSpeed(bytesPerSec: Long): String {
-        val safe = bytesPerSec.coerceAtLeast(0L)
-        return when {
-            safe >= 10L * 1_048_576L -> String.format(Locale.US, "%.1f MB/s", safe / 1_048_576.0)
-            safe >= 1_048_576L -> String.format(Locale.US, "%.2f MB/s", safe / 1_048_576.0)
-            safe >= 1_024L -> String.format(Locale.US, "%d KB/s", (safe + 512L) / 1_024L)
-            else -> "$safe B/s"
-        }
-    }
-
-    fun formatStreamTelemetryLabel(
-        mediaBitrateBps: Long,
-        networkBytesPerSec: Long
-    ): String {
-        return "码率 ${formatMediaBitrate(mediaBitrateBps)} · 网速 ${formatNetworkSpeed(networkBytesPerSec)}"
-    }
-
-    fun platformRoomShareUrl(platform: Platform, roomId: String): String = when (platform) {
-        Platform.BILIBILI -> "https://live.bilibili.com/$roomId"
-        Platform.HUYA -> "https://www.huya.com/$roomId"
-        Platform.DOUYU -> "https://www.douyu.com/$roomId"
-        Platform.DOUYIN -> "https://live.douyin.com/$roomId"
-        Platform.KUAISHOU -> "https://live.kuaishou.com/u/$roomId"
-        Platform.TWITCH -> "https://www.twitch.tv/$roomId"
-        Platform.KICK -> "https://kick.com/$roomId"
-    }
-
-    fun platformReferer(platform: Platform?): String = when (platform) {
-        Platform.BILIBILI -> "https://live.bilibili.com/"
-        Platform.HUYA -> "https://www.huya.com/"
-        Platform.DOUYU -> "https://www.douyu.com/"
-        Platform.DOUYIN -> "https://live.douyin.com/"
-        Platform.KUAISHOU -> "https://live.kuaishou.com/"
-        Platform.TWITCH -> "https://www.twitch.tv/"
-        Platform.KICK -> "https://kick.com/"
-        null -> "https://live.bilibili.com/"
-    }
-
-    /**
-     * Adjusts danmaku RGB color so dark messages remain readable on dark/AMOLED surfaces
-     * and white messages remain readable on light surfaces.
-     */
-    fun readableDanmakuColor(colorRgb: Int, isDarkSurface: Boolean): Color {
-        val raw = Color((0xFF000000L or (colorRgb.toLong() and 0xFFFFFFL)).toInt())
-        val lum = raw.luminance()
-        return when {
-            isDarkSurface && lum < 0.14f -> Color(0xFFE6EAFF)
-            !isDarkSurface && lum > 0.85f -> Color(0xFF283048)
-            else -> raw
-        }
-    }
-}
 
 fun copyTextToClipboard(context: Context, label: String, text: String, toastMsg: String = "已复制到剪贴板") {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
@@ -207,61 +110,28 @@ fun PlatformAsyncImage(
     contentScale: ContentScale = ContentScale.Crop,
     fallbackText: String = ""
 ) {
-    val context = LocalContext.current
-    val targetWidthPx = widthPx.coerceAtLeast(64)
-    val targetHeightPx = heightPx.coerceAtLeast(64)
-    val normalized = remember(url, targetWidthPx) {
-        NetworkClientFactory.normalizeImageUrl(url, widthPx = targetWidthPx)
-    }
-    var loadFailed by remember(normalized) { mutableStateOf(normalized.isBlank()) }
-
-    val accent = platform?.adaptiveBrandColor() ?: MaterialTheme.colorScheme.primary
-
-    Box(modifier = modifier) {
-        if (normalized.isNotBlank() && !loadFailed) {
-            val request = remember(normalized, platform, targetWidthPx, targetHeightPx) {
-                val headers = NetworkHeaders.Builder()
-                    .set("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
-                    .set("Referer", UiFormatters.platformReferer(platform))
-                    .build()
-                ImageRequest.Builder(context)
-                    .data(normalized)
-                    .httpHeaders(headers)
-                    .size(targetWidthPx, targetHeightPx)
-                    .precision(Precision.INEXACT)
-                    .allowHardware(true)
-                    .crossfade(true)
-                    .build()
-            }
-            AsyncImage(
-                model = request,
-                contentDescription = contentDescription,
-                contentScale = contentScale,
-                onError = { loadFailed = true },
-                modifier = Modifier.fillMaxSize()
-            )
-        } else {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.linearGradient(
-                            colors = listOf(
-                                accent.copy(alpha = 0.28f),
-                                MaterialTheme.colorScheme.surfaceContainerHigh
-                            )
+    PlatformThumbnail(url, contentDescription, modifier, platform, widthPx, heightPx, contentScale) {
+        val accent = platform?.adaptiveBrandColor() ?: MaterialTheme.colorScheme.primary
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.linearGradient(
+                        colors = listOf(
+                            accent.copy(alpha = 0.28f),
+                            MaterialTheme.colorScheme.surfaceContainerHigh
                         )
-                    ),
-                contentAlignment = Alignment.Center
-            ) {
-                if (fallbackText.isNotBlank()) {
-                    Text(
-                        text = fallbackText.take(2),
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f),
-                        fontWeight = FontWeight.Bold
                     )
-                }
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            if (fallbackText.isNotBlank()) {
+                Text(
+                    text = fallbackText.take(2),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f),
+                    fontWeight = FontWeight.Bold
+                )
             }
         }
     }

@@ -3,6 +3,8 @@ package io.github.kasuganobot.stream.platform.bilibili
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.network.readUtf8Limited
 import io.github.kasuganobot.stream.core.network.useCancellable
+import io.github.kasuganobot.stream.core.text.standardBase64
+import io.github.kasuganobot.stream.core.text.urlBase64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -16,7 +18,6 @@ import java.io.IOException
 import java.security.KeyFactory
 import java.security.spec.MGF1ParameterSpec
 import java.security.spec.X509EncodedKeySpec
-import java.util.Base64
 import javax.crypto.Cipher
 import javax.crypto.Mac
 import javax.crypto.spec.OAEPParameterSpec
@@ -418,7 +419,7 @@ class BilibiliSigner(
                 .replace("-----BEGIN PUBLIC KEY-----", "")
                 .replace("-----END PUBLIC KEY-----", "")
                 .replace(Regex("\\s+"), "")
-            val keyBytes = Base64.getDecoder().decode(cleanBase64)
+            val keyBytes = standardBase64.decode(cleanBase64)
             val publicKey = KeyFactory.getInstance("RSA").generatePublic(X509EncodedKeySpec(keyBytes))
             val oaepSpec = OAEPParameterSpec(
                 "SHA-256",
@@ -540,7 +541,7 @@ class BilibiliSigner(
                 if (pad > 0) {
                     payloadPart += "=".repeat(pad)
                 }
-                val jsonBytes = Base64.getUrlDecoder().decode(payloadPart)
+                val jsonBytes = urlBase64.decode(payloadPart)
                 val obj = BilibiliJson.parseObject(String(jsonBytes, Charsets.UTF_8))
                 obj.str("buvid").trim().ifEmpty { null }
             } catch (_: Exception) {

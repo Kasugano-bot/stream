@@ -1,5 +1,6 @@
 package io.github.kasuganobot.stream.platform.huya
 
+import io.github.kasuganobot.stream.core.media.rankedVideoQuality
 import io.github.kasuganobot.stream.core.model.DanmakuEvent
 import io.github.kasuganobot.stream.core.model.DanmakuType
 import io.github.kasuganobot.stream.core.model.LiveCategory
@@ -35,6 +36,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.UnknownHostException
@@ -687,6 +689,7 @@ class HuyaProtocolUnitTest {
 
         // 6) Verify resolveQualityIdForRank reuses 3s snapshot cache with 0 extra mp.huya.com requests
         assertEquals("4000", extractor.resolveQualityIdForRank("60066", 1))
+        assertEquals("2000", extractor.resolveQualityIdForRank("60066", 2, isTv = true))
         assertEquals(1, profileCalls.get())
 
         // 7) Advancing clock past 3_000ms refreshes mp.huya.com snapshot
@@ -1228,6 +1231,10 @@ class HuyaProtocolUnitTest {
             assertEquals(StreamFormat.HLS, momentReplay.format)
             assertEquals("https://vod.huya.com/554433_1080.m3u8", momentReplay.url)
             assertEquals(listOf("原画1080P", "超清"), momentReplay.qualities.map { it.name })
+            assertNull(extractor.resolveQualityIdForRank("660000", 2, isTv = true))
+            val balanced = rankedVideoQuality(momentReplay.qualities, 2, isTv = true)
+            val tvReplay = extractor.resolvePlayableStream("https://www.huya.com/660000?vid=554433", balanced?.id).getOrThrow()
+            assertEquals("https://vod.huya.com/554433_720.m3u8", tvReplay.url)
 
             // Search v=1 + page 2 strips cumulative prefix (start=20 -> drops first 20 items, returns 80021..80030)
             val page2Results = extractor.searchRooms("英雄联盟", page = 2).getOrThrow()

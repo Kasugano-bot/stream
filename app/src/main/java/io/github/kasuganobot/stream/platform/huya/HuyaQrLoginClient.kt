@@ -11,6 +11,7 @@ import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
 import io.github.kasuganobot.stream.core.text.LiveTextUtils
+import io.github.kasuganobot.stream.core.text.standardBase64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
@@ -32,7 +33,6 @@ import okhttp3.Response
 import java.io.IOException
 import java.net.URLEncoder
 import java.security.SecureRandom
-import java.util.Base64
 import java.util.Locale
 
 /**
@@ -320,7 +320,7 @@ class HuyaQrLoginClient(
             throw IOException("虎牙二维码图片不是有效 PNG 格式")
         }
 
-        val base64Png = Base64.getEncoder().encodeToString(pngBytes)
+        val base64Png = standardBase64.encode(pngBytes)
         val dataUri = "$DATA_URI_PNG_PREFIX$base64Png"
 
         val sessionState = QrSessionState(

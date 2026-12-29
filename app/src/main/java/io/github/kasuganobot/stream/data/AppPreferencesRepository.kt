@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import io.github.kasuganobot.stream.BuildConfig
 import io.github.kasuganobot.stream.core.model.AppPreferences
 import io.github.kasuganobot.stream.core.model.DanmakuConfig
 import io.github.kasuganobot.stream.core.model.Platform
@@ -36,6 +37,18 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
+
+private fun defaultPreferences(isTv: Boolean): AppPreferences =
+    if (!isTv) AppPreferences() else AppPreferences(
+        preferredQualityRank = 2,
+        highRefreshRate = false,
+        backgroundPlay = false,
+        autoPiP = false,
+        autoCheckUpdate = false,
+        danmakuConfig = DanmakuConfig(enabled = false, fontSizeSp = 18f, maxOnScreen = 24)
+    )
 
 @Serializable
 internal data class PendingBackupRestore(
@@ -50,13 +63,15 @@ private val Context.appPreferencesDataStore: DataStore<Preferences> by preferenc
 class AppPreferencesRepository(
     private val dataStore: DataStore<Preferences>,
     scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
-    preloadInitial: Boolean = false
+    preloadInitial: Boolean = false,
+    private val isTv: Boolean = false
 ) : PlatformAuthStore {
 
     constructor(context: Context) : this(
         dataStore = (context.applicationContext ?: context).appPreferencesDataStore,
         scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
-        preloadInitial = true
+        preloadInitial = true,
+        isTv = BuildConfig.IS_TV
     )
 
     private val stateLock = Any()
@@ -69,7 +84,11 @@ class AppPreferencesRepository(
     @Volatile
     internal var pendingRestoreReconciler: (suspend () -> Unit)? = null
 
-    private val _preferencesFlow = MutableStateFlow(AppPreferences())
+    private val defaults = defaultPreferences(isTv)
+    private val defaultFields by lazy {
+        json.encodeToJsonElement(AppPreferences.serializer(), defaults).jsonObject
+    }
+    private val _preferencesFlow = MutableStateFlow(defaults)
     val preferencesFlow: StateFlow<AppPreferences> = _preferencesFlow.asStateFlow()
 
     private val _cookiesFlow = MutableStateFlow<Map<Platform, String>>(emptyMap())
@@ -560,10 +579,20 @@ class AppPreferencesRepository(
     }
 
     private fun decodePreferences(prefs: Preferences): AppPreferences {
-        val raw = prefs[KEY_APP_PREFERENCES] ?: return AppPreferences()
+        val raw = prefs[KEY_APP_PREFERENCES] ?: return defaults
         return runCatching {
-            json.decodeFromString(AppPreferences.serializer(), raw)
-        }.getOrElse { AppPreferences() }
+            if (!isTv) return@runCatching json.decodeFromString(AppPreferences.serializer(), raw)
+            // A partial record must not silently pick up the phone defaults. Explicit
+            // choices, including rank zero and an enabled overlay, always win.
+            val stored = json.parseToJsonElement(raw).jsonObject
+            val fields = defaultFields.toMutableMap()
+            fields.putAll(stored)
+            val config = stored["danmakuConfig"] as? JsonObject
+            if (config != null) {
+                fields["danmakuConfig"] = JsonObject(defaultFields.getValue("danmakuConfig").jsonObject + config)
+            }
+            json.decodeFromJsonElement(AppPreferences.serializer(), JsonObject(fields))
+        }.getOrElse { defaults }
     }
 
     private fun decodePendingBackupRestore(prefs: Preferences): PendingBackupRestore? {

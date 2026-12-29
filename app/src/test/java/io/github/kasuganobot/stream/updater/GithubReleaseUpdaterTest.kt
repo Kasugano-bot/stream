@@ -43,6 +43,56 @@ class GithubReleaseUpdaterTest {
     @get:Rule
     val tempFolder = TemporaryFolder()
 
+    @Test
+    fun phoneUpdatesPagePastConsecutiveTvReleasesAndMislabelledLatest() = runBlocking {
+        for (status in listOf(200, 404)) {
+            val pages = mutableListOf<String>()
+            val tvOnly = """{"tag_name":"v2.0.0","assets":[{"name":"PureStream-TV-release.apk"}]}"""
+            val recent = (1..5).joinToString(",", "[", "]") { """{"tag_name":"v2.1.0-TV.$it"}""" }
+            val client = OkHttpClient.Builder().addInterceptor { chain ->
+                val request = chain.request()
+                val latest = request.url.encodedPath.endsWith("/latest")
+                val page = if (latest) "latest" else request.url.queryParameter("page") ?: "1"
+                pages.add(page)
+                val body = when (page) {
+                    "latest" -> tvOnly
+                    "1" -> recent
+                    else -> """[{"tag_name":"v1.5.1","assets":[{"name":"PureStream-v1.5.1-universal.apk",
+                        "browser_download_url":"https://example.org/app.apk"}]}]"""
+                }
+                Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                    .code(if (latest) status else 200).message("Test")
+                    .body(body.toResponseBody("application/json".toMediaType())).build()
+            }.build()
+            val updater = GithubReleaseUpdater(
+                context = TestCacheContext(tempFolder.newFolder("phone-$status")),
+                httpClient = client, currentVersionName = "1.4.10", apiBaseUrl = "https://api.github.com"
+            )
+            val info = updater.checkForUpdate("owner", "repo", "", force = true).getOrThrow()
+            assertTrue(info.hasUpdate)
+            assertEquals("v1.5.1", info.latestTagName)
+            assertEquals(listOf("latest", "1", "2"), pages)
+        }
+    }
+
+    @Test
+    fun phoneUpdatesExcludeTvTagsAssetsAndRenamedTvArchives() {
+        val phone = GithubReleaseUpdater.GithubReleaseDto(tagName = "v1.5.0")
+        val tv = phone.copy(tagName = "v1.6.0-tv.1", prerelease = true)
+        assertEquals(phone, GithubReleaseUpdater.selectNewestRelease(listOf(tv, phone)))
+        assertNull(GithubReleaseUpdater.selectNewestRelease(listOf(tv)))
+        val assets = listOf(
+            "PureStream-v1.6.0-tv.1-release.apk", "PureStream-v1.6.0-tv-release.apk",
+            "PureStream-TV-universal-release.apk", "PureStream-v1.5.0-universal-release.apk"
+        ).map { GithubReleaseUpdater.GithubAssetDto(name = it) }
+        assertEquals(listOf(assets.last()), GithubReleaseUpdater.rankCompatibleApkAssets(assets))
+        val file = tempFolder.newFile("universal.apk")
+        file.writeBytes(buildMinimalApkZipBytes(manifestBytes = buildBinaryAndroidManifest(packageName = "io.github.kasuganobot.stream.tv")))
+        val error = GithubReleaseUpdater.validateApkArchive(file, expectedPackage = "io.github.kasuganobot.stream")
+        assertTrue(error.orEmpty().contains("包名"))
+        assertNull(GithubReleaseUpdater.validateApkArchive(file, expectedPackage = "io.github.kasuganobot.stream.tv"))
+    }
+
     private class TestCacheContext(private val testCacheDir: File) : ContextWrapper(null) {
         override fun getCacheDir(): File = testCacheDir
         override fun getPackageName(): String = "io.github.kasuganobot.stream"

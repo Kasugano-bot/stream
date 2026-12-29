@@ -142,10 +142,10 @@ object FollowGroups {
         }
         if (isMeaningfulRoomAlias(room.realRoomId)) {
             val realKey = "$prefix${room.realRoomId.trim()}".lowercase(Locale.ROOT)
-            ranked.putIfAbsent(realKey, 1)
+            if (realKey !in ranked) ranked[realKey] = 1
         }
         for (aliasKey in room.identityKeys()) {
-            ranked.putIfAbsent(aliasKey, 2)
+            if (aliasKey !in ranked) ranked[aliasKey] = 2
         }
         return ranked
     }
@@ -276,7 +276,7 @@ object FollowGroups {
                     if (settledKey[keyId]) continue
                     settledKey[keyId] = true
                     val state = node.state
-                    keys.putIfAbsent(keyStrings[keyId], state.target)
+                    if (keyStrings[keyId] !in keys) keys[keyStrings[keyId]] = state.target
                     val start = keyHead[keyId]
                     val end = keyHead[keyId + 1]
                     for (edgeIdx in start until end) {
