@@ -441,6 +441,7 @@ class StreamPlayerController internal constructor(
         set(value) {
             field = value
             syncAwaitingNetworkRestoreState()
+            if (value) networkRestoreGate.waiting()
         }
     private var lastErrorWasNetworkRelated: Boolean = false
     private var liveEdgeResyncInFlight: Boolean = false
@@ -466,6 +467,11 @@ class StreamPlayerController internal constructor(
     private var registeredNetworkCallback: ConnectivityManager.NetworkCallback? = null
     private val defaultNetwork = DefaultNetworkValidation<Network>()
     internal val validatedNetwork = defaultNetwork.validated
+    private val networkRestoreGate = NetworkRestoreGate<Network>(
+        controllerScope,
+        { !released && (pendingResyncAfterNetworkRestore || (stallWatchdogExhausted && userWantsPlay)) },
+        ::handleNetworkRestoredOnMain
+    )
 
     private val videoFrameMetadataListener = VideoFrameMetadataListener { presentationTimeUs, _, _, _ ->
         onVideoFrameRendered(presentationTimeUs)
@@ -546,6 +552,7 @@ class StreamPlayerController internal constructor(
                     }
                     hasEnteredReadyForAttempt = true
                     cancelRecoveredBufferingRefresh()
+                    networkRestoreGate.reset()
                     pendingResyncAfterNetworkRestore = false
                     lastErrorWasNetworkRelated = false
                     bufferingStallJob?.cancel()
@@ -958,8 +965,8 @@ class StreamPlayerController internal constructor(
     }
 
     /**
-     * Triggered when network connectivity is restored (either via internal [ConnectivityManager.NetworkCallback]
-     * or external host callback). Automatically resyncs the live edge if `userWantsPlay == true` and
+     * An explicit host signal can request immediate recovery. System callbacks go through
+     * [NetworkRestoreGate] to avoid retrying before DNS is available. Resync the live edge if
      * playback previously failed due to a network outage or stall cap exhaustion.
      */
     fun onNetworkRestored() {
@@ -1019,9 +1026,7 @@ class StreamPlayerController internal constructor(
                     controllerScope.launch {
                         resetFlvStallBurst()
                         monitor?.networkChanged("netAvailable")
-                    }
-                    if (pendingResyncAfterNetworkRestore || stallWatchdogExhausted) {
-                        onNetworkRestored()
+                        networkRestoreGate.available(network)
                     }
                 }
 
@@ -1032,19 +1037,18 @@ class StreamPlayerController internal constructor(
                     val validated = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
                         networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
                     if (!defaultNetwork.update(network, validated)) return
-                    if (validated) {
-                        controllerScope.launch { monitor?.networkChanged("netValidated") }
-                        if (pendingResyncAfterNetworkRestore || stallWatchdogExhausted) {
-                            onNetworkRestored()
-                        }
-                    } else {
-                        controllerScope.launch { monitor?.networkChanged("netUnvalidated") }
+                    controllerScope.launch {
+                        monitor?.networkChanged(if (validated) "netValidated" else "netUnvalidated")
+                        networkRestoreGate.validationChanged(network, validated)
                     }
                 }
 
                 override fun onLost(network: Network) {
-                    controllerScope.launch { monitor?.networkChanged("netLost") }
                     defaultNetwork.lost(network)
+                    controllerScope.launch {
+                        monitor?.networkChanged("netLost")
+                        networkRestoreGate.lost(network)
+                    }
                 }
             }
             cm.registerDefaultNetworkCallback(callback)
@@ -1134,6 +1138,7 @@ class StreamPlayerController internal constructor(
         manualLineSelection: Boolean = false
     ) {
         if (released) return
+        networkRestoreGate.reset()
         if (roomTitle != null || roomSubtitle != null || roomArtworkUri != null) {
             val prevMeta = _roomMetadata.value
             updateRoomMetadata(
@@ -1236,6 +1241,7 @@ class StreamPlayerController internal constructor(
 
     fun play() {
         if (released || _currentStream.value == null) return
+        networkRestoreGate.reset()
         val pausedSince = pausedOrInterruptedSinceMs
         val pausedMs = if (pausedSince >= 0L) {
             (clockMs() - pausedSince).coerceAtLeast(0L)
@@ -1276,6 +1282,7 @@ class StreamPlayerController internal constructor(
     fun pause() = pauseInternal(fromMediaControl = false)
 
     private fun pauseInternal(fromMediaControl: Boolean) {
+        networkRestoreGate.reset()
         setMediaResumeWindow(fromMediaControl)
         if (_currentStream.value != null && pausedOrInterruptedSinceMs < 0L) {
             pausedOrInterruptedSinceMs = clockMs()
@@ -1346,6 +1353,7 @@ class StreamPlayerController internal constructor(
     fun reload() {
         if (released) return
         val stream = _currentStream.value ?: return
+        networkRestoreGate.reset()
         userWantsPlay = true
         pausedOrInterruptedSinceMs = -1L
         pendingResyncAfterAudioFocusGain = false
@@ -1441,6 +1449,8 @@ class StreamPlayerController internal constructor(
         stallRefresh = null
         stallWatchdogExhausted = false
         val wasAwaitingNetworkRestore = pendingResyncAfterNetworkRestore
+        // Keep transient errors covered by the network wait until they are cleared.
+        _playerError.value = null
         pendingResyncAfterNetworkRestore = false
         lastErrorWasNetworkRelated = false
         if (wasAwaitingNetworkRestore ||
@@ -1459,7 +1469,6 @@ class StreamPlayerController internal constructor(
         smoothRenderStartedAtMs = -1L
         lastVideoFrameAtMs = clockMs()
         _stallRecoveryNotice.value = null
-        _playerError.value = null
 
         // Synchronously halt & flush ExoPlayer so 0 ms of stale pre-call/pre-pause buffer can play
         liveEdgeResyncInFlight = true
@@ -1658,6 +1667,7 @@ class StreamPlayerController internal constructor(
 
     /** Clear the fast-start source and its renewer while keeping the room's monitor. */
     internal fun discardStream() {
+        networkRestoreGate.reset()
         setMediaResumeWindow(false)
         monitor?.detach()
         resetBackgroundTracks()
@@ -2021,6 +2031,7 @@ class StreamPlayerController internal constructor(
 
     fun release() {
         if (released) return
+        networkRestoreGate.reset()
         endMonitoring("release")
         setMediaResumeWindow(false)
         resetBackgroundTracks()
@@ -4429,8 +4440,8 @@ class StreamPlayerController internal constructor(
         cancelStallRefresh()
         cancelStallWatchdogJobs()
         _stallRecoveryNotice.value = null
-        _isPlaying.value = false
         _isBuffering.value = true
+        _isPlaying.value = false
         _playerError.value = null
 
         pendingAsyncPlayJob?.cancel()
@@ -4563,15 +4574,16 @@ class StreamPlayerController internal constructor(
         resetCatchUpPlaybackSpeed(cancelPollJob = true)
         resetStreamTelemetryState()
         _stallRecoveryNotice.value = null
-        _isBuffering.value = false
-        _isPlaying.value = false
-        userWantsPlay = false
-        lastKnownExoPlayWhenReady = false
         lastErrorWasNetworkRelated = isNetworkError
         pendingResyncAfterNetworkRestore = awaitNetworkRestore &&
             isNetworkError &&
             onRenewResultCallback != null &&
             _currentStream.value != null
+        if (!pendingResyncAfterNetworkRestore) networkRestoreGate.reset()
+        _isBuffering.value = false
+        _isPlaying.value = false
+        userWantsPlay = false
+        lastKnownExoPlayWhenReady = false
         currentPlaybackState = Player.STATE_IDLE
         _exoPlayer.value?.let { exo ->
             hlsTapHub.markPlaybackStoppingOrSwitching()

@@ -33,6 +33,7 @@ python3 scripts/build-ip-regions.py /path/to/ip2region/data
 | Twitch 和 Kick 线路 | 在常用网络下各找一个正在直播的频道，看几分钟。如遇故障，可一并说明是开播慢、卡住还是完全连不上。 | `firstFrameMs`、`listMs`、`segMs`、`slowSeg`、`api{…}`、`cdn{…}` |
 | 画中画停止后能否重新播放 | 轻点小窗，选择「停止播放」，确认小窗仍在。再选「开始播放」，检查画面和声音是否恢复。最后关闭小窗，确认播放结束。 | 同一 `run` 的 `WatchEvent`、`view=PIP`、`state` 和 `endReason` |
 | 锁屏后听播中断 | 在直播间「更多」打开「只听声音」和「后台播放」。保留日常省电设置，锁屏听 10 分钟以上，解锁后再退房。若听到中断，记下大致时间。 | `offListenMs`、`offAudioAdvanced`、`offAudioFlat`、`offPauseMs`、`offBufferMs`、`offSuppressedMs`、`WatchExit` |
+| 后台断网后不再出声 | 开启后台播放，回到桌面，短暂断网后恢复。先在桌面确认是否续播，再切回应用。若主动暂停过，请同时说明。 | `netLost`、`netAvailable`、`netValidated`、`fgs`、`stopCause`、`mediaAction`、`audioOut` |
 
 不用特意进行跑分或关掉系统省电功能。记录来自实际播放，网络统计也只读取已有请求。没有观看某个平台时，不会额外连接该平台做诊断。
 

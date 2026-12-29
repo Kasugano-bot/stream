@@ -41,7 +41,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
@@ -5347,6 +5349,103 @@ class StreamPlayerControllerTest {
             assertFalse(LivePlaybackService.computeNotificationPlaybackActive(controller))
         } finally {
             serviceController.release()
+            controller.release()
+        }
+    }
+
+    @Test
+    fun `background service never stops between an early isPlaying callback and network recovery`() =
+        checkServiceDuringEof(fromBuffering = false)
+
+    @Test
+    fun `background service never stops when buffering goes directly to a recoverable EOF`() =
+        checkServiceDuringEof(fromBuffering = true)
+
+    private fun checkServiceDuringEof(fromBuffering: Boolean) = runTest {
+        val main = StandardTestDispatcher(testScheduler)
+        val immediate = UnconfinedTestDispatcher(testScheduler)
+        val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null), callFactory = dummyCallFactory,
+            mainDispatcher = main, ioDispatcher = main,
+            exoPlayerFactory = { player.proxy },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+        val service = LivePlaybackServiceController(
+            ContextWrapper(null), controller, initialBackgroundPlay = true,
+            initialRoomActive = true, scope = backgroundScope
+        )
+        val stops = mutableListOf<String>()
+        var reads = 0
+        val updates = PlaybackServiceUpdates(this, main) {
+            reads++
+            service.stopCause()?.let(stops::add)
+        }
+        val observers = mutableListOf<kotlinx.coroutines.Job>()
+        try {
+            val stream = sampleStream(url = "https://example.com/restore.flv", format = StreamFormat.FLV)
+            val firstAttempt = CompletableDeferred<StreamRenewResult>()
+            var attempts = 0
+            var result: StreamRenewResult = StreamRenewResult.TransientError("offline", isNetworkError = true)
+            controller.playStream(stream, onRenewStreamResult = {
+                if (++attempts == 1) firstAttempt.await() else result
+            })
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            controller.setHostForegroundState(false)
+            if (fromBuffering) {
+                player.emitPlaybackState(Player.STATE_BUFFERING)
+                player.emitIsPlaying(false)
+            }
+            runCurrent()
+            listOf(controller.isPlaying, controller.isBuffering, controller.isAwaitingNetworkRestore,
+                controller.wantsActivePlayback, controller.playerError, controller.exoPlayer).forEach { flow ->
+                observers += backgroundScope.launch(immediate) { flow.collect { updates.request() } }
+            }
+            runCurrent()
+            assertEquals("One read for simultaneous observer starts", 1, reads)
+            // Media3 exposes the new playbackState before delivering individual callbacks.
+            player.playbackState = Player.STATE_ENDED
+            if (!fromBuffering) {
+                player.emitIsPlaying(false)
+                assertEquals("A synchronous decision here would kill playback", "ended", service.stopCause())
+            }
+            player.emitPlaybackState(Player.STATE_ENDED)
+            runCurrent()
+            assertEquals(1, attempts)
+            assertTrue(stops.toString(), stops.isEmpty())
+            firstAttempt.complete(result)
+            runCurrent()
+            advanceTimeBy(1_501)
+            runCurrent()
+            assertEquals(2, attempts)
+            assertTrue(controller.isAwaitingNetworkRestore.value)
+            assertTrue(stops.toString(), stops.isEmpty())
+
+            result = StreamRenewResult.Success(stream)
+            controller.onNetworkRestored()
+            runCurrent()
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            runCurrent()
+            assertTrue(player.playWhenReady)
+            assertFalse(controller.isAwaitingNetworkRestore.value)
+            assertTrue(stops.toString(), stops.isEmpty())
+
+            result = StreamRenewResult.Unavailable(LiveStatus.OFFLINE)
+            player.emitPlaybackState(Player.STATE_ENDED)
+            runCurrent()
+            assertEquals("Only a confirmed end should stop the service", listOf("playbackFailed"), stops)
+            val beforeCancel = reads
+            updates.request()
+            updates.cancel()
+            runCurrent()
+            assertEquals("Destroy cancels pending notification work", beforeCancel, reads)
+        } finally {
+            observers.forEach { it.cancel() }
+            updates.cancel()
+            service.release()
             controller.release()
         }
     }

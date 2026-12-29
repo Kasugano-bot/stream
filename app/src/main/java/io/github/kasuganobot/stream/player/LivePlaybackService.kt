@@ -28,6 +28,7 @@ import io.github.kasuganobot.stream.R
 import io.github.kasuganobot.stream.core.log.AppLog
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -168,6 +169,32 @@ class LiveSessionForwardingPlayer(
     }
 }
 
+/**
+ * A player callback can expose ENDED before the same callback has started its EOF retry.
+ * A service lost here cannot be restarted from the background. Wait for the current main
+ * thread callback to finish and re-read the live state instead of queuing a stop reason.
+ */
+internal class PlaybackServiceUpdates(
+    private val scope: CoroutineScope,
+    private val dispatcher: CoroutineDispatcher = Dispatchers.Main,
+    private val applyCurrentState: () -> Unit
+) {
+    private var pending: Job? = null
+
+    fun request() {
+        if (pending?.isActive == true) return
+        pending = scope.launch(dispatcher) {
+            pending = null
+            applyCurrentState()
+        }
+    }
+
+    fun cancel() {
+        pending?.cancel()
+        pending = null
+    }
+}
+
 /** A fresh start requires a visible host. The wider retention rules only apply to an existing service. */
 internal data class PlaybackServiceState(
     val backgroundEnabled: Boolean,
@@ -256,7 +283,8 @@ class LivePlaybackServiceController(
                 playerController.exoPlayer, playerController.wantsActivePlayback,
                 playerController.isAudioFocusInterrupted, playerController.isAwaitingAudioFocusResume,
                 playerController.isHostInForeground, playerController.playerError,
-                playerController.isPlaying, playerController.isBuffering, playerController.isAwaitingNetworkRestore
+                playerController.isPlaying, playerController.isBuffering, playerController.isAwaitingNetworkRestore,
+                playerController.currentStream
             ) { Unit }.collect { syncServiceLifecycle() }
         }
     }
@@ -380,6 +408,7 @@ class LivePlaybackServiceController(
 class LivePlaybackService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val updates = PlaybackServiceUpdates(serviceScope) { applyCurrentState() }
     private var observerJob: Job? = null
     private var observedController: StreamPlayerController? = null
     private var mediaSession: MediaSession? = null
@@ -474,6 +503,7 @@ class LivePlaybackService : Service() {
     }
 
     override fun onDestroy() {
+        updates.cancel()
         if (activeInstance === this) {
             isForegroundActive = false
             LivePlaybackServiceController.activeController?.playerController?.monitor?.service("serviceDestroyed")
@@ -494,13 +524,18 @@ class LivePlaybackService : Service() {
     }
 
     internal fun refreshSessionAndNotification() {
-        if (!isForegroundActive) return
+        if (isForegroundActive && activeInstance === this) updates.request()
+    }
+
+    private fun applyCurrentState() {
+        if (!isForegroundActive || activeInstance !== this) return
         val controller = LivePlaybackServiceController.activeController
         val cause = controller?.stopCause()
         if (controller == null || cause != null) {
             stopForegroundAndSelf(cause ?: "noController")
             return
         }
+        ensureStateObservers(controller)
         syncMediaSessionWithCurrentPlayer()
         updateForegroundNotification()
     }
@@ -510,48 +545,14 @@ class LivePlaybackService : Service() {
         if (observerJob?.isActive == true && observedController === pc) return
         observerJob?.cancel()
         observedController = pc
+        // The controller already observes all lifecycle inputs, including player replacement.
         observerJob = serviceScope.launch {
-            launch {
-                pc.exoPlayer.collect {
-                    val cause = controller.stopCause()
-                    if (cause != null) {
-                        stopForegroundAndSelf(cause)
-                    } else if (isForegroundActive) {
-                        syncMediaSessionWithCurrentPlayer()
-                        updateForegroundNotification()
-                    }
-                }
-            }
-            launch {
-                pc.roomMetadata.collect {
+            pc.roomMetadata.collect {
+                if (activeInstance === this@LivePlaybackService && isForegroundActive &&
+                    LivePlaybackServiceController.activeController === controller
+                ) {
                     forwardingPlayer?.notifyMetadataChanged()
-                    if (isForegroundActive && controller.shouldKeepServiceRunning()) {
-                        updateForegroundNotification()
-                    }
-                }
-            }
-            launch {
-                combine(
-                    combine(
-                        pc.isPlaying,
-                        pc.isBuffering,
-                        pc.currentStream,
-                        pc.playerError
-                    ) { _, _, _, _ -> Unit },
-                    combine(
-                        pc.wantsActivePlayback,
-                        pc.isAudioFocusInterrupted,
-                        pc.isAwaitingAudioFocusResume,
-                        pc.isAwaitingNetworkRestore,
-                        pc.isHostInForeground
-                    ) { _, _, _, _, _ -> Unit }
-                ) { _, _ -> Unit }.collect {
-                    val cause = controller.stopCause()
-                    if (cause != null) {
-                        stopForegroundAndSelf(cause)
-                    } else if (isForegroundActive) {
-                        updateForegroundNotification()
-                    }
+                    refreshSessionAndNotification()
                 }
             }
         }
@@ -600,6 +601,7 @@ class LivePlaybackService : Service() {
     internal fun stopForegroundAndSelf(cause: String) {
         if (!isForegroundActive || activeInstance !== this) return
         isForegroundActive = false
+        updates.cancel()
         observerJob?.cancel()
         observerJob = null
         LivePlaybackServiceController.activeController?.playerController?.monitor?.service("serviceStopRequested", cause)
