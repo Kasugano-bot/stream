@@ -31,6 +31,25 @@ class TvSearchInputTest {
     }
 
     @Test
+    fun remoteKeysKeepFullCharactersFromImeAndHistory() {
+        val browser = TvBrowser(Platform.BILIBILI)
+        browser.eraseSearchKey()
+        assertEquals("", browser.query)
+        browser.query = "主播🌙"
+        browser.eraseSearchKey()
+        browser.appendSearchKey('6')
+        assertEquals("主播6", browser.query)
+        val history = "x".repeat(127) + "🌙"
+        browser.query = history
+        browser.appendSearchKey('8')
+        assertEquals(history, browser.query)
+        browser.eraseSearchKey()
+        browser.appendSearchKey('A')
+        browser.appendSearchKey('9')
+        assertEquals("x".repeat(127) + "A", browser.query)
+    }
+
+    @Test
     fun boundaryNeverSplitsASurrogatePair() {
         val prefix = "x".repeat(127)
         assertEquals(prefix, paste("", prefix + "🌙直播"))

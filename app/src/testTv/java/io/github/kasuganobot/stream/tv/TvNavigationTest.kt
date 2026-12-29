@@ -23,6 +23,16 @@ class TvNavigationTest {
         assertEquals("io.github.kasuganobot.stream.tv", BuildConfig.APPLICATION_ID)
     }
 
+    @Test fun dialogDensityFitsTheUsableWindowAfterSystemInsets() {
+        // 960×540 at 240 dpi has 504 usable pixels below the dialog's status bar.
+        val dialog = tvWindowDensity(960, 504, 1.3f)
+        assertEquals(504f / 540, dialog.density, 0.0001f)
+        assertEquals(1.15f, dialog.fontScale, 0.0001f)
+        assertEquals(1f, tvWindowDensity(960, 540, 1f).density, 0.0001f)
+        assertEquals(640f / 760, tvWindowDensity(640, 480, 1f).density, 0.0001f)
+        assertEquals(4f, tvWindowDensity(3840, 2160, 1f).density, 0.0001f)
+    }
+
     @Test fun aLinkOrPrefixOverridesOnlyTheChosenPlatform() {
         assertEquals(DirectRoomTarget(Platform.TWITCH, "abc_123"), tvDirectTarget(" abc_123 ", Platform.TWITCH))
         assertEquals(DirectRoomTarget(Platform.HUYA, "1234"), tvDirectTarget("虎牙:1234", Platform.KICK))

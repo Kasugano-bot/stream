@@ -44,7 +44,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.kasuganobot.stream.core.model.DirectRoomTarget
 import io.github.kasuganobot.stream.ui.StreamUiBridge
 
-private const val TV_QUERY_LIMIT = 128
+internal const val TV_QUERY_LIMIT = 128
 
 // Compose 1.12 rejects a whole oversized IME edit. Keep the start of pasted room links and
 // preserve any existing text after the selection, including when the edit contains emoji.
@@ -155,7 +155,7 @@ internal fun TvSearch(bridge: StreamUiBridge, browser: TvBrowser, direct: (Direc
                                 Modifier.weight(1f).tvRowEdges(index == 0, index == row.lastIndex && history.isEmpty()),
                                 compact = true
                             ) {
-                                if (browser.query.length < TV_QUERY_LIMIT) browser.query += if (char == ' ') " " else label
+                                browser.appendSearchKey(if (upper) char.uppercaseChar() else char)
                             }
                         }
                     }
@@ -164,7 +164,7 @@ internal fun TvSearch(bridge: StreamUiBridge, browser: TvBrowser, direct: (Direc
                     TvButton("case", if (upper) "小写 abc" else "大写 ABC", Modifier.weight(1f), compact = true) { upper = !upper }
                     TvButton("clear", "清空", Modifier.weight(1f), compact = true) { browser.query = "" }
                     TvButton("erase", "删除", Modifier.weight(1f), Icons.AutoMirrored.Outlined.Backspace, compact = true) {
-                        browser.query = browser.query.dropLast(1)
+                        browser.eraseSearchKey()
                     }
                 }
                 Spacer(Modifier.height(4.dp))

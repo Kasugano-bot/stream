@@ -13,7 +13,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -39,6 +39,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -110,8 +111,14 @@ private fun Setting(id: String, title: String, value: String, onClick: () -> Uni
 @Composable
 internal fun TvModal(initial: String, onDismiss: () -> Unit, content: @Composable () -> Unit) {
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        CompositionLocalProvider(LocalTvFocus provides remember(initial) { TvFocus(initial) }) {
-            Box(Modifier.fillMaxSize().background(Ink.copy(alpha = 0.86f)), contentAlignment = Alignment.Center) {
+        BoxWithConstraints(
+            Modifier.fillMaxSize().background(Ink.copy(alpha = 0.86f)), contentAlignment = Alignment.Center
+        ) {
+            val density = tvWindowDensity(constraints.maxWidth, constraints.maxHeight, LocalDensity.current.fontScale)
+            CompositionLocalProvider(
+                LocalDensity provides density,
+                LocalTvFocus provides remember(initial) { TvFocus(initial) }
+            ) {
                 content()
             }
         }
@@ -266,6 +273,7 @@ internal fun TvSettings(bridge: StreamUiBridge) {
 @Composable
 private fun TvQrLogin(bridge: StreamUiBridge, platform: Platform, onClose: () -> Unit) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val focus = LocalTvFocus.current
     var nonce by remember { mutableIntStateOf(0) }
     var image by remember { mutableStateOf<ImageBitmap?>(null) }
     var status by remember { mutableStateOf("") }
@@ -292,6 +300,8 @@ private fun TvQrLogin(bridge: StreamUiBridge, platform: Platform, onClose: () ->
                             QrPollStatus.ScannedWaitingConfirm -> status = "已扫码，请在手机上确认登录"
                             is QrPollStatus.Success -> {
                                 success = true
+                                // Refresh may own focus when it disappears. Keep OK actionable.
+                                focus.pending = "close"
                                 status = "已登录${platform.displayName}"
                                 break
                             }

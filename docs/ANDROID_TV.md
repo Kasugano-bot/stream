@@ -78,7 +78,7 @@
 
 筛选测试用于开发时快速验证，完整 CI 会运行所有共享测试、电视专用测试、实网探测、Lint 和 R8。省略 `--tv` 时默认构建手机版。安装包与同名 `.sha256` 校验文件保存在 `dist/`。发版前同步更新 `app/build.gradle.kts` 中的 `tvVersionName`、`tvVersionCode` 和更新日志。
 
-以下命令适用于已连接且获得调试授权的测试设备。连接多台时请在 `adb` 后加 `-s 设备序列号`。
+以下命令适用于已连接且获得调试授权的测试设备。先用 `adb devices -l` 核对设备。使用模拟器时，再用 `adb -s 设备序列号 emu avd name` 和 `adb -s 设备序列号 shell getprop ro.build.version.sdk` 核对名称与系统版本。多台设备并行时，可在以下命令的 `adb` 后加 `-t 连接编号`，编号取自本次连接的 `transport_id`。设备重新连接后应重新核对。
 
 ```bash
 adb install -r dist/PureStream-v1.5.0-tv.1-release.apk
@@ -90,3 +90,5 @@ adb shell am start -n io.github.kasuganobot.stream.tv/io.github.kasuganobot.stre
 ```
 
 发布前至少检查一次 Android 6 普通桌面、一次 Android TV 13 桌面，并测试 4∶3 和 16∶9 屏幕。全程只用方向、确定和返回键完成选台、换台、画质设置、返回定位、重新进入和退出。模拟器须无头静音运行。硬件解码、厂商遥控器长按、投影画面裁边和持续播放温度仍需在目标设备验证。
+
+低分辨率设备还应检查独立弹窗。以 960 × 540、240 dpi 的系统为例，打开扫码窗口后应同时看见二维码、说明、「返回」和「刷新二维码」。左右键应能切换两个按钮。打开合并备份、清空历史等确认窗口时，焦点应先落在「取消」。

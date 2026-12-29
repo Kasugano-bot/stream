@@ -77,6 +77,16 @@ internal class TvBrowser(platform: Platform) {
     var interacted by mutableStateOf(false)
     val searchInput get() = tab == TvTab.SEARCH && source.keyword.isEmpty()
 
+    fun appendSearchKey(key: Char) {
+        // Never truncate an existing history entry to make room for a digit.
+        if (editor.text.length < TV_QUERY_LIMIT) query += key
+    }
+
+    fun eraseSearchKey() {
+        val value = query
+        if (value.isNotEmpty()) query = value.substring(0, Character.offsetByCodePoints(value, value.length, -1))
+    }
+
     fun applyStartupPlatform(platform: Platform) {
         if (!interacted && request == 0 && platform != source.platform) setSource(TvSource(platform))
     }
@@ -137,13 +147,17 @@ internal class TvBrowser(platform: Platform) {
     }
 }
 
+// Projectors can report a phone density on a small panel. Each Android window has
+// its own constraints and LocalDensity. Base both the activity and dialogs on pixels.
+internal fun tvWindowDensity(widthPx: Int, heightPx: Int, fontScale: Float): Density {
+    val scale = minOf(widthPx / 760f, heightPx / 540f).coerceAtLeast(0.5f)
+    return Density(scale, fontScale.coerceIn(0.95f, 1.15f))
+}
+
 @Composable
 internal fun TvApp(bridge: StreamUiBridge, onExit: () -> Unit) {
-    // Some projectors report a phone density for a 720p panel. Scale the UI to the actual
-    // window. Leave video sizing to Media3, including for 4:3 and ultrawide displays.
     BoxWithConstraints(Modifier.fillMaxSize().background(Ink)) {
-        val scale = minOf(constraints.maxWidth / 760f, constraints.maxHeight / 540f).coerceAtLeast(0.5f)
-        val density = Density(scale, LocalDensity.current.fontScale.coerceIn(0.95f, 1.15f))
+        val density = tvWindowDensity(constraints.maxWidth, constraints.maxHeight, LocalDensity.current.fontScale)
         val browser = remember(bridge) { TvBrowser(bridge.preferences.value.defaultPlatform) }
         CompositionLocalProvider(LocalDensity provides density, LocalTvFocus provides browser.focus) {
             TvContent(bridge, browser, onExit)
@@ -233,7 +247,7 @@ private fun TvHome(
                             browser.select(TvTab.SEARCH)
                             browser.query = ""
                         }
-                        browser.query = (browser.query + digit).take(128)
+                        browser.appendSearchKey(digit.digitToChar())
                         browser.focus.pending = "direct"
                     }
                     true
