@@ -66,6 +66,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -326,7 +327,9 @@ private fun FavoriteRoom(
     onEnter: () -> Unit,
     onManage: () -> Unit
 ) {
-    val action = Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).combinedClickable(
+    val action = Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).semantics {
+        if (!showStatus) stateDescription = room.status.favoriteLabel
+    }.combinedClickable(
         onClickLabel = "进入直播间", onClick = onEnter,
         onLongClickLabel = "管理关注", onLongClick = onManage
     )
@@ -377,13 +380,15 @@ private fun FavoriteCaption(room: LiveRoom, name: String, modifier: Modifier) {
     }
 }
 
-@Composable
-private fun FavoriteStatus(status: LiveStatus, overlay: Boolean) {
-    val label = when (status) {
+private val LiveStatus.favoriteLabel: String
+    get() = when (this) {
         LiveStatus.LIVE -> FavoriteStatusFilter.LIVE.label
         LiveStatus.REPLAY -> FavoriteStatusFilter.REPLAY.label
         LiveStatus.OFFLINE -> FavoriteStatusFilter.OFFLINE.label
     }
+
+@Composable
+private fun FavoriteStatus(status: LiveStatus, overlay: Boolean) {
     val style = if (overlay) Modifier.background(Color.Black.copy(alpha = 0.68f), CircleShape)
         .padding(horizontal = 8.dp, vertical = 3.dp) else Modifier
     Row(style, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -391,7 +396,7 @@ private fun FavoriteStatus(status: LiveStatus, overlay: Boolean) {
             Box(Modifier.size(6.dp).background(if (overlay) Color(0xFF49E6AD) else Color(0xFF12AB7A), CircleShape))
         }
         Text(
-            label, style = if (overlay) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium,
+            status.favoriteLabel, style = if (overlay) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium,
             color = if (overlay) Color.White else MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1
         )
     }

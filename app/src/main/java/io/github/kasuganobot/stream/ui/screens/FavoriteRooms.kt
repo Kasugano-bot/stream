@@ -1,8 +1,8 @@
 package io.github.kasuganobot.stream.ui.screens
 
+import io.github.kasuganobot.stream.core.model.FollowGroups
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.LiveStatus
-import io.github.kasuganobot.stream.core.model.buildRoomIdentityIndex
 import io.github.kasuganobot.stream.core.model.followKey
 
 internal fun List<LiveRoom>.orderedFavorites(): List<LiveRoom> =
@@ -12,10 +12,8 @@ internal fun List<LiveRoom>.orderedFavorites(): List<LiveRoom> =
             .thenByDescending { it.viewerCount }
     ).distinctBy { it.followKey }
 
-// Preserve the saved key for group edits, including whitespace in older imports.
-// Fall back to aliases if a refresh resolved a short room number while the sheet was open.
 internal fun List<LiveRoom>.favoriteTarget(key: String): LiveRoom? =
-    firstOrNull { it.followKey == key } ?: buildRoomIdentityIndex()[key]
+    firstOrNull { it.followKey == key } ?: FollowGroups.memberIndex(this)[key]
 
 internal fun LiveRoom.favoriteName(): String = streamerName.trim().ifBlank { title.trim().ifBlank { roomId } }
 

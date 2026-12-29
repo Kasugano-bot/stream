@@ -1,6 +1,7 @@
 package io.github.kasuganobot.stream.ui.screens
 
 import io.github.kasuganobot.stream.core.model.FollowGroup
+import io.github.kasuganobot.stream.core.model.FollowGroupEdit
 import io.github.kasuganobot.stream.core.model.FollowGroups
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.LiveStatus
@@ -41,6 +42,34 @@ class FavoriteRoomsTest {
         assertEquals(imported, rooms.favoriteTarget(live.followKey))
         assertEquals(live, (rooms + live).favoriteTarget(live.followKey))
         assertEquals(null, rooms.favoriteTarget(offline.followKey))
+    }
+
+    @Test
+    fun editingDuringARefreshRetainsOnlySurvivingMembersWithoutResettingTheDraft() {
+        val merged = live.copy(roomId = "123", realRoomId = "456")
+        val other = live.copy(platform = Platform.DOUYU, roomId = "456")
+        val rooms = listOf(merged, other, offline)
+        val oldKey = live.copy(roomId = "456").followKey
+        val draft = setOf(oldKey, merged.followKey, offline.followKey, "huya:gone")
+        val expected = setOf(merged.followKey, offline.followKey)
+        assertEquals(expected, FollowGroups.resolveMembers(FollowGroups.memberIndex(rooms), draft))
+        val group = FollowGroup("a", "常看", setOf(merged.followKey, other.followKey))
+        val updated = FollowGroups.applyEdit(
+            listOf(group), rooms, FollowGroupEdit.Save(group.id, group.name, draft)
+        )
+        assertEquals(expected, updated.single().roomKeys)
+        val removed = FollowGroups.applyEdit(updated, rooms, FollowGroupEdit.Assign(oldKey, emptySet()))
+        assertEquals(setOf(offline.followKey), removed.single().roomKeys)
+        val added = FollowGroups.applyEdit(removed, rooms, FollowGroupEdit.Assign(oldKey, setOf(group.id)))
+        assertEquals(expected, added.single().roomKeys)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun removedCreatorCannotBeReassignedByAnOutdatedQuickAction() {
+        FollowGroups.applyEdit(
+            listOf(FollowGroup("a", "常看")), listOf(offline.copy(realRoomId = "b")),
+            FollowGroupEdit.Assign(live.followKey, setOf("a"))
+        )
     }
 
     @Test

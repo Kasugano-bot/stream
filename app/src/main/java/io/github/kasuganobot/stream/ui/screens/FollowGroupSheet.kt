@@ -216,9 +216,11 @@ private fun androidx.compose.foundation.layout.ColumnScope.GroupEditor(
 ) {
     var name by rememberSaveable(group?.id) { mutableStateOf(group?.name.orEmpty()) }
     var search by rememberSaveable { mutableStateOf("") }
-    var selected by rememberSaveable(group?.id) {
+    var draftKeys by rememberSaveable(group?.id) {
         mutableStateOf((group?.roomKeys ?: listOfNotNull(initialRoom?.followKey)).toList())
     }
+    val index = remember(rooms) { FollowGroups.memberIndex(rooms) }
+    val selected = remember(index, draftKeys) { FollowGroups.resolveMembers(index, draftKeys) }
     val error = FollowGroups.nameError(name, groups, group?.id)
     val filtered = remember(search, rooms) {
         val q = search.trim()
@@ -233,7 +235,7 @@ private fun androidx.compose.foundation.layout.ColumnScope.GroupEditor(
             modifier = Modifier.weight(1f))
         TextButton(onClick = onCancel, enabled = !saving) { Text("取消") }
         Button(
-            onClick = { onSave(FollowGroupEdit.Save(group?.id, name, selected.toSet())) },
+            onClick = { onSave(FollowGroupEdit.Save(group?.id, name, selected)) },
             enabled = error == null && !saving,
             shape = RoundedCornerShape(16.dp)
         ) { Text("保存") }
@@ -273,12 +275,8 @@ private fun androidx.compose.foundation.layout.ColumnScope.GroupEditor(
             val checked = room.followKey in selected
             Row(
                 modifier = Modifier.fillMaxWidth()
-                    .toggleable(checked, role = Role.Checkbox) { add ->
-                        selected = if (add) {
-                            if (room.followKey in selected) selected else selected + room.followKey
-                        } else {
-                            selected.filterNot { it == room.followKey }
-                        }
+                    .toggleable(checked, enabled = !saving, role = Role.Checkbox) { add ->
+                        draftKeys = (if (add) selected + room.followKey else selected - room.followKey).toList()
                     }
                     .padding(vertical = 8.dp, horizontal = 4.dp)
                     .heightIn(min = 44.dp),
@@ -287,7 +285,7 @@ private fun androidx.compose.foundation.layout.ColumnScope.GroupEditor(
             ) {
                 Checkbox(checked, onCheckedChange = null)
                 Column(Modifier.weight(1f)) {
-                    Text(room.streamerName.ifBlank { room.title }, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(room.favoriteName(), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text("${room.platform.shortName} · ${room.roomId}",
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }

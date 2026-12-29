@@ -39,6 +39,14 @@ object FollowGroups {
         }
     }
 
+    // A refresh may merge two room IDs while the editor is open or awaiting the write lock.
+    // Match persisted keys exactly first, then resolve surviving aliases within the same platform.
+    internal fun memberIndex(rooms: List<LiveRoom>): Map<String, LiveRoom> =
+        rooms.associateByTo(rooms.buildRoomIdentityIndex().toMutableMap()) { it.followKey }
+
+    internal fun resolveMembers(index: Map<String, LiveRoom>, keys: Collection<String>): Set<String> =
+        keys.mapNotNullTo(linkedSetOf()) { index[it]?.followKey }
+
     fun applyEdit(
         groups: List<FollowGroup>,
         rooms: List<LiveRoom>,
@@ -48,19 +56,19 @@ object FollowGroups {
             val error = nameError(edit.name, groups, edit.id)
             require(error == null) { error.orEmpty() }
             require(edit.id == null || groups.any { it.id == edit.id }) { "分组已删除" }
-            val members = rooms.mapNotNullTo(linkedSetOf()) { it.followKey.takeIf(edit.roomKeys::contains) }
+            val members = resolveMembers(memberIndex(rooms), edit.roomKeys)
             val updated = FollowGroup(edit.id ?: UUID.randomUUID().toString(), edit.name.trim(), members)
             if (edit.id == null) groups + updated else groups.map { if (it.id == edit.id) updated else it }
         }
         is FollowGroupEdit.Delete -> groups.filterNot { it.id == edit.id }
         is FollowGroupEdit.Assign -> {
-            require(rooms.any { it.followKey == edit.roomKey }) { "主播已取消关注" }
+            val key = requireNotNull(memberIndex(rooms)[edit.roomKey]) { "主播已取消关注" }.followKey
             groups.map { group ->
                 val include = group.id in edit.groupIds
                 when {
-                    include == (edit.roomKey in group.roomKeys) -> group
-                    include -> group.copy(roomKeys = group.roomKeys + edit.roomKey)
-                    else -> group.copy(roomKeys = group.roomKeys - edit.roomKey)
+                    include == (key in group.roomKeys) -> group
+                    include -> group.copy(roomKeys = group.roomKeys + key)
+                    else -> group.copy(roomKeys = group.roomKeys - key)
                 }
             }
         }

@@ -793,20 +793,21 @@ fun RoomQuickActionsSheet(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    val name = room.streamerName.ifBlank { room.title.ifBlank { room.roomId } }
+                    val topic = room.title.trim()
+                    val name = room.streamerName.trim().ifBlank { topic.ifBlank { room.roomId } }
                     Text(
                         text = name,
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1, overflow = TextOverflow.Ellipsis
                     )
-                    if (room.title.isNotBlank() && room.title != name && room.status != LiveStatus.OFFLINE) {
-                        Text(room.title, style = MaterialTheme.typography.bodyMedium,
+                    if (topic.isNotEmpty() && !topic.equals(name, ignoreCase = true) && room.status != LiveStatus.OFFLINE) {
+                        Text(topic, style = MaterialTheme.typography.bodyMedium,
                             maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                     Text(
                         text = buildList {
-                            add("${room.platform.shortName} #${room.roomId}")
+                            add(if (name == room.roomId) room.platform.shortName else "${room.platform.shortName} #${room.roomId}")
                             if (room.areaName.isNotBlank()) add(room.areaName)
                             if (room.status == LiveStatus.LIVE && room.viewerCount > 0) add(room.onlineText)
                         }.joinToString(" · "),
