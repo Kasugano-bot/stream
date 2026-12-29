@@ -1882,6 +1882,7 @@ class StreamPlayerController internal constructor(
         smoothRenderStartedAtMs = -1L
         lastVideoFrameAtMs = clockMs()
         candidatePreparedAtMs = if (disabled) -1L else lastVideoFrameAtMs
+        if (!disabled && awaitingRestoredFrame) monitor?.videoRestoreRequested()
         applyVideoTrackSelection(exo, disabled)
         if (!disabled && videoViewDeferred) attachActiveVideoView(exo)
         AppLog.i("Player", "Video decoding disabled=$disabled background=$backgroundVideoSuspended")

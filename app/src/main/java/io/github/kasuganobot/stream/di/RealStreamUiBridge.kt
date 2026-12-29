@@ -1523,12 +1523,16 @@ class RealStreamUiBridge(
         preferredLineId: String?,
         applyRankPreference: Boolean = false,
         token: Long = activeRoomSessionToken,
-        requestingAudio: Boolean = false
+        requestingAudio: Boolean = false,
+        manualLineSelection: Boolean = false
     ) {
         if (token != activeRoomSessionToken || !_liveRoomState.value.canResumeRoom || !playbackIntent.requested) return
         streamResolveJob?.cancel()
         val retry = {
-            resolveAndPlayStream(room, preferredQualityId, preferredLineId, applyRankPreference, token, requestingAudio)
+            resolveAndPlayStream(
+                room, preferredQualityId, preferredLineId, applyRankPreference, token, requestingAudio,
+                manualLineSelection = manualLineSelection
+            )
         }
         fun canStart() = playbackIntent.canStart(
             hostVisible = playerController.isHostInForeground.value,
@@ -1665,6 +1669,7 @@ class RealStreamUiBridge(
                     }
                     playerController.playStream(
                         stream = playable,
+                        manualLineSelection = manualLineSelection,
                         onRenewStreamResult = {
                             val active = _liveRoomState.value.stream ?: playable
                             renewStreamForPlayback(
@@ -2129,6 +2134,7 @@ class RealStreamUiBridge(
             val targetId = streamTargetRoomId(currentRoom)
             playerController.playStream(
                 stream = updatedStream,
+                manualLineSelection = true,
                 onRenewStreamResult = {
                     renewStreamForPlayback(
                         token = token,
@@ -2150,6 +2156,7 @@ class RealStreamUiBridge(
                 room = currentRoom,
                 preferredQualityId = currentStream?.currentQuality?.id,
                 preferredLineId = line.id,
+                manualLineSelection = true,
                 token = token
             )
         }
