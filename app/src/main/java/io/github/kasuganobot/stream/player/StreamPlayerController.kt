@@ -181,6 +181,7 @@ class StreamPlayerController internal constructor(
     internal fun endMonitoring(reason: String) {
         monitor?.close(reason)
         monitor = null
+        onScreenInteractiveChanged(true)
     }
 
     private val _isPlaying = MutableStateFlow(false)
@@ -222,6 +223,8 @@ class StreamPlayerController internal constructor(
     private var selectedAudioAndVideo = false
     private var recordingActive = false
     private var backgroundVideoJob: Job? = null
+    private var backgroundVideoEligibleAtMs = -1L
+    private var screenInteractive = true
     private var awaitingRestoredFrame = false
     private var restoredFrameJob: Job? = null
     internal val videoDisabled: Boolean
@@ -1780,9 +1783,25 @@ class StreamPlayerController internal constructor(
         syncBackgroundVideo()
     }
 
-    private fun resetBackgroundTracks() {
+    // One continuous period of invisible, eligible playback. Changing the screen state
+    // changes the deadline without extending it on each broadcast or track update.
+    internal fun onScreenInteractiveChanged(screenOn: Boolean) {
+        if (screenInteractive == screenOn || released) return
+        screenInteractive = screenOn
+        if (backgroundVideoEligibleAtMs < 0L) return
         backgroundVideoJob?.cancel()
         backgroundVideoJob = null
+        syncBackgroundVideo()
+    }
+
+    private fun cancelBackgroundVideoWait() {
+        backgroundVideoJob?.cancel()
+        backgroundVideoJob = null
+        backgroundVideoEligibleAtMs = -1L
+    }
+
+    private fun resetBackgroundTracks() {
+        cancelBackgroundVideoWait()
         selectedAudioAndVideo = false
         backgroundVideoSuspended = false
     }
@@ -1794,17 +1813,21 @@ class StreamPlayerController internal constructor(
 
     private fun syncBackgroundVideo() {
         if (!canSuspendVideo()) {
-            backgroundVideoJob?.cancel()
-            backgroundVideoJob = null
+            cancelBackgroundVideoWait()
             if (backgroundVideoSuspended && (_isHostInForeground.value || recordingActive)) {
                 setVideoTrackDisabled(false)
             }
             return
         }
         if (backgroundVideoJob?.isActive == true) return
+        val now = clockMs()
+        if (backgroundVideoEligibleAtMs < 0L) backgroundVideoEligibleAtMs = now
+        val grace = if (screenInteractive) BACKGROUND_VIDEO_GRACE_MS else SCREEN_OFF_VIDEO_GRACE_MS
+        val elapsed = (now - backgroundVideoEligibleAtMs).coerceAtLeast(0L)
         backgroundVideoJob = controllerScope.launch {
-            delay(BACKGROUND_VIDEO_GRACE_MS)
+            delay((grace - elapsed).coerceAtLeast(0L))
             backgroundVideoJob = null
+            backgroundVideoEligibleAtMs = -1L
             if (!canSuspendVideo()) return@launch
             if (synchronized(tapLock) { activeFlvTapSubscription != null || activeHlsTapSubscription != null }) {
                 return@launch
@@ -4471,7 +4494,8 @@ class StreamPlayerController internal constructor(
     }
 
     companion object {
-        internal const val BACKGROUND_VIDEO_GRACE_MS = 5_000L
+        internal const val BACKGROUND_VIDEO_GRACE_MS = 12_000L
+        internal const val SCREEN_OFF_VIDEO_GRACE_MS = 5_000L
         internal const val RESTORED_FRAME_TIMEOUT_MS = 8_000L
         internal const val MEDIA_RESUME_WINDOW_MS = 120_000L
         private val flvTapCallbackDepth = ThreadLocal<Int>()

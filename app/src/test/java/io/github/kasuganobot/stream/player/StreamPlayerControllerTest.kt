@@ -3189,6 +3189,86 @@ class StreamPlayerControllerTest {
     }
 
     @Test
+    fun quickAppSwitchKeepsVideoButScreenOffShortensTheSameDeadline() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+        val controller = StreamPlayerController(
+            ContextWrapper(null), dummyCallFactory, dispatcher, dispatcher,
+            exoPlayerFactory = { player.proxy }, mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+        try {
+            controller.playStream(sampleStream())
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            controller.onSelectedTracksChanged(true, true, true)
+            controller.onVideoFrameRendered()
+            controller.setHostForegroundState(false)
+            advanceTimeBy(6_530)
+            controller.onHostForegrounded()
+            assertNull(player.parameters)
+            assertTrue(controller.isFirstFrameRendered.value)
+            assertEquals(1, player.prepareCount)
+
+            controller.setHostForegroundState(false)
+            advanceTimeBy(4_000)
+            controller.onScreenInteractiveChanged(false)
+            advanceTimeBy(999)
+            assertFalse(controller.videoDisabled)
+            controller.onScreenInteractiveChanged(false)
+            advanceTimeBy(1)
+            runCurrent()
+            assertTrue(controller.videoDisabled)
+            assertTrue(player.playWhenReady)
+            controller.onScreenInteractiveChanged(true)
+            assertTrue(controller.videoDisabled) // Screen is on but playback is still hidden.
+            controller.onHostForegrounded()
+            assertFalse(controller.videoDisabled)
+            assertEquals(1, player.setMediaSourceCount)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
+    fun wakeBeforeLockDeadlineAndRepeatedTrackEventsDoNotRestartBrightGrace() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+        val controller = StreamPlayerController(
+            ContextWrapper(null), dummyCallFactory, dispatcher, dispatcher,
+            exoPlayerFactory = { player.proxy }, mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+        try {
+            controller.playStream(sampleStream())
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            controller.onSelectedTracksChanged(true, true, true)
+            controller.onScreenInteractiveChanged(false)
+            controller.setHostForegroundState(false)
+            advanceTimeBy(4_500)
+            controller.onScreenInteractiveChanged(true)
+            advanceTimeBy(3_000)
+            controller.onSelectedTracksChanged(true, true, true)
+            advanceTimeBy(4_499)
+            assertFalse(controller.videoDisabled)
+            advanceTimeBy(1)
+            runCurrent()
+            assertTrue(controller.videoDisabled)
+            controller.onHostForegrounded()
+            controller.onScreenInteractiveChanged(false)
+            controller.setHostForegroundState(false)
+            advanceTimeBy(4_999)
+            assertFalse(controller.videoDisabled)
+            advanceTimeBy(1)
+            runCurrent()
+            assertTrue(controller.videoDisabled)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
     fun restoredVideoGetsOneGraceWindowForItsFirstFrameWhileAudioKeepsPlaying() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         for (outcome in listOf("no-frame", "late-frame", "pause", "hidden", "no-video")) {
