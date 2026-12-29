@@ -3358,12 +3358,20 @@ class StreamPlayerController internal constructor(
                             val targetStream = result.stream
                             _currentStream.value = targetStream
                             val ordered = buildOrderedCandidates(targetStream)
+                            val next = selectNextCandidateIndexAfterStall(ordered, previousCandidate, previousCandidateIndex)
+                            // Some resolvers update the primary but echo an old backup. Prefer the
+                            // new URL at the ordinary deadline too, retaining every usable fallback.
+                            val chosen = ordered.getOrNull(next)
+                            val fresh = if (chosen != null && !isHlsCandidate(chosen) && !recentFlvList(clockMs()) &&
+                                activeCandidates.any { it.url == chosen.url }
+                            ) {
+                                ordered.indexOfFirst { candidate ->
+                                    !isHlsCandidate(candidate) && candidate.line.videoCodec == chosen.line.videoCodec &&
+                                        activeCandidates.none { it.url == candidate.url }
+                                }
+                            } else -1
                             activeCandidates = ordered
-                            activeCandidateIndex = selectNextCandidateIndexAfterStall(
-                                candidates = ordered,
-                                previousCandidate = previousCandidate,
-                                previousIndex = previousCandidateIndex
-                            )
+                            activeCandidateIndex = if (fresh >= 0) fresh else next
                             stallRefresh = null
                             prepareCurrentCandidate(targetStream)
                         }
@@ -3392,14 +3400,14 @@ class StreamPlayerController internal constructor(
             job.start()
         } else {
             playbackGeneration.incrementAndGet()
-            if (activeCandidates.isEmpty()) {
-                activeCandidates = buildOrderedCandidates(stream)
-            }
-            activeCandidateIndex = if (activeCandidates.size > 1) {
-                (previousCandidateIndex + 1) % activeCandidates.size
+            activeCandidates = if (activeCandidates.isEmpty()) {
+                buildOrderedCandidates(stream)
             } else {
-                0
+                usableFlvCandidates(stream, activeCandidates)
             }
+            activeCandidateIndex = selectNextCandidateIndexAfterStall(
+                activeCandidates, previousCandidate, previousCandidateIndex
+            )
             prepareCurrentCandidate(stream)
         }
     }
@@ -3964,6 +3972,7 @@ class StreamPlayerController internal constructor(
                 // original candidates rather than applying one backup's headers to all.
                 val recordingStream = opened.copy(
                     currentLine = line, url = requested, format = StreamFormat.FLV,
+                    expiresAtEpochSec = flvDeadline(opened, requested).takeUnless { it == Long.MAX_VALUE },
                     candidateUrls = opened.candidateUrls.filter {
                         !isHlsCandidate(it) && it.line.videoCodec == line.videoCodec
                     }
@@ -4863,7 +4872,18 @@ class StreamPlayerController internal constructor(
                     list.add(cand.copy(url = trimmed, headers = mergeHeaders(cand.headers)))
                 }
             }
-            return list
+            return usableFlvCandidates(stream, list)
+        }
+
+        private fun usableFlvCandidates(
+            stream: PlayableStream,
+            candidates: List<StreamCandidateUrl>
+        ): List<StreamCandidateUrl> {
+            if (candidates.size < 2 || candidates.none { it.format == StreamFormat.FLV }) return candidates
+            val now = System.currentTimeMillis() / 1_000L
+            val valid = candidates.filter { isHlsCandidate(it) || flvDeadline(stream, it.url) > now }
+            // A fully expired FLV list still needs a source for one guarded renewal on open.
+            return valid.ifEmpty { candidates.take(1) }
         }
 
         private fun formatPlaybackError(error: PlaybackException): String {

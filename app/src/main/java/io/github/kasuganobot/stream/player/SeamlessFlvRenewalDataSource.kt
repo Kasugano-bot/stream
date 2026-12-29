@@ -797,8 +797,9 @@ class SeamlessFlvRenewalDataSource internal constructor(
         val candidates = buildFlvCandidates(stream, baseDataSpecHeaders, videoCodec)
         val now = clockMs() / 1_000L
         val active = routes.active
-        if (reopen && active != null && candidates.none { it.deadline > now } &&
-            onRenewStream != null && !isCancelledOrInterrupted() && shouldSuppressRecovery?.invoke() != true
+        if (reopen && candidates.isNotEmpty() && candidates.none { it.deadline > now } &&
+            onRenewStream != null && !isCancelledOrInterrupted() && shouldSuppressRecovery?.invoke() != true &&
+            routes.claimExpiryLookup()
         ) {
             // An expired list cannot be made fresh by reordering its members.
             val fresh = try {
