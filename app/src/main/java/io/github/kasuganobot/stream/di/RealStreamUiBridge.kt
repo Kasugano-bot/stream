@@ -165,7 +165,7 @@ internal fun PlayableStream.cachedLineForPlayback(
         // The FLV source applies per-line headers at open. Promoting them into shared headers
         // here would send the selected CDN's headers to every other candidate on failover.
         headers = if (candidate.format == StreamFormat.FLV) headers else headers + candidate.headers,
-        candidateUrls = listOf(candidate) + candidateUrls.filterNot { it.line.id == line.id },
+        candidateUrls = listOf(candidate) + candidateUrls.filterNot { it.url.trim() == candidate.url.trim() },
         expiresAtEpochSec = expiry,
         hasExternalDemuxedAudio = candidate.hasExternalDemuxedAudio
     )

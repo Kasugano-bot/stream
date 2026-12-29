@@ -38,6 +38,12 @@ class LineExpiryTest {
         assertEquals(nowSec + 300L, selected.expiresAtEpochSec)
         assertEquals(second, selected.currentLine)
         assertEquals(stream.headers, selected.headers)
+        val sameLineBackup = stream.candidateUrls.last().copy(url = "https://mirror.example/1.flv?expires=${nowSec + 60}")
+        val withMirror = stream.copy(candidateUrls = stream.candidateUrls + sameLineBackup)
+        assertEquals(
+            listOf(stream.candidateUrls.last(), stream.candidateUrls.first(), sameLineBackup),
+            withMirror.cachedLineForPlayback(second, nowSec)?.candidateUrls
+        )
         // Isolate header propagation from the real-clock expiry filter.
         val routes = StreamPlayerController.buildOrderedCandidates(selected.copy(
             url = selected.url.substringBefore('?'),
