@@ -56,6 +56,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -73,6 +74,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -85,6 +88,7 @@ import io.github.kasuganobot.stream.core.log.DebianPasteUploader
 import io.github.kasuganobot.stream.core.log.LogEntry
 import io.github.kasuganobot.stream.core.log.LogLevel
 import io.github.kasuganobot.stream.core.log.PasteUploadResult
+import io.github.kasuganobot.stream.core.network.runCatchingCancellable
 import io.github.kasuganobot.stream.ui.components.ExpressiveMorphChip
 import io.github.kasuganobot.stream.ui.components.UiFormatters
 import io.github.kasuganobot.stream.ui.components.copyTextToClipboard
@@ -92,9 +96,7 @@ import io.github.kasuganobot.stream.ui.theme.ExpressiveMotionSpecs
 import io.github.kasuganobot.stream.ui.theme.LocalIsAmoledTheme
 import io.github.kasuganobot.stream.ui.theme.LocalIsDarkTheme
 import java.util.Locale
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 private enum class DiagnosticLevelFilter(val label: String) {
     ALL("全部"),
@@ -155,6 +157,8 @@ fun DiagnosticLogSheet(
     var pasteApiToken by remember { mutableStateOf("") }
     var pasteTokenVisible by remember { mutableStateOf(false) }
     var uploadState by remember { mutableStateOf<PasteUploadUiState>(PasteUploadUiState.Idle) }
+    var includeRecentLog by remember { mutableStateOf(false) }
+    val isUploading = uploadState is PasteUploadUiState.Uploading
     var isExportingFile by remember { mutableStateOf(false) }
     var copyingPlayback by remember { mutableStateOf(false) }
 
@@ -274,8 +278,10 @@ fun DiagnosticLogSheet(
                 }
 
                 TextButton(
+                    enabled = !isUploading,
                     onClick = {
                         AppLog.clear()
+                        includeRecentLog = false
                         uploadState = PasteUploadUiState.Idle
                         Toast.makeText(context, "已清空诊断日志", Toast.LENGTH_SHORT).show()
                     }
@@ -566,7 +572,7 @@ fun DiagnosticLogSheet(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "文件保存完整日志。在线分享仅上传最近 144 KiB 至 paste.debian.net，含房间号和设备型号。",
+                                text = "导出文件保留完整日志。在线分享默认只向 paste.debian.net 发送播放摘要，含设备型号，不含房间号和请求地址。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -583,6 +589,27 @@ fun DiagnosticLogSheet(
                                 modifier = Modifier.size(19.dp)
                             )
                         }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("改为上传最近日志", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                "最多 144 KiB，可能含房间号、主播名和请求地址。仅本次有效。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = includeRecentLog,
+                            onCheckedChange = { includeRecentLog = it },
+                            enabled = !isUploading,
+                            modifier = Modifier.semantics { contentDescription = "改为上传最近日志" }
+                        )
                     }
 
                     // Expiry Selector for paste.debian.net
@@ -638,7 +665,6 @@ fun DiagnosticLogSheet(
                     }
 
                     // Primary Dual Export CTA Row
-                    val isUploading = uploadState is PasteUploadUiState.Uploading
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -665,17 +691,23 @@ fun DiagnosticLogSheet(
                         Button(
                             onClick = {
                                 val expirySec = PasteExpiryOption.entries[selectedExpiryIndex].seconds
+                                val sendRecentLog = includeRecentLog
+                                val token = pasteApiToken
                                 uploadState = PasteUploadUiState.Uploading
                                 scope.launch {
-                                    val reportText = withContext(Dispatchers.IO) {
-                                        AppLog.exportLogText(includeHeader = true)
+                                    val res = runCatchingCancellable {
+                                        val reportText = AppLog.onlineShareText(sendRecentLog)
+                                        check(reportText.isNotBlank()) {
+                                            if (sendRecentLog) "暂无可分享的日志" else "暂无播放摘要，未上传。请先观看直播。"
+                                        }
+                                        uploader.uploadLog(
+                                            logText = reportText,
+                                            expireSeconds = expirySec,
+                                            poster = "PureStream",
+                                            apiToken = token
+                                        ).getOrThrow()
                                     }
-                                    val res = uploader.uploadLog(
-                                        logText = reportText,
-                                        expireSeconds = expirySec,
-                                        poster = "PureStream",
-                                        apiToken = pasteApiToken
-                                    )
+                                    includeRecentLog = false
                                     uploadState = res.fold(
                                         onSuccess = { PasteUploadUiState.Success(it) },
                                         onFailure = { PasteUploadUiState.Error(it.message ?: "上传失败，请检查网络连接") }
@@ -694,7 +726,7 @@ fun DiagnosticLogSheet(
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(Modifier.width(6.dp))
-                            Text("上传 paste.debian")
+                            Text(if (includeRecentLog) "上传最近日志" else "上传播放摘要")
                         }
                     }
 

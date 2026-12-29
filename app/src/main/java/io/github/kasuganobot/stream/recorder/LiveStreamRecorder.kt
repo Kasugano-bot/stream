@@ -5235,9 +5235,14 @@ class LiveStreamRecorder private constructor(
                     AppLog.e(LOG_TAG, "Recording saved but completion notification failed", error)
                 }
                 terminal = RecordingState.Saved(item = item, isPartial = isPartial, warning = warningMsg)
+                val container = when {
+                    session.flvTracks != null -> "flv"
+                    session.mp4Timeline != null -> "mp4"
+                    else -> "ts"
+                }
                 AppLog.i(
                     LOG_TAG,
-                    "Recording saved: session=${session.sessionId} file=${sink.fileName} bytes=$totalBytes mediaBytes=$committedMedia durationSec=$durationSec partial=$isPartial"
+                    "Recording saved: session=${session.sessionId} format=$container bytes=$totalBytes mediaBytes=$committedMedia durationSec=$durationSec partial=$isPartial"
                 )
             } else {
                 quietly { sink?.discardSink() }

@@ -29,7 +29,9 @@ object LogSanitizer {
 
     // Keep the same policy for URLs, cookies, error snippets and old reports. An alias
     // (e.g. volcSecret alongside sign) can otherwise disclose the entire signed URL.
+    private const val SHARE_USER_KEY = """sec(?:[_-]|%5f)?(?:user(?:[_-]|%5f)?id|uid)"""
     private const val PRIVATE_KEYS =
+        """$SHARE_USER_KEY|principalId|userId|""" +
         """SESSDATA|bili_jct|DedeUserID__ckMd5|bili_ticket|ac_time_value|csrf|refresh_csrf|correspondPath|qrcode_key|acf_auth|acf_jwt_token|acf_stk|wan_auth37wan|LTP0|dy_auth|PHPSESSID|udb_biztoken|udb_cred|udb_l|udb_c|udb_oar|udb_passdata|udb_passport|sessionid|sessionid_ss|sessionid_sso|sid_tt|sid_guard|sid_ucp_v1|ssid_ucp_v1|sid_ucp_sso_v1|ssid_ucp_sso_v1|passport_csrf_token|passport_csrf_token_default|passport_auth_mix_state|d_ticket|odin_tt|__ac_signature|passToken|serviceToken|ssecurity|kuaishou\.[A-Za-z0-9_.]*_(?:st|ph)|kuaishou\.[A-Za-z0-9_.]*\.at|authToken|qrToken|qrLoginToken|qrLoginSignature|X-Paste-Token|githubToken|github_token|access_token|refresh_token|access_key|apiToken|api_token|""" +
         """buvid[34]|buvid_fp|DedeUserID|acf_uid|ttwid|device_id|did|uid|mid|sid|sid_l|u|sdk_sid|seqid|""" +
         """sk|flvsk|hls_sk|volcSecret|k|oi|client_ip|tencent_test_client_ip|dispatch_from|trid|site|""" +
@@ -44,6 +46,20 @@ object LogSanitizer {
     private val secretJsonFieldRegex = Regex(
         """(?i)"($PRIVATE_KEYS|token|signature|sign|msToken)"\s*:\s*(?:"(?:[^"\\\r\n]++|\\.)*+"?|[-+\d.eE]+)"""
     )
+    // Pasted share links appear both as URLs and as parsed room targets in old logs.
+    private val encodedShareUserRegex = Regex(
+        """(?i)((?:%3f|%26|[?&]|\b)$SHARE_USER_KEY%3d)(?:(?!%26|%23)[^&\s#"',;])++"""
+    )
+    private val shareTargetRegex = Regex(
+        """(?i)(v\.(?:douyin|kuaishou)\.com(?:[/:]|%2f|%3a)|kuaishou\.com(?:/|%2f)f(?:/|%2f)|ks_f(?::|%3a)|reflow(?::|%3a)\d+(?::|%3a))[A-Za-z0-9_~.-]+"""
+    )
+    private val oldRecordingRegex = Regex(
+        """(?i)PureStream_([a-z0-9]+)_[^/\\\r\n]{1,192}?_\d{8}_\d{6}(?:_\d+)?\.(flv|mp4|ts)\b"""
+    )
+    private val clientVersionRegex = Regex(
+        """(?i)(\b(?:browser|engine)_version=)(?:(?:\d+\.){3}\d+|<ip>)(?=[&#\s"',;)]|$)"""
+    )
+
     // Addresses in OkHttp exceptions can include both the client and the remote
     // socket. Preserve hosts, ports, the exception type and elapsed time.
     private val ipAddressRegex = Regex(
@@ -81,7 +97,7 @@ object LogSanitizer {
         if (input.isNullOrEmpty()) return ""
         if (!input.contains('=') && !input.contains(':') && !input.contains('/') &&
             !input.contains('.') && !input.contains('_') && !input.contains("r8-map-id-") &&
-            !input.contains("Bearer", ignoreCase = true)
+            !input.contains('%') && !input.contains("Bearer", ignoreCase = true)
         ) return input
         var out = input
         out = r8MapIdRegex.replace(out) { m ->
@@ -97,6 +113,17 @@ object LogSanitizer {
         out = secretHeaderColonRegex.replace(out) { m ->
             "${m.groupValues[1]}: ***"
         }
+        if (out.contains("PureStream_", ignoreCase = true)) {
+            out = oldRecordingRegex.replace(out, "PureStream_$1_***.$2")
+        }
+        if (out.contains("%3d", ignoreCase = true)) {
+            out = encodedShareUserRegex.replace(out, "$1***")
+        }
+        if (out.contains(".com", ignoreCase = true) || out.contains("reflow", ignoreCase = true) ||
+            out.contains("ks_f", ignoreCase = true)
+        ) {
+            out = shareTargetRegex.replace(out, "$1***")
+        }
         out = privateQueryRegex.replace(out) { m -> "${m.groupValues[1]}***" }
         out = secretJsonFieldRegex.replace(out) { m ->
             "\"${m.groupValues[1]}\":\"***\""
@@ -106,6 +133,9 @@ object LogSanitizer {
         }
         out = compactUrlCapabilityPaths(out)
         out = redactStreamQuerySignatures(out)
+        if (out.contains("_version=", ignoreCase = true)) {
+            out = clientVersionRegex.replace(out, "$1<version>")
+        }
         return ipAddressRegex.replace(out, "<ip>")
     }
 
