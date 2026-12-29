@@ -121,7 +121,14 @@ fun ExploreScreen(
                     bridge.loadExploreRoomPage(
                         platform = platform,
                         page = 1,
-                        forceRefresh = forceRefresh
+                        forceRefresh = forceRefresh,
+                        onPreview = { rooms ->
+                            buckets[key]?.let { latest ->
+                                buckets[key] = PagedRoomFeedReducer.previewPage(
+                                    latest, started.state.refreshGeneration, started.token, 1, rooms
+                                )
+                            }
+                        }
                     )
                 } catch (ce: CancellationException) {
                     throw ce
@@ -168,7 +175,14 @@ fun ExploreScreen(
                     bridge.loadExploreRoomPage(
                         platform = platform,
                         page = started.page,
-                        forceRefresh = false
+                        forceRefresh = false,
+                        onPreview = { rooms ->
+                            buckets[key]?.let { latest ->
+                                buckets[key] = PagedRoomFeedReducer.previewPage(
+                                    latest, started.generation, started.token, started.page, rooms
+                                )
+                            }
+                        }
                     )
                 } catch (ce: CancellationException) {
                     throw ce
@@ -271,7 +285,7 @@ fun ExploreScreen(
                 .weight(1f)
         ) {
             when {
-                bucket.isInitialLoading && bucket.rooms.isEmpty() -> {
+                bucket.isInitialLoading && bucket.displayedRooms.isEmpty() -> {
                     Box(
                         modifier = Modifier.fillMaxSize(),
                         contentAlignment = Alignment.Center
@@ -290,7 +304,7 @@ fun ExploreScreen(
                     }
                 }
 
-                bucket.rooms.isEmpty() && bucket.hasCompletedInitialLoad && bucket.hasMore -> {
+                bucket.displayedRooms.isEmpty() && bucket.hasCompletedInitialLoad && bucket.hasMore -> {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -416,7 +430,7 @@ fun ExploreScreen(
                     }
                 }
 
-                bucket.rooms.isEmpty() -> {
+                bucket.displayedRooms.isEmpty() -> {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -500,7 +514,7 @@ fun ExploreScreen(
                             }
 
                             items(
-                                items = bucket.rooms,
+                                items = bucket.displayedRooms,
                                 key = { it.uniqueKey.lowercase(Locale.ROOT) }
                             ) { room ->
                                 val saved = followedIndex.findMatchingRoom(room)
@@ -516,7 +530,7 @@ fun ExploreScreen(
                                 )
                             }
 
-                            if (bucket.isLoadingMore) {
+                            if (bucket.isLoadingMore || bucket.isInitialLoading) {
                                 item(key = "explore_loading_more", span = { GridItemSpan(maxLineSpan) }) {
                                     Box(
                                         modifier = Modifier
@@ -530,7 +544,7 @@ fun ExploreScreen(
                                         ) {
                                             LoadingIndicator(modifier = Modifier.size(28.dp))
                                             Text(
-                                                text = "正在加载更多直播间...",
+                                                text = if (bucket.isInitialLoading) "正在补充其他平台..." else "正在加载更多直播间...",
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )

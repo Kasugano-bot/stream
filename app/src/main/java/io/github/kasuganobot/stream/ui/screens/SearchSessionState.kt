@@ -2,10 +2,7 @@ package io.github.kasuganobot.stream.ui.screens
 
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.Platform
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
+import io.github.kasuganobot.stream.core.platform.queryPlatformsBounded
 
 internal const val DEFAULT_PLATFORM_SEARCH_ERROR = "搜索请求失败"
 internal const val DEFAULT_GLOBAL_SEARCH_ERROR = "跨平台搜索请求失败"
@@ -67,9 +64,10 @@ internal object SearchSessionReducer {
     fun completeSearch(
         state: SearchSessionState,
         requestSeq: Long,
-        outcomes: Map<Platform, Result<List<LiveRoom>>>
+        outcomes: Map<Platform, Result<List<LiveRoom>>>,
+        isFinal: Boolean = true
     ): SearchSessionState {
-        if (requestSeq != state.activeRequestSeq) return state
+        if (requestSeq != state.activeRequestSeq || !state.isSearching) return state
 
         val resultMap = LinkedHashMap<Platform, List<LiveRoom>>(Platform.entries.size)
         val errorMap = LinkedHashMap<Platform, String>()
@@ -77,7 +75,8 @@ internal object SearchSessionReducer {
         for (platform in Platform.entries) {
             val outcome = outcomes[platform]
             if (outcome == null) {
-                resultMap[platform] = emptyList()
+                // A missing preview key is still loading, not a completed empty search.
+                if (isFinal) resultMap[platform] = emptyList()
                 continue
             }
             outcome.fold(
@@ -94,15 +93,15 @@ internal object SearchSessionReducer {
         }
 
         val allFailed = outcomes.isNotEmpty() && failedPlatforms == outcomes.size
-        val globalError = if (resultMap.values.all { it.isEmpty() } && allFailed) {
+        val globalError = if (isFinal && resultMap.values.all { it.isEmpty() } && allFailed) {
             errorMap.values.firstOrNull { it.isNotBlank() } ?: DEFAULT_GLOBAL_SEARCH_ERROR
         } else {
             null
         }
 
         return state.copy(
-            loadedQuery = state.activeQuery,
-            isSearching = false,
+            loadedQuery = state.activeQuery.takeIf { isFinal },
+            isSearching = !isFinal,
             resultsByPlatform = resultMap,
             platformSearchErrors = errorMap,
             searchError = globalError
@@ -133,17 +132,10 @@ internal object SearchSessionReducer {
 
 internal suspend fun executeAllPlatformSearch(
     keyword: String,
+    onPreview: ((Map<Platform, Result<List<LiveRoom>>>) -> Unit)? = null,
     searchPlatform: suspend (Platform, String, Int) -> Result<List<LiveRoom>>
-): Map<Platform, Result<List<LiveRoom>>> = coroutineScope {
-    Platform.entries.map { platform ->
-        async {
-            platform to try {
-                searchPlatform(platform, keyword, 1)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                Result.failure(t)
-            }
-        }
-    }.awaitAll().toMap(LinkedHashMap())
-}
+): Map<Platform, Result<List<LiveRoom>>> = queryPlatformsBounded(
+    platforms = Platform.entries,
+    timeoutLabel = "搜索请求超时",
+    onPreview = onPreview
+) { platform -> searchPlatform(platform, keyword, 1) }

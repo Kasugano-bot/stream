@@ -17,8 +17,10 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.yield
 
 private class FeedHidden : CancellationException("Feed is no longer visible")
@@ -72,8 +74,13 @@ internal class UiFeedCacheCoordinator(
     private val platformEpochs = HashMap<Platform, Long>()
     private var fetchSeq: Long = 0L
 
+    private class ExploreFetch(
+        val result: Deferred<Result<RoomPageResult>>,
+        val preview: MutableStateFlow<List<LiveRoom>>
+    )
+
     private val explorePage1Cache = HashMap<Platform?, TimedEntry<RoomPageResult>>()
-    private val inFlightExplorePage1 = HashMap<Platform?, Deferred<Result<RoomPageResult>>>()
+    private val inFlightExplorePage1 = HashMap<Platform?, ExploreFetch>()
     private val latestExploreSeq = HashMap<Platform?, Long>()
 
     private val categoriesCache = HashMap<Platform, TimedEntry<List<LiveCategoryGroup>>>()
@@ -197,16 +204,51 @@ internal class UiFeedCacheCoordinator(
         }
     }
 
+    /**
+     * Each caller subscribes in its own scope. The shared IO job retains neither the UI callback
+     * nor a caller-specific follow state. Late subscribers get the latest preview immediately.
+     */
+    private suspend fun observeExplore(
+        preview: MutableStateFlow<List<LiveRoom>>,
+        annotator: (List<LiveRoom>) -> List<LiveRoom>,
+        onPreview: ((List<LiveRoom>) -> Unit)?,
+        load: suspend () -> Result<RoomPageResult>
+    ): Result<RoomPageResult> = coroutineScope {
+        val observer = onPreview?.let { show ->
+            launch(start = CoroutineStart.UNDISPATCHED) {
+                preview.collect { rooms ->
+                    if (rooms.isNotEmpty()) show(annotator(rooms))
+                }
+            }
+        }
+        try {
+            load()
+        } finally {
+            observer?.cancel()
+        }
+    }.also { result ->
+        // A mounted screen can be shown again before the replacement request delivers any rows.
+        if (result.exceptionOrNull() is FeedInterrupted && preview.value.isNotEmpty()) {
+            onPreview?.invoke(emptyList())
+        }
+    }
+
     suspend fun loadExploreRoomPage(
         platform: Platform?,
         page: Int,
         forceRefresh: Boolean,
         annotator: (List<LiveRoom>) -> List<LiveRoom>,
-        fetcher: suspend () -> Result<RoomPageResult>
+        onPreview: ((List<LiveRoom>) -> Unit)? = null,
+        fetcher: suspend ((List<LiveRoom>) -> Unit) -> Result<RoomPageResult>
     ): Result<RoomPageResult> {
-        if (page != 1) return appendPage(annotator, fetcher)
+        if (page != 1) {
+            val preview = MutableStateFlow<List<LiveRoom>>(emptyList())
+            return observeExplore(preview, annotator, onPreview) {
+                appendPage(annotator) { fetcher { preview.value = it } }
+            }
+        }
 
-        val deferred: Deferred<Result<RoomPageResult>> = synchronized(cacheLock) {
+        val fetch = synchronized(cacheLock) {
             val now = clockMs()
             if (!forceRefresh) {
                 val cached = explorePage1Cache[platform]
@@ -214,7 +256,7 @@ internal class UiFeedCacheCoordinator(
                     return Result.success(cached.value.copy(rooms = annotator(cached.value.rooms)))
                 }
                 val existing = inFlightExplorePage1[platform]
-                if (existing != null && existing.isActive) {
+                if (existing != null && existing.result.isActive) {
                     existing
                 } else {
                     startExplorePage1FetchLocked(platform, fetcher)
@@ -224,13 +266,15 @@ internal class UiFeedCacheCoordinator(
             }
         }
 
-        return try {
-            deferred.await().map { pageResult ->
-                pageResult.copy(rooms = annotator(pageResult.rooms))
+        return observeExplore(fetch.preview, annotator, onPreview) {
+            try {
+                fetch.result.await().map { pageResult ->
+                    pageResult.copy(rooms = annotator(pageResult.rooms))
+                }
+            } catch (ce: CancellationException) {
+                currentCoroutineContext().ensureActive()
+                Result.failure(interruptedLoad("已取消列表加载", ce))
             }
-        } catch (ce: CancellationException) {
-            currentCoroutineContext().ensureActive()
-            Result.failure(interruptedLoad("已取消列表加载", ce))
         }
     }
 
@@ -251,16 +295,17 @@ internal class UiFeedCacheCoordinator(
 
     private fun startExplorePage1FetchLocked(
         platform: Platform?,
-        fetcher: suspend () -> Result<RoomPageResult>
-    ): Deferred<Result<RoomPageResult>> {
+        fetcher: suspend ((List<LiveRoom>) -> Unit) -> Result<RoomPageResult>
+    ): ExploreFetch {
         val epochSnapshot = currentEpochFor(platform)
         val seq = ++fetchSeq
         latestExploreSeq[platform] = seq
-        var created: Deferred<Result<RoomPageResult>>? = null
-        val job = scope.async(ioDispatcher) {
+        val preview = MutableStateFlow<List<LiveRoom>>(emptyList())
+        lateinit var created: ExploreFetch
+        val job = scope.async(ioDispatcher, start = CoroutineStart.LAZY) {
             try {
                 val res = try {
-                    fetcher()
+                    fetcher { preview.value = it }
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (e: Exception) {
@@ -277,22 +322,18 @@ internal class UiFeedCacheCoordinator(
                 res
             } finally {
                 synchronized(cacheLock) {
-                    val self = created
-                    if (self != null && inFlightExplorePage1[platform] === self) {
+                    if (inFlightExplorePage1[platform] === created) {
                         inFlightExplorePage1.remove(platform)
                         latestExploreSeq.remove(platform)
                     }
                 }
             }
         }
-        created = job
+        created = ExploreFetch(job, preview)
+        inFlightExplorePage1[platform] = created
         trackLocked(job)
-        if (job.isActive) {
-            inFlightExplorePage1[platform] = job
-        } else if (latestExploreSeq[platform] == seq) {
-            latestExploreSeq.remove(platform)
-        }
-        return job
+        job.start()
+        return created
     }
 
     suspend fun loadCategories(

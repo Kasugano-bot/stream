@@ -41,7 +41,7 @@ class PureStreamApp : Application(), SingletonImageLoader.Factory {
         val memoryBudgetBytes = computeCompactImageMemoryCacheBytes()
         return ImageLoader.Builder(context)
             .components {
-                add(OkHttpNetworkFetcherFactory(callFactory = { NetworkClientFactory.apiClient }))
+                add(OkHttpNetworkFetcherFactory(callFactory = { NetworkClientFactory.imageClient }))
             }
             .memoryCache {
                 MemoryCache.Builder()
