@@ -77,6 +77,7 @@ class MainActivity : ComponentActivity() {
             if (!state.isInPictureInPicture ||
                 action != state.pipPlaybackAction(bridge.playerController.wantsActivePlayback.value)
             ) return
+            bridge.playerController.monitor?.mediaControl(if (action == PiPPlaybackAction.PLAY) "pipPlay" else "pipStop")
             if (action == PiPPlaybackAction.PLAY && state.errorMessage != null) {
                 bridge.reloadStream()
             } else {
@@ -214,6 +215,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
+        if (bridge.readWindowBrightness === brightnessReader) bridge.playerController.monitor?.activity("userLeaveHint")
         val state = bridge.liveRoomState.value
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S &&
             bridge.preferences.value.autoPiP &&
@@ -255,6 +257,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (bridge.readWindowBrightness === brightnessReader) bridge.playerController.monitor?.activity("activityResume")
         maybeActivateDeferredForeground()
         dispatchPiPAction(pipTracker.onResume(isInPictureInPictureMode))
     }
@@ -270,6 +273,12 @@ class MainActivity : ComponentActivity() {
         super.onStop()
         unregisterUserPresentReceiver()
         if (bridge.readWindowBrightness !== brightnessReader) return
+        bridge.playerController.monitor?.activity(when {
+            isChangingConfigurations -> "activityRecreating"
+            isFinishing -> "activityFinishing"
+            isInPictureInPictureMode -> "activityPipStop"
+            else -> "activityStop"
+        })
         bridge.onWindowTouch(false)
         val shouldNotifyBackground = foregroundGate.onStop(isChangingConfigurations)
         val action = pipTracker.onStop(isInPictureInPictureMode, isChangingConfigurations)
@@ -320,6 +329,7 @@ class MainActivity : ComponentActivity() {
                 else bridge.onPictureInPictureUiExitedPending()
             }
             PiPLifecycleAction.PIP_DISMISSED -> {
+                bridge.playerController.monitor?.activity("pipDismissed")
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                 WindowCompat.getInsetsController(window, window.decorView)
                     .show(WindowInsetsCompat.Type.systemBars())

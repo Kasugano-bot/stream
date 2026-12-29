@@ -1,6 +1,5 @@
 package io.github.kasuganobot.stream.player
 
-import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -67,10 +66,12 @@ class LiveSessionForwardingPlayer(
     }
 
     override fun play() {
+        playerController.monitor?.mediaControl("sessionPlay")
         playerController.setPlaybackFromMediaControl(true)
     }
 
     override fun pause() {
+        playerController.monitor?.mediaControl("sessionPause")
         playerController.setPlaybackFromMediaControl(false)
     }
 
@@ -83,6 +84,7 @@ class LiveSessionForwardingPlayer(
     }
 
     override fun stop() {
+        playerController.monitor?.mediaControl("sessionStop")
         onCloseRoom()
     }
 
@@ -166,6 +168,36 @@ class LiveSessionForwardingPlayer(
     }
 }
 
+/** A fresh start requires a visible host. The wider retention rules only apply to an existing service. */
+internal data class PlaybackServiceState(
+    val backgroundEnabled: Boolean,
+    val roomActive: Boolean,
+    val hasPlayer: Boolean,
+    val wantsPlay: Boolean,
+    val interrupted: Boolean,
+    val awaitingFocus: Boolean,
+    val awaitingNetwork: Boolean,
+    val mediaResume: Boolean,
+    val foreground: Boolean,
+    val error: Boolean,
+    val ended: Boolean
+) {
+    val stopCause: String? get() = when {
+        !backgroundEnabled -> "disabled"
+        !roomActive -> "roomClosed"
+        !hasPlayer -> "playerReleased"
+        error && !(awaitingNetwork && !foreground) -> "playbackFailed"
+        ended && !awaitingNetwork && !awaitingFocus && !(interrupted && wantsPlay) -> "ended"
+        foreground && !wantsPlay && !mediaResume && !interrupted && !awaitingFocus -> "paused"
+        else -> null
+    }
+
+    val mayStart get() = foreground && wantsPlay && !interrupted && stopCause == null
+
+    fun shouldPauseOnRejection(requestedRoom: Long?, currentRoom: Long) =
+        requestedRoom == currentRoom && !foreground && stopCause == null && (wantsPlay || awaitingNetwork)
+}
+
 /**
  * Coordinates Android 16/17 (`targetSdk = 37`) zero-crash lifecycle of [LivePlaybackService]:
  * - Starts FGS ONLY when `backgroundPlay && roomActive && exoPlayer != null && wantsActivePlayback && !isAudioFocusInterrupted`
@@ -183,7 +215,9 @@ class LivePlaybackServiceController(
     initialBackgroundPlay: Boolean = true,
     initialRoomActive: Boolean = false,
     private val onCloseRoom: () -> Unit = { playerController.stop() },
-    scope: CoroutineScope? = null
+    scope: CoroutineScope? = null,
+    private val roomSession: () -> Long = { 0L },
+    private val deferBackgroundPlayback: (Boolean, Boolean) -> Unit = { _, _ -> }
 ) {
     private val appContext: Context = context.applicationContext ?: context
     private val ownsScope: Boolean = scope == null
@@ -194,6 +228,7 @@ class LivePlaybackServiceController(
     private val _roomActive = MutableStateFlow(initialRoomActive)
     @Volatile
     private var released: Boolean = false
+    private var pendingRoom: Long? = null
 
     init {
         activeController = this
@@ -214,89 +249,17 @@ class LivePlaybackServiceController(
         }
 
         controllerScope.launch {
+            // Emissions are wake-ups, not a permission to launch. Read all current values together:
+            // a queued foreground snapshot may arrive after Home, Stop, or a room switch.
             combine(
-                combine(_backgroundPlayEnabled, _roomActive, playerController.mediaResumeWindow) { bg, room, _ ->
-                    bg to room
-                },
-                combine(
-                    playerController.exoPlayer,
-                    playerController.wantsActivePlayback,
-                    playerController.isAudioFocusInterrupted,
-                    playerController.isAwaitingAudioFocusResume
-                ) { exo, wantsPlay, interrupted, awaitingFocusResume ->
-                    PlayerFocusSnapshot(
-                        exo = exo,
-                        wantsPlay = wantsPlay,
-                        interrupted = interrupted,
-                        awaitingFocusResume = awaitingFocusResume
-                    )
-                },
-                combine(
-                    playerController.isHostInForeground,
-                    playerController.playerError,
-                    playerController.isPlaying,
-                    playerController.isBuffering,
-                    playerController.isAwaitingNetworkRestore
-                ) { hostInForeground, playerError, isPlaying, isBuffering, awaitingNetworkRestore ->
-                    PlayerRuntimeSnapshot(
-                        hostInForeground = hostInForeground,
-                        hasError = playerError != null,
-                        isPlaying = isPlaying,
-                        isBuffering = isBuffering,
-                        awaitingNetworkRestore = awaitingNetworkRestore
-                    )
-                }
-            ) { (bg, room), focus, runtime ->
-                val exo = focus.exo
-                val awaitingFocusResume = focus.awaitingFocusResume || (focus.interrupted && focus.wantsPlay)
-                val awaitingNetworkRestore = runtime.awaitingNetworkRestore
-                val isEndedWithoutRecovery = exo != null &&
-                    exo.playbackState == Player.STATE_ENDED &&
-                    !runtime.isBuffering &&
-                    !runtime.isPlaying &&
-                    !awaitingFocusResume &&
-                    !awaitingNetworkRestore
-                ServiceStateSnapshot(
-                    bg = bg,
-                    room = room,
-                    hasExo = exo != null,
-                    wantsPlay = focus.wantsPlay,
-                    interrupted = focus.interrupted,
-                    hostInForeground = runtime.hostInForeground,
-                    hasError = runtime.hasError,
-                    isEndedWithoutRecovery = isEndedWithoutRecovery
-                )
-            }.collect { snap ->
-                syncServiceLifecycle(snap)
-            }
+                _backgroundPlayEnabled, _roomActive, playerController.mediaResumeWindow,
+                playerController.exoPlayer, playerController.wantsActivePlayback,
+                playerController.isAudioFocusInterrupted, playerController.isAwaitingAudioFocusResume,
+                playerController.isHostInForeground, playerController.playerError,
+                playerController.isPlaying, playerController.isBuffering, playerController.isAwaitingNetworkRestore
+            ) { Unit }.collect { syncServiceLifecycle() }
         }
     }
-
-    private data class PlayerFocusSnapshot(
-        val exo: ExoPlayer?,
-        val wantsPlay: Boolean,
-        val interrupted: Boolean,
-        val awaitingFocusResume: Boolean
-    )
-
-    private data class PlayerRuntimeSnapshot(
-        val hostInForeground: Boolean,
-        val hasError: Boolean,
-        val isPlaying: Boolean,
-        val isBuffering: Boolean,
-        val awaitingNetworkRestore: Boolean
-    )
-
-    private data class ServiceStateSnapshot(
-        val bg: Boolean,
-        val room: Boolean,
-        val hasExo: Boolean,
-        val wantsPlay: Boolean,
-        val interrupted: Boolean,
-        val hostInForeground: Boolean,
-        val hasError: Boolean,
-        val isEndedWithoutRecovery: Boolean
-    )
 
     fun setBackgroundPlayEnabled(enabled: Boolean) {
         _backgroundPlayEnabled.value = enabled
@@ -306,52 +269,59 @@ class LivePlaybackServiceController(
         _roomActive.value = active
     }
 
-    private fun isEndedWithoutActiveRecovery(exo: ExoPlayer?): Boolean {
-        val state = exo?.playbackState ?: return false
-        val awaitingFocusResume = playerController.isAwaitingAudioFocusResume.value ||
-            (playerController.isAudioFocusInterrupted.value && playerController.wantsActivePlayback.value)
-        val awaitingNetworkRestore = playerController.isAwaitingNetworkRestore.value
-        return state == Player.STATE_ENDED &&
-            !playerController.isBuffering.value &&
-            !playerController.isPlaying.value &&
-            !awaitingFocusResume &&
-            !awaitingNetworkRestore
+    private fun state(): PlaybackServiceState {
+        val pc = playerController
+        val exo = pc.exoPlayer.value
+        return PlaybackServiceState(
+            backgroundEnabled = _backgroundPlayEnabled.value,
+            roomActive = _roomActive.value,
+            hasPlayer = exo != null,
+            wantsPlay = pc.wantsActivePlayback.value,
+            interrupted = pc.isAudioFocusInterrupted.value,
+            awaitingFocus = pc.isAwaitingAudioFocusResume.value,
+            awaitingNetwork = pc.isAwaitingNetworkRestore.value,
+            mediaResume = pc.mediaResumeWindow.value,
+            foreground = pc.isHostInForeground.value,
+            error = pc.playerError.value != null,
+            ended = exo?.playbackState == Player.STATE_ENDED && !pc.isBuffering.value && !pc.isPlaying.value
+        )
     }
 
-    fun shouldKeepServiceRunning(): Boolean {
-        val exo = playerController.exoPlayer.value
-        val awaitingNetworkRestore = playerController.isAwaitingNetworkRestore.value
-        val keepForBackgroundNetworkRestore =
-            awaitingNetworkRestore && !playerController.isHostInForeground.value
-        if (released ||
-            !_backgroundPlayEnabled.value ||
-            !_roomActive.value ||
-            exo == null ||
-            (playerController.playerError.value != null && !keepForBackgroundNetworkRestore) ||
-            isEndedWithoutActiveRecovery(exo)
-        ) {
-            return false
-        }
-        // Keep an already-started FGS & MediaSession alive across transient audio-focus interruptions
-        // (phone calls / notification chimes, including mid-call live EOF awaiting focus gain),
-        // recoverable background network outages awaiting connectivity restore, and background
-        // lockscreen/Bluetooth headset pauses so post-call / post-outage / Bluetooth resume works
-        // while screen-off under Android 16/17 FGS rules.
-        return playerController.wantsActivePlayback.value ||
-            playerController.mediaResumeWindow.value ||
-            playerController.isAudioFocusInterrupted.value ||
-            playerController.isAwaitingAudioFocusResume.value ||
-            keepForBackgroundNetworkRestore ||
-            !playerController.isHostInForeground.value
-    }
+    internal fun stopCause(): String? = if (released) "released" else state().stopCause
 
-    /** Destruction of a stopped window is distinct from a user closing the task or PiP. */
+    fun shouldKeepServiceRunning() = stopCause() == null
+
+    /** Never lend an in-flight start for a different room to an invisible player. */
     internal fun ownsBackgroundPlayback(): Boolean =
-        activeController === this && (LivePlaybackService.isForegroundActive || serviceStartInFlight) &&
+        activeController === this && (LivePlaybackService.isForegroundActive || pendingRoom == roomSession()) &&
             !playerController.isHostInForeground.value && shouldKeepServiceRunning()
 
+    internal fun onServiceEnteredForeground() {
+        pendingRoom = null
+        playerController.monitor?.service("serviceStarted")
+    }
+
+    internal fun onPromotionRejected() {
+        val requested = pendingRoom
+        pendingRoom = null
+        if (released || activeController !== this) return
+        val current = roomSession()
+        if (requested != null && requested != current) {
+            // A different visible room may have started while the old request was still pending.
+            syncServiceLifecycle()
+            return
+        }
+        playerController.monitor?.service("serviceRejected", "promotionRejected")
+        val latest = state()
+        if (latest.shouldPauseOnRejection(requested, current)) {
+            // Home may have trusted this start while Android was still creating the service.
+            deferBackgroundPlayback(latest.wantsPlay, latest.awaitingNetwork)
+            playerController.pause()
+        }
+    }
+
     internal fun closeRoomFromMediaControl() {
-        playerController.monitor?.service("mediaStop")
+        playerController.monitor?.service("mediaStop", "mediaStop")
         onCloseRoom()
     }
 
@@ -360,83 +330,36 @@ class LivePlaybackServiceController(
         onCloseRoom()
     }
 
-    private fun syncServiceLifecycle(snap: ServiceStateSnapshot) {
-        if (released) return
-        val isActiveOrStarting = serviceRunning || serviceStartInFlight
-        if (isActiveOrStarting) {
-            // Use the same current values as the service observer. Pausing updates several
-            // flows together, and an intermediate combined snapshot can otherwise stop it.
-            if (shouldKeepServiceRunning()) {
-                LivePlaybackService.activeInstance?.refreshSessionAndNotification()
-            } else {
-                stopServiceIfActive()
-            }
+    private fun syncServiceLifecycle() {
+        if (released || activeController !== this) return
+        if (LivePlaybackService.isForegroundActive) {
+            LivePlaybackService.activeInstance?.refreshSessionAndNotification()
             return
         }
-
-        val shouldStartFresh = snap.bg &&
-            snap.room &&
-            snap.hasExo &&
-            !snap.hasError &&
-            !snap.isEndedWithoutRecovery &&
-            snap.wantsPlay &&
-            !snap.interrupted
-        if (!shouldStartFresh) return
-        if (!snap.hostInForeground) {
-            // Android 12-17 FGS safety: never attempt startForegroundService() while host is in background
-            return
-        }
+        if (pendingRoom != null || !state().mayStart) return
         try {
-            serviceStartInFlight = true
+            pendingRoom = roomSession()
             ContextCompat.startForegroundService(
                 appContext,
                 Intent(appContext, LivePlaybackService::class.java)
             )
-        } catch (e: IllegalStateException) {
-            playerController.monitor?.service("serviceRejected")
-            serviceStartInFlight = false
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                e is ForegroundServiceStartNotAllowedException
-            ) {
-                AppLog.w("LiveFGS", "FGS start disallowed by OS background policy: ${e.message}")
-            } else {
-                AppLog.w("LiveFGS", "IllegalStateException starting LivePlaybackService: ${e.message}")
-            }
-        } catch (t: Throwable) {
-            playerController.monitor?.service("serviceFailed")
-            serviceStartInFlight = false
-            AppLog.w("LiveFGS", "Failed to start LivePlaybackService: ${t.message}")
-        }
-    }
-
-    private fun stopServiceIfActive() {
-        if (serviceStartInFlight && !LivePlaybackService.isForegroundActive) {
-            // Let pending onStartCommand complete its mandatory synchronous ServiceCompat.startForeground(...)
-            // first; it immediately checks shouldKeepServiceRunning() == false and stops cleanly without FGS crash.
-            return
-        }
-        if (serviceRunning || LivePlaybackService.activeInstance != null) {
-            playerController.monitor?.service("serviceStopRequested")
-            serviceRunning = false
-            serviceStartInFlight = false
-            LivePlaybackService.activeInstance?.let { svc ->
-                try {
-                    ServiceCompat.stopForeground(svc, ServiceCompat.STOP_FOREGROUND_REMOVE)
-                } catch (_: Throwable) {
-                }
-            }
-            try {
-                appContext.stopService(Intent(appContext, LivePlaybackService::class.java))
-            } catch (_: Throwable) {
-            }
+        } catch (e: RuntimeException) {
+            pendingRoom = null
+            val denied = e is IllegalStateException || e is SecurityException
+            playerController.monitor?.service(
+                if (denied) "serviceRejected" else "serviceFailed",
+                if (denied) "startRejected" else "startFailed"
+            )
+            AppLog.w("LiveFGS", if (denied) "Service start rejected" else "Service start failed")
         }
     }
 
     fun release() {
         if (released) return
         released = true
-        stopServiceIfActive()
+        pendingRoom = null
         if (activeController === this) {
+            if (LivePlaybackService.isForegroundActive) LivePlaybackService.activeInstance?.stopForegroundAndSelf("released")
             activeController = null
         }
         if (ownsScope) {
@@ -447,22 +370,6 @@ class LivePlaybackServiceController(
     companion object {
         @Volatile
         internal var activeController: LivePlaybackServiceController? = null
-
-        @Volatile
-        private var serviceStartInFlight: Boolean = false
-
-        @Volatile
-        private var serviceRunning: Boolean = false
-
-        internal fun onServiceEnteredForeground() {
-            serviceStartInFlight = false
-            serviceRunning = true
-        }
-
-        internal fun onServiceDestroyed() {
-            serviceStartInFlight = false
-            serviceRunning = false
-        }
     }
 }
 
@@ -492,32 +399,53 @@ class LivePlaybackService : Service() {
         ensureNotificationChannel()
         syncMediaSessionWithCurrentPlayer()
 
-        // Android 12-17 strict FGS contract: unconditionally promote to foreground synchronously
-        // on the very first execution path BEFORE checking stop conditions or handling actions!
-        val foregroundServiceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-        } else {
-            0
-        }
-        ServiceCompat.startForeground(
-            this,
-            NOTIFICATION_ID,
-            buildPlaybackNotification(),
-            foregroundServiceType
-        )
-        isForegroundActive = true
-        LivePlaybackServiceController.onServiceEnteredForeground()
-
         val controller = LivePlaybackServiceController.activeController
-        controller?.playerController?.monitor?.service("serviceStarted")
-        when (intent?.action) {
-            ACTION_PLAY -> controller?.playerController?.setPlaybackFromMediaControl(true)
-            ACTION_PAUSE -> controller?.playerController?.setPlaybackFromMediaControl(false)
-            ACTION_STOP_CLOSE_ROOM -> controller?.closeRoomFromMediaControl()
+        // A start already accepted by startForegroundService() still needs synchronous promotion.
+        // A transport command delivered to a running service should not promote it again.
+        if (!isForegroundActive) {
+            val foregroundServiceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            } else {
+                0
+            }
+            val notification = buildPlaybackNotification()
+            try {
+                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, foregroundServiceType)
+            } catch (e: RuntimeException) {
+                if (e !is SecurityException && e !is IllegalStateException) throw e
+                AppLog.w("LiveFGS", "Foreground promotion rejected")
+                // Stop only this launch. A room switch may already have queued a newer start.
+                stopSelf(startId)
+                if (intent?.action == ACTION_STOP_CLOSE_ROOM) {
+                    controller?.playerController?.monitor?.mediaControl("notificationStop")
+                    controller?.closeRoomFromMediaControl()
+                }
+                controller?.onPromotionRejected()
+                return START_NOT_STICKY
+            }
+            isForegroundActive = true
+            controller?.onServiceEnteredForeground()
         }
 
-        if (controller == null || !controller.shouldKeepServiceRunning()) {
-            stopForegroundAndSelf()
+        val pc = controller?.playerController
+        when (intent?.action) {
+            ACTION_PLAY -> {
+                pc?.monitor?.mediaControl("notificationPlay")
+                pc?.setPlaybackFromMediaControl(true)
+            }
+            ACTION_PAUSE -> {
+                pc?.monitor?.mediaControl("notificationPause")
+                pc?.setPlaybackFromMediaControl(false)
+            }
+            ACTION_STOP_CLOSE_ROOM -> {
+                pc?.monitor?.mediaControl("notificationStop")
+                controller?.closeRoomFromMediaControl()
+            }
+        }
+
+        val cause = controller?.stopCause()
+        if (controller == null || cause != null) {
+            stopForegroundAndSelf(cause ?: "noController")
             return START_NOT_STICKY
         }
 
@@ -528,26 +456,28 @@ class LivePlaybackService : Service() {
     override fun onTimeout(startId: Int) {
         LivePlaybackServiceController.activeController?.playerController?.monitor?.service("serviceTimeout")
         AppLog.w("LiveFGS", "LivePlaybackService onTimeout(startId=$startId)")
-        stopForegroundAndSelf()
+        stopForegroundAndSelf("timeout")
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         LivePlaybackServiceController.activeController?.playerController?.monitor?.service("serviceTimeout")
         AppLog.w("LiveFGS", "LivePlaybackService onTimeout(startId=$startId, fgsType=$fgsType)")
-        stopForegroundAndSelf()
+        stopForegroundAndSelf("timeout")
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         AppLog.i("LiveFGS", "App task swiped from Recents; stopping background live stream")
-        LivePlaybackServiceController.activeController?.playerController?.monitor?.service("taskRemoved")
+        LivePlaybackServiceController.activeController?.playerController?.monitor?.service("taskRemoved", "taskRemoved")
         LivePlaybackServiceController.activeController?.onTaskRemovedFromRecents()
-        stopForegroundAndSelf()
+        stopForegroundAndSelf("taskRemoved")
         super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
-        isForegroundActive = false
-        LivePlaybackServiceController.activeController?.playerController?.monitor?.service("serviceDestroyed")
+        if (activeInstance === this) {
+            isForegroundActive = false
+            LivePlaybackServiceController.activeController?.playerController?.monitor?.service("serviceDestroyed")
+        }
         observerJob?.cancel()
         observerJob = null
         observedController = null
@@ -560,15 +490,15 @@ class LivePlaybackService : Service() {
         if (activeInstance === this) {
             activeInstance = null
         }
-        LivePlaybackServiceController.onServiceDestroyed()
         super.onDestroy()
     }
 
     internal fun refreshSessionAndNotification() {
         if (!isForegroundActive) return
         val controller = LivePlaybackServiceController.activeController
-        if (controller == null || !controller.shouldKeepServiceRunning()) {
-            stopForegroundAndSelf()
+        val cause = controller?.stopCause()
+        if (controller == null || cause != null) {
+            stopForegroundAndSelf(cause ?: "noController")
             return
         }
         syncMediaSessionWithCurrentPlayer()
@@ -582,10 +512,11 @@ class LivePlaybackService : Service() {
         observedController = pc
         observerJob = serviceScope.launch {
             launch {
-                pc.exoPlayer.collect { exo ->
-                    if (!controller.shouldKeepServiceRunning() || exo == null) {
-                        stopForegroundAndSelf()
-                    } else {
+                pc.exoPlayer.collect {
+                    val cause = controller.stopCause()
+                    if (cause != null) {
+                        stopForegroundAndSelf(cause)
+                    } else if (isForegroundActive) {
                         syncMediaSessionWithCurrentPlayer()
                         updateForegroundNotification()
                     }
@@ -615,8 +546,9 @@ class LivePlaybackService : Service() {
                         pc.isHostInForeground
                     ) { _, _, _, _, _ -> Unit }
                 ) { _, _ -> Unit }.collect {
-                    if (!controller.shouldKeepServiceRunning()) {
-                        stopForegroundAndSelf()
+                    val cause = controller.stopCause()
+                    if (cause != null) {
+                        stopForegroundAndSelf(cause)
                     } else if (isForegroundActive) {
                         updateForegroundNotification()
                     }
@@ -665,8 +597,12 @@ class LivePlaybackService : Service() {
         }
     }
 
-    private fun stopForegroundAndSelf() {
+    internal fun stopForegroundAndSelf(cause: String) {
+        if (!isForegroundActive || activeInstance !== this) return
         isForegroundActive = false
+        observerJob?.cancel()
+        observerJob = null
+        LivePlaybackServiceController.activeController?.playerController?.monitor?.service("serviceStopRequested", cause)
         try {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         } catch (_: Throwable) {
