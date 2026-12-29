@@ -6,6 +6,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
+import androidx.annotation.RequiresApi
 import androidx.core.net.toUri
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.MutablePreferences
@@ -532,6 +533,7 @@ class UserLibraryRepository(
         fun deleteFile(file: File): Boolean = file.delete()
     }
 
+    @RequiresApi(26)
     internal class AndroidRecordingStorageAccess(
         private val context: Context
     ) : RecordingStorageAccess {
@@ -566,6 +568,7 @@ class UserLibraryRepository(
         }
     }
 
+    @RequiresApi(26)
     suspend fun deleteRecording(context: Context, item: RecordedVideoItem): Result<Unit> {
         return deleteRecording(item, AndroidRecordingStorageAccess(context))
     }
@@ -955,6 +958,7 @@ class UserLibraryRepository(
             "/mnt/runtime"
         )
 
+        @RequiresApi(26)
         internal fun probeFileAttributes(file: File): StoragePresence {
             return try {
                 Files.readAttributes(
@@ -976,6 +980,7 @@ class UserLibraryRepository(
             }
         }
 
+        @RequiresApi(26)
         internal fun probeDirectoryAccess(dir: File): DirectoryProbeState {
             val attrs = try {
                 Files.readAttributes(
@@ -1010,6 +1015,7 @@ class UserLibraryRepository(
             }
         }
 
+        @RequiresApi(26)
         internal fun probeNearestExistingAncestorAccess(file: File): DirectoryProbeState {
             val parent = file.parentFile ?: return DirectoryProbeState.INACCESSIBLE
             return when (probeDirectoryAccess(parent)) {
@@ -1044,6 +1050,7 @@ class UserLibraryRepository(
             }
         }
 
+        @RequiresApi(26)
         internal fun probeFileWith(
             fileExists: () -> Boolean,
             externalStorageStateProvider: () -> String?,
@@ -1222,6 +1229,7 @@ class UserLibraryRepository(
                 filePath.contains("/Android/media/")
         }
 
+        @RequiresApi(26)
         internal fun isStorageRootAvailable(context: Context, file: File): Boolean {
             val filePath = normalizedPath(file)
 

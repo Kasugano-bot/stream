@@ -6,11 +6,26 @@
 
 ## 1. 总体分层与模块化架构
 
+### 设备发行版
+
+同一 `app` 模块用 `device` 产品维度生成 `phone` 和 `tv`。二者共用平台协议、播放器、弹幕、数据模型与 `StreamUiBridge`。各自的 `MainActivity` 放在对应源集，电视包追加 `.tv`，两个应用各自持有沙箱、文件提供者和版本码。手机版最低 API 28，电视版最低 API 24。
+
+电视端不依赖系统把设备识别成 Android TV。清单同时声明普通和 Leanback 桌面入口，触屏和 Leanback 均为可选功能。界面按窗口尺寸适配 4∶3 与宽屏。旧系统使用分层图标，标准和 URL 安全的 Base64 编解码用 Kotlin 标准库，录像文件探测与手机更新安装只在支持的版本开放。
+
+- `TvBrowser` 保存当前平台、分区或搜索词、当前结果页及返回目标。网络请求绑定递增序号。平台返回的大页按 6 或 8 张卡片分屏显示，进入播放器时卸载网格，保留当前列表作为换台顺序。
+- `TvTarget` 和 `TvFocus` 协作管理焦点。设置对话框独立持有焦点，订阅列表重排时按房间身份恢复。`TvPlayerFocus` 将物理按键映射为控制栏和选项面板的操作，按选项 ID 应用选择，保留换台前的红外按键去重记录。
+- `rankedVideoQuality` 按平台提供的码率为电视预选视频档位。虎牙直播使用已有房间快照，轮播等待实际清晰度列表。B 站优先按 QN 解析，手动选择清晰度绕过预选。手机版沿用原有档位顺序。
+- 电视默认关闭弹幕。关闭时移除弹幕舞台且不订阅聊天室消息。开启时根据房间、播放意图、可见性和错误状态建立或停止连接。封面在固定尺寸下串行解码，Coil 内存预算为 2–4 MiB，磁盘上限 64 MiB。进入直播间、转入后台或收到低内存信号时释放缓存。
+
+操作说明和验证命令见[电视与投影仪指南](ANDROID_TV.md)。
+
+### 共享模块
+
 PureStream 面向 **Android 17 (API 37.2)** 原生构建，采用 **纯 Kotlin + Jetpack Compose (Material 3 Expressive 1.5.0) + Media3 (1.11.1) + OkHttp (5.5.1)** 单模块清晰分包（Clean Package Boundaries）架构。全工程摒弃反射式依赖注入框架、笨重的嵌入式 JS 引擎（QuickJS / V8）、重型 Protobuf 运行库与 FFmpeg 原生动态库，将 WebView 登录严格隔离于按需即焚的独立 `:login` 进程，使开启 R8 资源压缩与代码混淆后的七平台 V3 签名 Release APK 体积控制在 **约 10 MiB**（含离线 IP 数据），并原生满足 Android 17 **16 KB 内存页对齐 (`useLegacyPackaging = false`)** 规范。
 
 ```mermaid
 flowchart TD
-    subgraph UI["UI Expressive 层 (ui/)"]
+    subgraph UI["手机界面 (phone/ + ui/)"]
         Root["PureStreamRootApp\nNavigationSuiteScaffold + SharedTransitionLayout"]
         Screens["Explore / Favorites / Categories\nSearchAndDirectJump / LiveRoom / ProfileSettings"]
         Sheets["画质线路 / 弹幕设置 / 扫码与WebView登录 / GitHub更新"]
@@ -51,6 +66,7 @@ flowchart TD
 
     Root --> Screens
     Screens --> Sheets
+    Television["电视与投影仪 (tv/)\nTvApp / TvBrowser / TvPlayer"] <-->|"StateFlow / 遥控器操作"| UiBridge
     UI <-->|"StateFlow / SharedFlow"| UiBridge
     UiBridge --> Registry
     UiBridge --> Player

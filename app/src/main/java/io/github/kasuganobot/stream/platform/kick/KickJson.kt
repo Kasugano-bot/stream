@@ -4,7 +4,7 @@ import io.github.kasuganobot.stream.core.json.FlexJson
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.RoomInputParser
 import io.github.kasuganobot.stream.core.text.LiveTextUtils
-import java.util.Base64
+import io.github.kasuganobot.stream.core.text.urlBase64
 import java.util.Locale
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -47,7 +47,7 @@ internal object KickJson {
     fun encodePopularCursor(page: Int, limit: Int = 24): String {
         val offset = ((page - 1).coerceAtLeast(0)) * limit
         val payload = """{"o":$offset}""".toByteArray(Charsets.UTF_8)
-        return Base64.getUrlEncoder().withoutPadding().encodeToString(payload)
+        return urlBase64.encode(payload)
     }
 
     /**

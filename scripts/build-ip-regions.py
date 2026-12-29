@@ -12,7 +12,7 @@ SOURCES = (
     (4, "ipv4_source.txt", "df63b386666953f91e4564693cb005b07ad82227bb29c2877753f2075081e63a"),
     (16, "ipv6_source.txt", "50148eba535b7d20a497c2cb84eba794257cdbad0351e9b744c13a5a2136bef3"),
 )
-ASSETS = Path(__file__).resolve().parents[1] / "app/src/main/assets"
+ASSETS = Path(__file__).resolve().parents[1] / "app/src/phone/assets"
 
 
 def ranges(source_dir, width, name, digest):

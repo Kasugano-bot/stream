@@ -3,11 +3,11 @@ package io.github.kasuganobot.stream.platform.douyu
 import io.github.kasuganobot.stream.core.json.FlexJson
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.text.LiveTextUtils
+import io.github.kasuganobot.stream.core.text.standardBase64
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import java.security.SecureRandom
-import java.util.Base64
 
 data class SanitizedDouyuAuth(
     val did: String,
@@ -135,7 +135,7 @@ object DouyuCookieSanitizer {
             if (rem != 0) {
                 payloadB64 += "=".repeat(4 - rem)
             }
-            val payloadText = String(Base64.getDecoder().decode(payloadB64), Charsets.UTF_8)
+            val payloadText = String(standardBase64.decode(payloadB64), Charsets.UTF_8)
             FlexJson.parser.parseToJsonElement(payloadText).jsonObject
         } catch (_: Throwable) {
             null

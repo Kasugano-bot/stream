@@ -357,6 +357,7 @@ class DouyinUnitTest {
 
         // Fake "origin" (aliased to _hd) and replay-tagged "ld" (rtm_expr_tag=reflow_room_info) MUST be dropped!
         assertEquals(listOf("uhd", "hd"), tiers.map { it.quality.id })
+        assertEquals(listOf(10_000, 6_000), tiers.map { it.quality.bitrate })
 
         // Tier 0 ("uhd", HEVC h265): CRITICAL MEDIA3 CODEC GUARD -> ONLY HLS (.m3u8) candidates, NO FLV!
         val hevcTier = tiers[0]

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 320 x 180 at xhdpi. The lettering is part of the banner on launchers that hide labels. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="160dp" android:height="90dp"
+    android:viewportWidth="320" android:viewportHeight="180">
+    <path android:fillColor="#0E1726" android:pathData="M0,0h320v180H0z" />
+    <path android:fillColor="#152A3D" android:pathData="M0,138C85,105 204,205 320,112V180H0Z" />
+    <path android:fillColor="#1B3848" android:pathData="M0,155C105,112 202,225 320,135V180H0Z" />
+    <group android:translateX="5" android:translateY="36">
+        <path android:strokeColor="#65F5D2" android:strokeWidth="5" android:strokeLineCap="round"
+            android:pathData="M54,22A32,32 0,1 1,26,70" />
+        <path android:strokeColor="#A78BFA" android:strokeWidth="5" android:strokeLineCap="round"
+            android:pathData="M23,45A32,32 0,0 1,44,23" />
+        <path android:fillColor="#FFFFFF"
+            android:pathData="M45,38Q45,34 49,36L73,51Q77,54 73,57L49,72Q45,74 45,70Z" />
+        <path android:fillColor="#FF5470" android:pathData="M78,30m-6,0a6,6 0,1 0,12,0a6,6 0,1 0,-12,0" />
+    </group>
+    <!-- 流光直播 -->
+    <group android:translateX="107" android:translateY="73">
+        <path android:strokeColor="#FFFFFF" android:strokeWidth="3.2" android:strokeLineJoin="round"
+            android:pathData="M2,3l6,5M1,12l6,5M7,21L2,32M20,1l2,5M10,7H34M21,8l-8,9 17,-2M26,11l7,8M14,20q0,9 -5,13M21,20v13M28,19v10q0,3 3,3h1q2,0 2,-6" />
+        <path android:strokeColor="#FFFFFF" android:strokeWidth="3.2" android:strokeLineJoin="round"
+            android:pathData="M55,1v15M42,4l7,9M68,4l-7,9M39,16h33M50,17q0,13 -12,16M60,17v12q0,3 3,3h5q3,0 3,-7" />
+        <path android:strokeColor="#FFFFFF" android:strokeWidth="3.2"
+            android:pathData="M76,6h34M93,1v10M82,31V11h22V31M83,16h20M83,21h20M83,26h20M75,31h36" />
+        <path android:strokeColor="#FFFFFF" android:strokeWidth="2.9" android:strokeLineJoin="round"
+            android:pathData="M115,9h10M120,1v29q0,3 -5,2M114,21l11,-5M126,5l20,-3M136,4v15M127,7l3,4M145,5l-3,5M125,12h23M135,12l-11,8M137,12l11,7M128,34V20h16v14M128,26h16M128,32h16M136,20v12" />
+    </group>
+    <path android:fillColor="#65F5D2" android:pathData="M266,77h30q4,0 4,4v18q0,4 -4,4h-30q-4,0 -4,-4V81q0,-4 4,-4" />
+    <path android:strokeColor="#0E1726" android:strokeWidth="3" android:strokeLineJoin="round"
+        android:pathData="M267,84h13M273.5,84v13M282,83l5.5,13 5.5,-13" />
+</vector>

@@ -82,7 +82,6 @@ import coil3.network.NetworkHeaders
 import coil3.network.httpHeaders
 import coil3.request.ImageRequest
 import coil3.request.allowHardware
-import coil3.request.crossfade
 import coil3.size.Precision
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.LiveStatus
@@ -222,7 +221,6 @@ fun PlatformAsyncImage(
                     .size(targetWidthPx, targetHeightPx)
                     .precision(Precision.INEXACT)
                     .allowHardware(true)
-                    .crossfade(true)
                     .build()
             }
             AsyncImage(

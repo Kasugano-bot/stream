@@ -95,6 +95,8 @@ class LocalCiScriptTest {
             parentFile?.mkdirs()
             writeText(
                 """
+                val tvVersionCode = 101
+                val tvVersionName = "1.0.0-tv.1"
                 android {
                     buildToolsVersion = "test-tools"
                     defaultConfig {
@@ -131,8 +133,10 @@ class LocalCiScriptTest {
                       ;;
                   esac
                 done
-                mkdir -p "${'$'}build_dir/outputs/apk/release"
-                printf '\x50\x4b\x03\x04TEST_APK_PAYLOAD' > "${'$'}build_dir/outputs/apk/release/app-release.apk"
+                flavor=phone
+                if [[ "$*" == *assembleTvRelease* ]]; then flavor=tv; fi
+                mkdir -p "${'$'}build_dir/outputs/apk/${'$'}flavor/release"
+                printf '\x50\x4b\x03\x04TEST_APK_PAYLOAD' > "${'$'}build_dir/outputs/apk/${'$'}flavor/release/app-${'$'}flavor-release.apk"
                 """.trimIndent()
             )
             setExecutable(true)
@@ -150,7 +154,15 @@ class LocalCiScriptTest {
                 version="${'$'}{version%% *}"
                 code="${'$'}{args#*-PappVersionCode=}"
                 code="${'$'}{code%% *}"
-                echo "package: name='io.github.kasuganobot.stream' versionCode='${'$'}{STUB_APK_VERSION_CODE:-${'$'}code}' versionName='${'$'}version'"
+                package=io.github.kasuganobot.stream
+                if [[ "${'$'}args" == *assembleTvRelease* ]]; then package+=.tv; fi
+                echo "package: name='${'$'}{STUB_PACKAGE:-${'$'}package}' versionCode='${'$'}{STUB_APK_VERSION_CODE:-${'$'}code}' versionName='${'$'}version'"
+                if [[ "${'$'}package" == *.tv && -z "${'$'}{STUB_TV_NO_LAUNCHER:-}" ]]; then
+                  echo "launchable-activity: name='MainActivity'"
+                  echo "leanback-launchable-activity: name='MainActivity' banner='res/tv.xml'"
+                  echo "uses-feature-not-required: name='android.hardware.touchscreen'"
+                  echo "uses-feature-not-required: name='android.software.leanback'"
+                fi
                 """.trimIndent()
             )
             setExecutable(true)
@@ -435,8 +447,11 @@ class LocalCiScriptTest {
                       IFS='|' read -r rel_host rel_repo <<< "$(stub_extract_repo_and_host "$@")"
                       IFS='|' read -r rel_id rel_db_id rel_is_draft <<< "$(stub_current_release_meta)"
                       tc_part=""
+                      if [[ -n "${'$'}{STUB_GH_IS_PRERELEASE:-}" ]]; then
+                        tc_part=',"isPrerelease":'"${'$'}STUB_GH_IS_PRERELEASE"
+                      fi
                       if [[ -n "${'$'}{STUB_GH_TARGET_COMMITISH:-}" ]]; then
-                        tc_part=',"targetCommitish":"'"${'$'}{STUB_GH_TARGET_COMMITISH}"'"'
+                        tc_part+=',"targetCommitish":"'"${'$'}{STUB_GH_TARGET_COMMITISH}"'"'
                       fi
                       url_part=""
                       if [[ "${'$'}{STUB_GH_OMIT_RELEASE_URL:-false}" != "true" ]]; then
@@ -1264,12 +1279,52 @@ class LocalCiScriptTest {
         assertTrue(mismatch.output, mismatch.exitCode != 0 && mismatch.output.contains("版本码"))
         assertEquals("previous apk", apk.readText())
         assertEquals("previous hash", sha.readText())
-        File(env.repoDir, "app/build/outputs/apk/release/old.apk").writeText("stale file")
+        File(env.repoDir, "app/build/outputs/apk/phone/release/old.apk").writeText("stale file")
         val ambiguous = build("v1.0.0")
         assertTrue(ambiguous.output, ambiguous.exitCode != 0 && ambiguous.output.contains("多个 APK"))
         assertEquals("previous apk", apk.readText())
         assertEquals("previous hash", sha.readText())
         assertFalse(apk.parentFile!!.listFiles().orEmpty().any { it.name.startsWith(".verify.") })
+    }
+
+    @Test
+    fun tvBuildUsesItsOwnPackageAndNeverStagesOrPublishesThePhoneArtifact() {
+        val env = createIsolatedRepo()
+        val sdk = env.fakeAndroidSdkDir.absolutePath
+        fun run(vararg args: String, wrongPackage: Boolean = false, noLauncher: Boolean = false) = runExec(
+            env.repoDir, listOf("bash", "./scripts/local-ci.sh") + args,
+            mapOf("ANDROID_HOME" to sdk, "ANDROID_SDK_ROOT" to sdk, "KEYSTORE_PATH" to "",
+                "STUB_PACKAGE" to if (wrongPackage) "io.github.kasuganobot.stream" else "",
+                "STUB_TV_NO_LAUNCHER" to if (noLauncher) "1" else "")
+        )
+        assertTrue(run("release", "--tv", "v1.0.0").exitCode != 0)
+        assertTrue(run("release", "v1.0.0-tv.1").exitCode != 0)
+        for (tag in listOf("v1.0.0-TV.1", "v1.0.0-tv", "v1.0.0+oss.tv.1")) {
+            assertTrue(run("build", tag).exitCode != 0)
+        }
+        assertTrue(run("ci", "--tv", "--tests", "*Tv*").exitCode != 0)
+        assertFalse(env.gradlewLog.exists())
+        assertFalse(env.ghLog.exists())
+
+        val phone = File(env.repoDir, "dist/PureStream-v1.0.0-universal-release.apk")
+        phone.parentFile!!.mkdirs()
+        phone.writeText("previous phone build")
+        val tv = File(env.repoDir, "dist/PureStream-v1.0.0-tv.1-release.apk")
+        val mismatch = run("ci", "--tv", "v1.0.0-tv.1", wrongPackage = true)
+        assertTrue(mismatch.output, mismatch.exitCode != 0 && mismatch.output.contains("包名"))
+        assertFalse(tv.exists())
+        val missing = run("build", "--tv", noLauncher = true)
+        assertTrue(missing.output, missing.exitCode != 0 && missing.output.contains("桌面入口"))
+        assertFalse(tv.exists())
+        val result = run("ci", "--tv")
+        assertEquals(result.output, 0, result.exitCode)
+        assertTrue(env.gradlewLog.readText().contains("lintTvRelease testTvDebugUnitTest assembleTvRelease"))
+        assertTrue(env.gradlewLog.readText().contains("-PappVersionName=1.0.0-tv.1 -PappVersionCode=101"))
+        assertTrue(tv.isFile)
+        assertTrue(File(tv.path + ".sha256").readText().trimEnd().endsWith(tv.name))
+        assertEquals("previous phone build", phone.readText())
+        assertEquals(0, run("test", "--tv", "--tests", "*Tv*").exitCode)
+        assertTrue(env.gradlewLog.readText().contains("testTvDebugUnitTest --tests *Tv*"))
     }
 
     @Test
@@ -1372,6 +1427,40 @@ class LocalCiScriptTest {
     }
 
     @Test
+    fun tvReleaseCreatesAnIndependentPrereleaseDraftWithOnlyTvAssets() {
+        val env = createIsolatedRepo()
+        val tag = "v1.0.0-tv.1"
+        val result = runLocalCiRelease(env, "missing", tag, "--tv", "--allow-debug-sign")
+        assertEquals(result.output, 0, result.exitCode)
+        val payload = File("${env.ghLog.absolutePath}.created_release_payload.json").readText().replace(" ", "")
+        assertTrue(payload.contains("\"tag_name\":\"$tag\""))
+        assertTrue(payload.contains("\"draft\":true"))
+        assertTrue(payload.contains("\"prerelease\":true"))
+        val calls = env.ghLog.readText()
+        assertTrue(calls.contains("assets?name=PureStream-$tag-release.apk"))
+        assertTrue(calls.contains("assets?name=PureStream-$tag-release.apk.sha256"))
+        assertFalse(calls.contains("universal-release.apk"))
+        assertFalse(calls.contains("api -X PATCH"))
+    }
+
+    @Test
+    fun tvReleaseMustNotReplaceAssetsOnAStableOrUnclassifiedRelease() {
+        val env = createIsolatedRepo()
+        val tag = "v1.0.0-tv.1"
+        git(env.repoDir, "tag", "-a", tag, "-m", "TV preview")
+        git(env.repoDir, "push", "origin", tag)
+        for (state in listOf("false", "", "\"true\"")) {
+            val result = runLocalCiRelease(
+                env, "exists", tag, "--tv", "--replace-assets", "--allow-debug-sign",
+                extraEnv = mapOf("STUB_GH_IS_PRERELEASE" to state)
+            )
+            assertTrue(result.output, result.exitCode != 0 && result.output.contains("标记为预发布"))
+        }
+        assertFalse(env.gradlewLog.exists())
+        assertFalse(env.ghLog.readText().contains("api -X DELETE"))
+    }
+
+    @Test
     fun `release refuses to clobber existing GitHub Release when replace-assets is not explicitly passed`() {
         val env = createIsolatedRepo()
         git(env.repoDir, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
@@ -1414,7 +1503,7 @@ class LocalCiScriptTest {
         )
         assertEquals("Expected detached HEAD --replace-assets release to succeed:\n${res.output}", 0, res.exitCode)
         assertTrue("gradlew should have built APK", env.gradlewLog.exists())
-        assertTrue(env.gradlewLog.readText().contains("assembleRelease"))
+        assertTrue(env.gradlewLog.readText().contains("assemblePhoneRelease"))
         val ghCalls = env.ghLog.readText()
         assertFalse("replace-assets must NEVER call tag-based gh release upload --clobber:\n$ghCalls", ghCalls.contains("release upload"))
         assertFalse("replace-assets must NEVER call tag-based gh release download:\n$ghCalls", ghCalls.contains("release download"))
@@ -1567,8 +1656,8 @@ class LocalCiScriptTest {
                       ;;
                   esac
                 done
-                mkdir -p "${'$'}build_dir/outputs/apk/release"
-                printf '\x50\x4b\x03\x04TEST_APK_PAYLOAD' > "${'$'}build_dir/outputs/apk/release/app-release.apk"
+                mkdir -p "${'$'}build_dir/outputs/apk/phone/release"
+                printf '\x50\x4b\x03\x04TEST_APK_PAYLOAD' > "${'$'}build_dir/outputs/apk/phone/release/app-phone-release.apk"
                 git --git-dir="${env.bareOriginDir.absolutePath}" update-ref refs/tags/v1.0.0 "$commitB"
                 """.trimIndent()
             )
@@ -2055,7 +2144,7 @@ class LocalCiScriptTest {
         val captureDir = tempFolder.newFolder("isolated_build_capture_${System.nanoTime()}")
 
         // Exact Codex Repro 2: After gradlew produces the APK in -PpureStreamBuildDir, a concurrent build
-        // mutates shared app/build/outputs/apk/release/app-release.apk with completely different bytes!
+        // mutates shared app/build/outputs/apk/phone/release/app-phone-release.apk with completely different bytes!
         File(env.repoDir, "gradlew").apply {
             writeText(
                 """
@@ -2074,10 +2163,10 @@ class LocalCiScriptTest {
                   echo "ERROR: release mode did not pass -PpureStreamBuildDir" >&2
                   exit 1
                 fi
-                mkdir -p "${'$'}build_dir/outputs/apk/release"
-                printf '\x50\x4b\x03\x04PRIVATE_ISOLATED_APK_PAYLOAD' > "${'$'}build_dir/outputs/apk/release/app-release.apk"
-                mkdir -p app/build/outputs/apk/release
-                printf '\x50\x4b\x03\x04POISONED_SHARED_APP_BUILD_APK' > app/build/outputs/apk/release/app-release.apk
+                mkdir -p "${'$'}build_dir/outputs/apk/phone/release"
+                printf '\x50\x4b\x03\x04PRIVATE_ISOLATED_APK_PAYLOAD' > "${'$'}build_dir/outputs/apk/phone/release/app-phone-release.apk"
+                mkdir -p app/build/outputs/apk/phone/release
+                printf '\x50\x4b\x03\x04POISONED_SHARED_APP_BUILD_APK' > app/build/outputs/apk/phone/release/app-phone-release.apk
                 """.trimIndent()
             )
             setExecutable(true)
@@ -2542,8 +2631,8 @@ class LocalCiScriptTest {
                       ;;
                   esac
                 done
-                mkdir -p "${'$'}build_dir/outputs/apk/release"
-                printf '\x50\x4b\x03\x04TEST_APK_PAYLOAD' > "${'$'}build_dir/outputs/apk/release/app-release.apk"
+                mkdir -p "${'$'}build_dir/outputs/apk/phone/release"
+                printf '\x50\x4b\x03\x04TEST_APK_PAYLOAD' > "${'$'}build_dir/outputs/apk/phone/release/app-phone-release.apk"
                 git remote set-url origin "${otherBare.absolutePath}"
                 """.trimIndent()
             )

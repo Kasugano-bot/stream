@@ -1,5 +1,6 @@
 package io.github.kasuganobot.stream.ui.screens
 
+import android.os.Build
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.absolutePadding
@@ -27,6 +28,7 @@ import androidx.compose.ui.unit.dp
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun rememberCameraRects(): List<IntRect> {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return emptyList()
     val view = LocalView.current
     val density = LocalDensity.current
     val cutout = WindowInsets.displayCutout

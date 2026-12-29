@@ -34,6 +34,9 @@ check(!formalSigningRequired || releaseStoreFile != null) { "正式签名文件�
 val requestedVersionCode = providers.gradleProperty("appVersionCode").orNull?.let {
     requireNotNull(it.toIntOrNull()?.takeIf { n -> n in 1..2_100_000_000 }) { "appVersionCode 无效" }
 }
+// The TV package has its own upgrade sequence. local-ci.sh reads the same defaults.
+val tvVersionCode = 151
+val tvVersionName = "1.5.0-tv.1"
 
 android {
     namespace = "io.github.kasuganobot.stream"
@@ -61,6 +64,24 @@ android {
         }
     }
 
+    flavorDimensions += "device"
+    productFlavors {
+        create("phone") {
+            dimension = "device"
+            isDefault = true
+            buildConfigField("boolean", "IS_TV", "false")
+        }
+        create("tv") {
+            dimension = "device"
+            applicationIdSuffix = ".tv"
+            versionCode = requestedVersionCode ?: tvVersionCode
+            versionName = (project.findProperty("appVersionName") as? String) ?: tvVersionName
+            // Lowest API supported by the shared Compose and image loading dependencies.
+            minSdk = 24
+            buildConfigField("boolean", "IS_TV", "true")
+        }
+    }
+
     signingConfigs {
         create("release") {
             if (releaseStoreFile != null) {
@@ -71,7 +92,7 @@ android {
                     ?: keystoreProps.getProperty("keyAlias")
                 keyPassword = System.getenv("KEY_PASSWORD")
                     ?: keystoreProps.getProperty("keyPassword")
-                // minSdk = 28 (Android 9+): v1 JAR signature (META-INF/*.SF/*.RSA) is never verified by OS
+                // Both variants support v2. Android 9+ also verifies v3.
                 enableV1Signing = false
                 enableV2Signing = true
                 enableV3Signing = true

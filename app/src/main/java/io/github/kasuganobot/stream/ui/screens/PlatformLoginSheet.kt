@@ -83,13 +83,13 @@ import io.github.kasuganobot.stream.core.model.PlatformAuthStatus
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
+import io.github.kasuganobot.stream.core.text.standardBase64
 import io.github.kasuganobot.stream.platform.douyin.DouyinCookieHelper
 import io.github.kasuganobot.stream.platform.kuaishou.KuaishouCookieHelper
 import io.github.kasuganobot.stream.ui.StreamUiBridge
 import io.github.kasuganobot.stream.ui.webview.WebViewLoginActivity
 import io.github.kasuganobot.stream.ui.components.ExpressiveMorphChip
 import io.github.kasuganobot.stream.ui.components.PlatformBrandPill
-import java.util.Base64
 import java.util.Locale
 import java.util.TreeMap
 import kotlinx.coroutines.CancellationException
@@ -124,7 +124,7 @@ object QrCodeGenerator {
         val rawBase64 = trimmed.substring(DATA_IMAGE_PNG_BASE64_PREFIX.length)
             .filterNot { it.isWhitespace() }
         require(rawBase64.isNotEmpty()) { "Empty base64 PNG payload" }
-        val bytes = Base64.getDecoder().decode(rawBase64)
+        val bytes = standardBase64.decode(rawBase64)
         require(
             bytes.size >= 4 &&
                 bytes[0] == 0x89.toByte() &&

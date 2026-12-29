@@ -25,6 +25,7 @@ import io.github.kasuganobot.stream.core.platform.DanmakuClient
 import io.github.kasuganobot.stream.core.platform.LivePlatformExtractor
 import io.github.kasuganobot.stream.core.platform.RoomPageResult
 import io.github.kasuganobot.stream.core.platform.RoomUnavailableException
+import io.github.kasuganobot.stream.core.text.standardBase64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -55,7 +56,6 @@ import java.net.URLEncoder
 import java.net.UnknownHostException
 import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
-import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.ThreadLocalRandom
 import java.util.concurrent.TimeUnit
@@ -398,7 +398,7 @@ class TwitchExtractor(
                 null
             } else {
                 val offset = (safePage - 1) * SEARCH_PAGE_SIZE
-                Base64.getEncoder().encodeToString(offset.toString().toByteArray(StandardCharsets.UTF_8))
+                standardBase64.encode(offset.toString().toByteArray(StandardCharsets.UTF_8))
             }
 
             val payload = buildJsonObject {

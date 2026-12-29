@@ -1298,7 +1298,8 @@ class DouyinExtractor internal constructor(
                         quality = StreamQuality(
                             id = tier.sdkKey,
                             name = tier.displayName,
-                            bitrate = tier.bitrate,
+                            // Douyin vbitrate is in bits/s. StreamQuality and its consumers use kbit/s.
+                            bitrate = tier.bitrate.coerceAtLeast(0) / 1_000,
                             sortOrder = tier.level
                         ),
                         candidates = candidates,

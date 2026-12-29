@@ -43,6 +43,7 @@ import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener
 import androidx.media3.extractor.ExtractorsFactory
 import androidx.media3.extractor.flv.FlvExtractor
+import io.github.kasuganobot.stream.BuildConfig
 import io.github.kasuganobot.stream.core.log.AppLog
 import io.github.kasuganobot.stream.core.model.PlaybackSleepTimer
 import io.github.kasuganobot.stream.core.model.DecodeMode
@@ -2856,7 +2857,8 @@ class StreamPlayerController internal constructor(
                 val peer = transport.address?.takeUnless { transport.viaProxy }
                 if (peer != lastPeer) {
                     lastPeer = peer
-                    region = if (peer == null) null else withContext(ioDispatcher) {
+                    // The offline IP index is packaged only with the phone diagnostics UI.
+                    region = if (BuildConfig.IS_TV || peer == null) null else withContext(ioDispatcher) {
                         OfflineRegions.lookup(peer) {
                             appContext.assets.open("regions.psip", android.content.res.AssetManager.ACCESS_RANDOM)
                         }

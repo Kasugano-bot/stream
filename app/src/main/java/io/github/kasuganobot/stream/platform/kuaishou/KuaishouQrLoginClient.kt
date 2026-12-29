@@ -8,6 +8,7 @@ import io.github.kasuganobot.stream.core.network.useCancellable
 import io.github.kasuganobot.stream.core.platform.PlatformAuthStore
 import io.github.kasuganobot.stream.core.platform.QrLoginSession
 import io.github.kasuganobot.stream.core.platform.QrPollStatus
+import io.github.kasuganobot.stream.core.text.standardBase64
 import io.github.kasuganobot.stream.platform.kuaishou.KuaishouInitialStateParser.intOrNull
 import io.github.kasuganobot.stream.platform.kuaishou.KuaishouInitialStateParser.longOrNull
 import io.github.kasuganobot.stream.platform.kuaishou.KuaishouInitialStateParser.stringOrEmpty
@@ -31,7 +32,6 @@ import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.SocketTimeoutException
 import java.net.URLEncoder
-import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
@@ -589,7 +589,7 @@ class KuaishouQrLoginClient(
                     .removePrefix(DATA_URI_PNG_PREFIX)
                     .filterNot { it.isWhitespace() }
                 if (stripped.isNotEmpty()) {
-                    val decoded = runCatching { Base64.getDecoder().decode(stripped) }.getOrNull()
+                    val decoded = runCatching { standardBase64.decode(stripped) }.getOrNull()
                     if (decoded != null && hasValidPngHeader(decoded)) {
                         return "$DATA_URI_PNG_PREFIX$stripped"
                     }

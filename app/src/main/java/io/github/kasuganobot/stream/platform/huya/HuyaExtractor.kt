@@ -3,6 +3,7 @@ package io.github.kasuganobot.stream.platform.huya
 import io.github.kasuganobot.stream.core.json.FlexJson
 import io.github.kasuganobot.stream.core.json.flexInt
 import io.github.kasuganobot.stream.core.log.AppLog
+import io.github.kasuganobot.stream.core.media.rankedVideoQuality
 import io.github.kasuganobot.stream.core.model.LiveCategory
 import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
 import io.github.kasuganobot.stream.core.model.LiveRoom
@@ -274,11 +275,14 @@ class HuyaExtractor internal constructor(
         fetchRoomSnapshot(roomId).room
     }
 
-    internal suspend fun resolveQualityIdForRank(roomId: String, rank: Int): String? {
+    internal suspend fun resolveQualityIdForRank(roomId: String, rank: Int, isTv: Boolean = false): String? {
         if (rank <= 0) return "0"
         return try {
-            val qualities = fetchRoomSnapshot(roomId).qualities
-            if (qualities.isEmpty()) null else qualities[rank.coerceAtMost(qualities.lastIndex)].id
+            val snapshot = fetchRoomSnapshot(roomId)
+            // Replay rates only appear in the moment response. Do not lock a TV
+            // to the placeholder "0" from the live profile before it arrives.
+            if (isTv && snapshot.room.status == LiveStatus.REPLAY && snapshot.candidates.isEmpty()) null
+            else rankedVideoQuality(snapshot.qualities, rank, isTv)?.id
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
