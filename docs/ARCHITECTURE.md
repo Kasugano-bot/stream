@@ -135,6 +135,8 @@ interface DanmakuClient {
 1. **多线路与多候选地址一等公民建模 (`PlayableStream`)**：
    每次调用 `resolvePlayableStream` 不仅返回当前选中的主播放地址 `url`、画质列表 `qualities` 与线路列表 `lines`，同时产出按骨干网优先级排好序的 `candidateUrls: List<StreamCandidateUrl>` 以及平台专属请求头 `headers`（`Referer`、`Origin`、`User-Agent`、`Cookie`）和流过期时间戳 `expiresAtEpochSec`。这使底层 `SeamlessFlvRenewalDataSource` 和 `LiveStreamRecorder` 无需感知具体平台即可实现 **毫秒级跨 CDN 自动故障转移** 与 **预过期无缝续期**。
 2. **`LivePlatformRegistry` 高并发聚合编排**：
+   - 全平台热门和搜索经 `queryPlatformsBounded` 并行查询，在调用方协程依次处理已完成结果。首屏可提前显示非空预览。预览不写缓存、不推进页码，最终结果仍按平台顺序合并。共享热门首屏的订阅者可看到同一份预览。离开搜索进房时取消未完成请求，返回后按保留的关键词和筛选继续。
+   - Coil 的图片请求使用独立的 OkHttp 队列与连接池。最多 6 个并发请求，每个主机最多 3 个。建连、读取和单次调用超时分别为 4、5 和 8 秒，直播长连接不采用这组参数。
    - **精选聚合交错流 (`getAggregatedPopularRooms`)**：使用 `coroutineScope` 并行拉取全部七大注册平台热门页（单平台受 6 秒 `CROSS_PLATFORM_QUERY_TIMEOUT_MS` 超时隔离保护），按 `0 until maxLen` 轮询交错合并（Round-Robin Interleaving）并按 `uniqueKey` 去重，保证首页信息流七平台均匀呈现且单个受限网络平台绝不拖慢整体首屏。
    - **有界并发关注状态刷新 (`refreshRoomsStatus`)**：通过 `Semaphore(concurrency = 6)` 并行刷新所有关注房间开播状态，相比传统串行轮询提速近 10 倍，同时避免瞬间突发连接触发平台 WAF 限流；刷新结果交由 `UserLibraryRepository.updateRefreshedRooms` 自动保持 `isPinned` 置顶标记并按 **置顶优先 -> 直播中 (`LIVE`) -> 轮播 (`REPLAY`) -> 未开播 (`OFFLINE`)** 稳定排序。
 3. **智能双栈 TLS 路由 (`NetworkClientFactory.streamCallFactory`)**：
@@ -266,7 +268,7 @@ B 站弹幕连接使用平台每 30 秒一次的业务心跳，单独关闭此 W
 ---
 
 ### 3.6 Twitch (`platform.twitch`)：100% 免登录双 `Client-Id` GraphQL、`usher/v2` 多编码原画与 IRCv3 弹幕
-- **免 `Client-Integrity` 双公开 `Client-Id` Raw GraphQL 容错**：内置主/备双公开 Web/TV `Client-Id` 自动故障转移、15 秒传输层熔断器与有界分页游标缓存（`BoundedPageCursorCache`），并实现 `refreshRoomsStatusBatch` 分块别名 GraphQL 批量开播状态刷新。
+- **Twitch 请求容错**：保留主备客户端切换和有界分页游标缓存（`BoundedPageCursorCache`）。自动发现请求在同一网络反复连接失败时依次冷却 15、30、60 秒，到期放行一次探测。网络变化后重新判断，手动进房和播放可立即重试。`refreshRoomsStatusBatch` 分块查询开播状态。
 - **零前贴片令牌与不封顶多编码 HLS 解析 (`TwitchHlsMasterParser`)**：通过 `player_type="popout"` 签发 `PlaybackAccessToken`，请求 `usher.ttvnw.net/api/v2/channel/hls/{login}.m3u8` 开启 `supported_codecs=av1,h265,h264` 与 `multigroup_video=true`（解锁 Enhanced Broadcasting 4K/2K/1080p60 CMAF fMP4 & TS 原画）；同分辨率与帧率下按 **`HEVC > AVC > AV1`** 优先调度硬件解码低发热流，并提取 `audio_only` 独立音频档位。
 - **匿名 IRCv3 WebSocket 弹幕 (`TwitchDanmakuClient` & `TwitchIrcCodec`)**：连接 `wss://irc-ws.chat.twitch.tv:443`，开启 `CAP REQ :twitch.tv/tags twitch.tv/commands` 并以匿名 `justinfan` 账号进房，实时解析 IRCv3 标签中的发送者 `display-name`、`color` 24 位色彩与 `USERNOTICE` 订阅醒目通知。
 
@@ -334,7 +336,8 @@ sequenceDiagram
 - B 站将平台返回的编码写入 `StreamLine.videoCodec`。选路先遵守实际下发画质，同 CDN 同档优先 AVC FLV。Media3 1.11.1 的默认 FLV 读取器处理 AVC，只有标记为 HEVC 的 FLV 才进入 `HevcFlvExtractor`。它读取传统 Codec ID 12 或增强型 hvc1/hev1 标签，将长度前缀转换为 Annex B 起始码，解析 AAC 音轨和有符号 CTS。录像仍复用解封装前的原始标签。同一数据源只在相同编码间续接，跨编码切换交给播放器重新准备。
 - `Call.useCancellable` 覆盖等待响应头和消费响应体两个阶段。同步 FLV 加载器用每个媒体源独立的 Job 管理建连、读流和预取，退房或替换时只取消该源拥有的请求。
 - 播放中途发生缓冲时，默认 2 秒触发恢复。如果 HLS 列表在截止前 1 秒内刚加载完成，截止时间最多推迟到第 3 秒，重复返回列表不会继续延长。已有媒体字节流入时沿用原有的 4.5 秒上限。切换房间会重置恢复次数。
-- 已出画的前台 FLV 在同一数据源上反复缓冲时，累计持续至少 1 秒且已恢复的次数。若取得候选列表后 20 秒内第三次缓冲达到 1.2 秒，复核可见性、分流订阅、录像、带内续接与恢复预算。仅直接切换到下一条不同线路、同编码的 FLV，跳过已知即将过期的地址。此分支不发起异步续期。其余情况继续用本次缓冲的原始截止时间，准备新源、切换解码、转后台、开始录像或暂停都会重置计数。
+- 已出画的前台 FLV 在同一数据源上 20 秒内出现两次至少 1 秒且已恢复的缓冲，第三次缓冲达到 1.2 秒时复核可见性、分流订阅、录像、带内续接与恢复预算。近期列表优先使用下一条不同线路、同编码且有效的 FLV。长播列表过旧时可提前查询一次，只有同房间、同画质、同编码且确实更新的合适备线才提前切换。原流恢复时取消查询，普通恢复可复用本轮查询结果。准备新源、切换解码、转后台、开始录像或暂停都会重置计数。
+- FLV 连接通过本地 OkHttp 标签关联请求序号。重开同一媒体源时优先使用本网络最近实际接通的有效请求地址，保留原始线路头，不复用重定向目标。在 120 秒内两次遇到非法 TLS 主机名的入口会暂时排到健康候选之后。最多跟踪 16 项，手选保留优先级，成功和换网清理记录。所有地址过期时同源同网仅发起一次过期刷新，成功接通后重置。录制续接按当前实际线路的截止时间预取。
 - 刷新请求绑定当前播放器、媒体源和本次恢复任务。若初次加载或中途缓冲期间原流已正常播放，取消尚未完成的地址刷新，保留原流及其续期计划。画面冻结时播放器仍可能报告正在播放，此时继续执行恢复。
 - Twitch HLS 首次建连时，卡顿检测等待 6 秒。每连续刷新一次，重连的准备阶段再多留 3 秒，最长 15 秒。每轮仍限 5 次自动刷新。等待时长仅作用于播放器准备阶段，取新地址所需的时间另计。中途缓冲和其他平台的检测阈值不变。
 - Twitch 在播放中途触发缓冲恢复时，如果当前可跳转的直播窗口中，播放点距窗口起点不超过 12 秒且比默认播放点落后至少 12 秒，先在原线路跳到默认播放点。两项都按同一窗口计量，避免依赖手机时钟。启用 HLS 录制分流时跳过这个预防性操作。若 HLS 已发生 [Media3 直播窗口过期错误](https://developer.android.com/media/media3/exoplayer/live-streaming)，先在原媒体源执行 `seekToDefaultPosition()` 和 `prepare()`。两种操作各限每房间 30 秒一次，仍未恢复则沿用原有换线和续期逻辑。
@@ -345,7 +348,8 @@ sequenceDiagram
 
 - `LiveRoomUiState.isListening` 由独立音频档位或本地停用视频轨决定。Twitch 与 Kick 正在播放且没有录像时优先使用平台提供的独立音频。Kick 的音频地址保存在 `PlayableStream.audioOnlyQuality`，不参与视频清晰度排序。解析时缺少该档位可在已有音轨上停用视频。返回画面时优先选回同一房间上次使用的视频档位，并保留暂停状态。退房后清除本次听播状态。
 - 混合流通过 Media3 的 `setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)` 停用视频轨，同时卸载画面和滚动弹幕，保留前台聊天。原始音视频仍在传输，可以复用原流录像。独立音频状态下禁用视频录像。
-- 画面不可见且有选中的音视频轨时，连续播放 5 秒后暂停视频解码。画中画可见、正在录制、没有音频、处于焦点中断或手动听播时跳过。自动状态独立于手动听播偏好，回到前台恢复视频选择，不改变用户暂停意图。
+- 画面不可见且有选中的音视频轨时，亮屏连续播放 12 秒、息屏连续播放 5 秒后暂停视频解码。屏幕状态变化只调整截止时间，不重置本轮计时。复用播放监控的系统广播和采样，避免轮询。画中画可见、正在录制、没有音频、处于焦点中断或手动听播时跳过。自动状态独立于手动听播偏好。
+- 播放服务启动请求绑定房间会话。若应用已不可见，系统拒绝将服务提升为前台服务时，复用无服务时的暂停逻辑。除录像等仍需持有播放器的场景外释放闲置资源，保留回到前台时的播放意愿。迟到的拒绝不能暂停已切换到的新房间。
 - 自动恢复视频后，若该流之前有画面且仍在播放，窗口可见、渲染表面可用、已选中音视频轨且用户开启了卡顿自动刷新，等待首帧 8 秒未果才触发原有恢复流程。
 - 定时关闭保存单调时钟截止时间，设置或替换时重新调度一次。回前台、网络或音频焦点恢复、重新准备和重新播放时复核。主动媒体播放命令会清理已过期的旧计时器。只有可见的倒计时使用逐秒更新，录像进度由计时控件直接订阅。
 - 听播期间暂停画面冻结检测，保留缓冲检测。自动小窗和手动入口共用 `canEnterPiP`。离开应用是否保持播放由原有后台播放设置决定。
