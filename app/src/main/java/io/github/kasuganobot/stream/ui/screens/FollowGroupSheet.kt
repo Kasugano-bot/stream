@@ -151,8 +151,7 @@ internal fun FollowGroupSheet(
                                     .then(
                                         if (target == null) Modifier.clickable(enabled = !saving, onClickLabel = "编辑分组", onClick = edit)
                                         else Modifier.toggleable(selected, enabled = !saving, role = Role.Checkbox) {
-                                            val ids = if (it) selectedIds + group.id else selectedIds - group.id
-                                            commit(FollowGroupEdit.Assign(target.followKey, ids))
+                                            commit(FollowGroupEdit.SetMembership(target.followKey, group.id, it))
                                         }
                                     )
                                     .padding(start = 14.dp, top = 8.dp, bottom = 8.dp, end = 6.dp)

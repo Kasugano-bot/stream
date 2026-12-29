@@ -7,6 +7,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -105,6 +106,7 @@ fun FavoritesScreen(
     val grouped = remember(rooms, groups, activeGroup) { FollowGroups.select(rooms, groups, activeGroup) }
     val choices = remember(grouped, filter) { filter.choices(grouped) }
     val visible = remember(grouped, filter) { filter.select(grouped) }
+    val commonStatus = if (choices.isEmpty()) grouped.firstOrNull()?.status else null
     val list = preferences.compactFavorites
 
     fun selectGroup(id: String?) {
@@ -130,6 +132,7 @@ fun FavoritesScreen(
     ) {
         FavoritesHeader(
             groups = groups, activeGroup = activeGroup, hasRooms = rooms.isNotEmpty(),
+            commonStatus = commonStatus, groupSize = grouped.size,
             list = list, refreshing = refreshing, onGroup = ::selectGroup, onRefresh = ::refresh,
             onManage = { manageGroups = true },
             onLayout = { bridge.updatePreferences { it.copy(compactFavorites = !it.compactFavorites) } }
@@ -166,7 +169,8 @@ fun FavoritesScreen(
                     ) {
                         items(visible, key = { it.followKey }) { room ->
                             FavoriteRoom(
-                                room = room, list = list, showStatus = filter == FavoriteStatusFilter.ALL,
+                                room = room, list = list,
+                                showStatus = filter == FavoriteStatusFilter.ALL && commonStatus == null,
                                 onEnter = { onEnterRoom(room) }, onManage = { quickTarget = room.followKey }
                             )
                         }
@@ -203,6 +207,8 @@ private fun FavoritesHeader(
     groups: List<FollowGroup>,
     activeGroup: String?,
     hasRooms: Boolean,
+    commonStatus: LiveStatus?,
+    groupSize: Int,
     list: Boolean,
     refreshing: Boolean,
     onGroup: (String?) -> Unit,
@@ -223,17 +229,22 @@ private fun FavoritesHeader(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(Modifier.weight(1f)) {
-            Row(
+            FlowRow(
                 Modifier.heightIn(min = 48.dp)
                     .then(if (canFilter) Modifier.clickable(onClickLabel = "切换分组") { groupMenu = true } else Modifier),
-                verticalAlignment = Alignment.CenterVertically
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.Center,
+                itemVerticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false).semantics { heading() }
-                )
-                if (canFilter) Icon(Icons.Filled.ExpandMore, null, Modifier.padding(start = 4.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false).semantics { heading() }
+                    )
+                    if (canFilter) Icon(Icons.Filled.ExpandMore, null, Modifier.padding(start = 4.dp))
+                }
+                if (commonStatus != null) FavoriteStatus(commonStatus, overlay = false, count = groupSize)
             }
             if (canFilter && groupMenu) {
                 DropdownMenu(expanded = true, onDismissRequest = { groupMenu = false }) {
@@ -388,7 +399,7 @@ private val LiveStatus.favoriteLabel: String
     }
 
 @Composable
-private fun FavoriteStatus(status: LiveStatus, overlay: Boolean) {
+private fun FavoriteStatus(status: LiveStatus, overlay: Boolean, count: Int? = null) {
     val style = if (overlay) Modifier.background(Color.Black.copy(alpha = 0.68f), CircleShape)
         .padding(horizontal = 8.dp, vertical = 3.dp) else Modifier
     Row(style, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -396,7 +407,8 @@ private fun FavoriteStatus(status: LiveStatus, overlay: Boolean) {
             Box(Modifier.size(6.dp).background(if (overlay) Color(0xFF49E6AD) else Color(0xFF12AB7A), CircleShape))
         }
         Text(
-            status.favoriteLabel, style = if (overlay) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium,
+            text = if (count == null) status.favoriteLabel else "$count 位${status.favoriteLabel}",
+            style = if (overlay) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium,
             color = if (overlay) Color.White else MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1
         )
     }

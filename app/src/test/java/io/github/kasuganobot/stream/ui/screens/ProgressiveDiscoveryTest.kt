@@ -21,6 +21,16 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ProgressiveDiscoveryTest {
+    @Test
+    fun submittedSearchHidesDuplicatePlatformShortcutsUntilTheNextEdit() {
+        assertFalse(showRoomShortcuts(" lol ", "lol", focused = false, emptyResults = false))
+        assertTrue(showRoomShortcuts("lol", "lol", focused = true, emptyResults = false))
+        assertTrue(showRoomShortcuts("60066", "lol", focused = false, emptyResults = false))
+        assertTrue(showRoomShortcuts("60066", "60066", focused = false, emptyResults = true))
+        val url = "https://www.huya.com/60066"
+        assertTrue(showRoomShortcuts(url, url, focused = false, emptyResults = false))
+    }
+
     private fun room(id: String) = LiveRoom(Platform.HUYA, id, title = id, streamerName = id)
 
     @Test

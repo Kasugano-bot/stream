@@ -73,6 +73,24 @@ class FavoriteRoomsTest {
     }
 
     @Test
+    fun oneCheckboxCannotOverwriteOtherGroupsAddedByAnAliasMerge() {
+        val merged = live.copy(roomId = "123", realRoomId = "456")
+        val rooms = listOf(merged)
+        val previousKey = "huya: 456 "
+        val groups = listOf(
+            FollowGroup("a", "游戏", setOf(merged.followKey)),
+            FollowGroup("b", "常看", setOf(merged.followKey)),
+            FollowGroup("c", "晚间")
+        )
+        assertEquals(merged, rooms.favoriteTarget(previousKey))
+        assertEquals(setOf(merged.followKey), FollowGroups.resolveMembers(FollowGroups.memberIndex(rooms), listOf(previousKey)))
+        val added = FollowGroups.applyEdit(groups, rooms, FollowGroupEdit.SetMembership(previousKey, "c", true))
+        assertTrue(added.all { it.roomKeys == setOf(merged.followKey) })
+        val removed = FollowGroups.applyEdit(added, rooms, FollowGroupEdit.SetMembership(previousKey, "c", false))
+        assertEquals(groups, removed)
+    }
+
+    @Test
     fun emptyAndSingleStatusViewsHaveNoRedundantFilters() {
         assertTrue(ALL.choices(emptyList()).isEmpty())
         assertTrue(LIVE.choices(emptyList()).isEmpty())

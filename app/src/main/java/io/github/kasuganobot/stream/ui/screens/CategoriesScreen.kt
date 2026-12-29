@@ -873,6 +873,8 @@ fun CategoryRoomsScreen(
                                 )
                                 LiveRoomCard(
                                     room = display,
+                                    platformFilter = category.platform,
+                                    areaFilter = category.name,
                                     isFollowed = saved != null,
                                     onClick = { onEnterRoom(display) },
                                     onLongClick = { quickActionRoom = display }

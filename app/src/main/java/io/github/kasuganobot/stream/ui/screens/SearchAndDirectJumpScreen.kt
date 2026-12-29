@@ -73,6 +73,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -104,6 +105,15 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
+// A pasted URL can be the only way to enter the room. Keep other shortcuts available
+// when editing or when search yielded nothing, without repeating the platform row.
+internal fun showRoomShortcuts(
+    query: String,
+    submitted: String,
+    focused: Boolean,
+    emptyResults: Boolean
+): Boolean = focused || query.trim() != submitted || emptyResults || query.contains("://")
+
 @OptIn(ExperimentalLayoutApi::class, ExperimentalAnimationApi::class)
 @Composable
 fun SearchAndDirectJumpScreen(
@@ -134,6 +144,7 @@ fun SearchAndDirectJumpScreen(
     }
 
     var query by rememberSaveable { mutableStateOf("") }
+    var queryFocused by remember { mutableStateOf(false) }
     var submittedQuery by rememberSaveable { mutableStateOf("") }
     var selectedPlatformId by rememberSaveable { mutableStateOf("") } // "" = 全部平台
     val selectedPlatform = if (selectedPlatformId.isEmpty()) null else Platform.fromId(selectedPlatformId)
@@ -298,6 +309,11 @@ fun SearchAndDirectJumpScreen(
         if (onlyLive) raw.filter { it.status == LiveStatus.LIVE } else raw
     }
 
+    val showShortcuts = showRoomShortcuts(
+        query = query, submitted = submittedQuery, focused = queryFocused,
+        emptyResults = !effectiveSearching && displayedRooms.isEmpty()
+    )
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -364,6 +380,7 @@ fun SearchAndDirectJumpScreen(
                 modifier = Modifier
                     .weight(1f)
                     .focusRequester(focusRequester)
+                    .onFocusChanged { queryFocused = it.isFocused }
             )
 
             // A recognized URL would make Search and the direct-entry row do the same thing.
@@ -380,7 +397,7 @@ fun SearchAndDirectJumpScreen(
             }
         }
 
-        AnimatedVisibility(visible = parsedDirectTarget != null) {
+        AnimatedVisibility(visible = showShortcuts && parsedDirectTarget != null) {
             parsedDirectTarget?.let { target ->
                 Surface(
                     onClick = {
@@ -422,7 +439,7 @@ fun SearchAndDirectJumpScreen(
             }
         }
 
-        AnimatedVisibility(visible = candidatePureRoomId != null) {
+        AnimatedVisibility(visible = showShortcuts && candidatePureRoomId != null) {
             candidatePureRoomId?.let { roomSlug ->
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(start = 16.dp),
@@ -778,6 +795,8 @@ fun SearchAndDirectJumpScreen(
                                 )
                                 LiveRoomCard(
                                     room = display,
+                                    platformFilter = selectedPlatform,
+                                    onlyLive = onlyLive,
                                     isFollowed = saved != null,
                                     onClick = { enterSearchRoom(display) },
                                     onLongClick = { quickActionRoom = display }

@@ -514,6 +514,7 @@ fun ExploreScreen(
                                 )
                                 LiveRoomCard(
                                     room = displayRoom,
+                                    platformFilter = selectedPlatform,
                                     isFollowed = saved != null,
                                     onClick = { onEnterRoom(displayRoom) },
                                     onLongClick = { quickActionRoom = displayRoom }

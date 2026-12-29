@@ -13,7 +13,7 @@ internal fun List<LiveRoom>.orderedFavorites(): List<LiveRoom> =
     ).distinctBy { it.followKey }
 
 internal fun List<LiveRoom>.favoriteTarget(key: String): LiveRoom? =
-    firstOrNull { it.followKey == key } ?: FollowGroups.memberIndex(this)[key]
+    firstOrNull { it.followKey == key } ?: FollowGroups.resolveRoom(FollowGroups.memberIndex(this), key)
 
 internal fun LiveRoom.favoriteName(): String = streamerName.trim().ifBlank { title.trim().ifBlank { roomId } }
 
