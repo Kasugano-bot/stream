@@ -29,9 +29,9 @@ object LogSanitizer {
 
     // Keep the same policy for URLs, cookies, error snippets and old reports. An alias
     // (e.g. volcSecret alongside sign) can otherwise disclose the entire signed URL.
-    private const val SHARE_USER_KEY = """sec(?:[_-]|%5f)?(?:user(?:[_-]|%5f)?id|uid)"""
+    private const val SHARE_USER_KEY = """(?:sec(?:[_-]|%5f)?(?:user(?:[_-]|%5f)?id|uid)|principalId|userId|eid)"""
     private const val PRIVATE_KEYS =
-        """$SHARE_USER_KEY|principalId|userId|""" +
+        """$SHARE_USER_KEY|""" +
         """SESSDATA|bili_jct|DedeUserID__ckMd5|bili_ticket|ac_time_value|csrf|refresh_csrf|correspondPath|qrcode_key|acf_auth|acf_jwt_token|acf_stk|wan_auth37wan|LTP0|dy_auth|PHPSESSID|udb_biztoken|udb_cred|udb_l|udb_c|udb_oar|udb_passdata|udb_passport|sessionid|sessionid_ss|sessionid_sso|sid_tt|sid_guard|sid_ucp_v1|ssid_ucp_v1|sid_ucp_sso_v1|ssid_ucp_sso_v1|passport_csrf_token|passport_csrf_token_default|passport_auth_mix_state|d_ticket|odin_tt|__ac_signature|passToken|serviceToken|ssecurity|kuaishou\.[A-Za-z0-9_.]*_(?:st|ph)|kuaishou\.[A-Za-z0-9_.]*\.at|authToken|qrToken|qrLoginToken|qrLoginSignature|X-Paste-Token|githubToken|github_token|access_token|refresh_token|access_key|apiToken|api_token|""" +
         """buvid[34]|buvid_fp|DedeUserID|acf_uid|ttwid|device_id|did|uid|mid|sid|sid_l|u|sdk_sid|seqid|""" +
         """sk|flvsk|hls_sk|volcSecret|k|oi|client_ip|tencent_test_client_ip|dispatch_from|trid|site|""" +

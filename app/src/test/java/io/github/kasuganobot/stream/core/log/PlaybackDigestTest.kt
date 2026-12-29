@@ -26,6 +26,41 @@ class PlaybackDigestTest {
         "2026-12-16 11:18:09.112 I/Watch$tag [main]: $content\n"
 
     @Test
+    fun recentWaitIncludesOnlyObservedRecoveriesAndNeverCopiesFreeFormEvents() {
+        val digest = PlaybackDigest()
+        fun event(at: Long, phase: String) = record(
+            "Event", intro + "event=player state=$phase atMs=$at detail=PrivateRoom"
+        )
+        digest.collect(
+            record("Session", intro + "why=open pid=44") +
+                event(0, "BUFFERING") + event(3_000, "PLAYING") +
+                event(4_000, "BUFFERING") + event(5_999, "PLAYING")
+        )
+        assertFalse("WatchRecentWait " in digest.render())
+        digest.collect(
+            event(6_000, "BUFFERING") + event(7_000, "RECOVERING") +
+                event(8_000, "PREPARING") + event(8_160, "PLAYING") +
+                event(9_000, "BUFFERING") + event(10_000, "PLAYING")
+        )
+        val text = digest.render()
+        assertTrue(text, "WatchRecentWait platform=twitch v=1.3.1 run=$id startAtMs=6000 waitMs=2160 result=resumed" in text)
+        assertFalse("PrivateRoom" in text)
+        digest.collect(event(12_000, "BUFFERING") + event(14_000, "PAUSED") + event(15_000, "PLAYING"))
+        assertTrue("startAtMs=12000 waitMs=2000 result=paused" in digest.render())
+        digest.collect(
+            event(20_000, "BUFFERING") +
+                record("Event", intro + "gapMs=150000").replace(" I/WatchEvent", " W/WatchEvent") +
+                event(170_000, "PLAYING")
+        )
+        assertTrue("startAtMs=12000 waitMs=2000 result=paused" in digest.render())
+        digest.collect(
+            event(172_000, "BUFFERING") +
+                record("Session", intro + "why=end pid=44 wallMs=174123") + event(176_000, "PLAYING")
+        )
+        assertTrue("startAtMs=172000 waitMs=2123 result=ended" in digest.render())
+    }
+
+    @Test
     fun integratesTheRealPowerNetworkAndSessionFormatsAndKeepsLastOffSample() {
         val session = SessionHealth(0)
         val active = WatchState(phase = Phase.PLAYING, audio = true, video = true, mode = WatchMode.HW)

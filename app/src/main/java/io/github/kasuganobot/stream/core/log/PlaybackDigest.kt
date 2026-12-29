@@ -12,7 +12,45 @@ import io.github.kasuganobot.stream.core.model.Platform
  * no second history, so rotation and Clear apply to both the timeline and its summary.
  */
 internal class PlaybackDigest {
+    /** Derive the last substantial wait from existing transitions, including pre-upgrade logs.
+     * Excludes startup. Do not turn a pause, a missing interval or an exit into a recovery. */
+    private class WaitEvidence {
+        private var hasPlayed = false
+        private var started = -1L
+        private var lastAt = -1L
+        var latest: String? = null
+            private set
+
+        fun gap() {
+            started = -1L
+            hasPlayed = false
+        }
+
+        fun observe(phase: String, atMs: Long) {
+            if (atMs < 0 || atMs < lastAt) return
+            lastAt = atMs
+            when (phase) {
+                "BUFFERING", "RECOVERING" -> if (hasPlayed && started < 0) started = atMs
+                "PREPARING", "STOPPED" -> Unit // A refresh can span several player states.
+                "PLAYING", "PAUSED", "SUPPRESSED", "END" -> {
+                    if (started >= 0 && atMs - started >= 2_000L) {
+                        val result = when (phase) {
+                            "PLAYING" -> "resumed"
+                            "PAUSED" -> "paused"
+                            "SUPPRESSED" -> "suppressed"
+                            else -> "ended"
+                        }
+                        latest = "startAtMs=$started waitMs=${atMs - started} result=$result"
+                    }
+                    if (phase == "PLAYING") hasPlayed = true
+                    started = -1L
+                }
+            }
+        }
+    }
+
     private class Session(val platform: String, val version: String) {
+        val wait = WaitEvidence()
         var summary = ""
         var net = ""
         var sample = ""
@@ -46,7 +84,23 @@ internal class PlaybackDigest {
 
     fun collect(safe: String) {
         for (line in safe.lineSequence()) {
-            if (line.length !in 50..3072 || !line.startsWith("I/Watch", 24)) continue
+            if (line.length !in 50..4096) continue
+            if (line.startsWith("I/WatchEvent ", 24) || line.startsWith("W/WatchEvent ", 24)) {
+                // Event payloads can contain arbitrary text. Only accept a known state and
+                // a monotonic counter, never copy event text into the public summary.
+                val header = EVENT.find(line) ?: continue
+                val session = sessions[header.groupValues[1]] ?: continue
+                if (session.platform != header.groupValues[2] || session.version != header.groupValues[3]) continue
+                if (session.ended) continue
+                val data = line.substring(header.value.length)
+                if (data.startsWith("gapMs=")) session.wait.gap()
+                if (data.startsWith("event=")) {
+                    val phase = token(data, "state")?.takeIf { it in phaseLabels } ?: continue
+                    session.wait.observe(phase, field(data, "atMs") ?: continue)
+                }
+                continue
+            }
+            if (!line.startsWith("I/Watch", 24)) continue
             val header = LINE.find(line) ?: continue
             val type = header.groupValues[1]
             val body = line.substring(header.value.length).trimEnd()
@@ -63,7 +117,10 @@ internal class PlaybackDigest {
             val session = sessions.getOrPut(id) { Session(platform, version) }
             if (session.platform != platform || session.version != version) continue
             when (type) {
-                "Session" -> session.summary = line.take(19) + " " + body
+                "Session" -> {
+                    session.summary = line.take(19) + " " + body
+                    if (session.ended) field(payload, "wallMs")?.let { session.wait.observe("END", it) }
+                }
                 "Net" -> session.net = payload
                 "Sample" -> {
                     session.sample = payload
@@ -108,6 +165,8 @@ internal class PlaybackDigest {
         // Keep the most relevant sessions even after browsing many short-lived rooms.
         val selected = linkedSetOf<Session>()
         recent.firstOrNull { it.unfinished }?.let { selected.add(it) }
+        val latestWait = recent.firstOrNull { it.wait.latest != null }
+        latestWait?.let { selected.add(it) }
         recent.maxByOrNull { it.worstWait() }?.takeIf { it.worstWait() >= 1_000L }?.let { selected.add(it) }
         recent.maxByOrNull { it.metric("maxRestoreFrameMs") ?: 0L }
             ?.takeIf { (it.metric("maxRestoreFrameMs") ?: 0L) > 0L }?.let { selected.add(it) }
@@ -129,6 +188,10 @@ internal class PlaybackDigest {
             appendLine("--- PureStream 播放实测摘要（日志共 ${recent.size} 次，优先收录退出、卡顿、长播和海外线路）---")
             appendLine("按进房去重，未结束时采用较新的累计样本。unfinished 只统计重启后补记的未结束会话，不能据此认定崩溃。")
             appendLine("WatchTotals ${totals(recent)}")
+            latestWait?.let {
+                appendLine("最近一次有结束记录的播放等待（≥2 秒，resumed 表示恢复播放）")
+                appendLine("WatchRecentWait platform=${it.platform} v=${it.version} run=${token(it.summary, "run")} ${it.wait.latest}")
+            }
             val versions = recent.groupBy { it.version }
             for ((version, runs) in versions.entries.take(MAX_VERSIONS)) {
                 appendLine("WatchVersion v=$version ${totals(runs)}")
@@ -175,6 +238,9 @@ internal class PlaybackDigest {
         private val progressKeys = listOf("playMs", "longestPlayMs", "rebuffer", "rebufferMs", "recoveryWaitMs")
         private val LINE = Regex(
             """^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} I/Watch(Session|Net|Sample|Power|Mixed|Exit|Audio) \[[^\]\r\n]{1,80}]: """
+        )
+        private val EVENT = Regex(
+            """^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} [IW]/WatchEvent \[[^\]\r\n]{1,80}]: run=(\d{13}) platform=([a-z]{1,12}) v=([0-9.]{1,20}) """
         )
         // Do not carry arbitrary strings, URLs or user fields from old/multiline logs to the clipboard.
         private val numericKeys = """

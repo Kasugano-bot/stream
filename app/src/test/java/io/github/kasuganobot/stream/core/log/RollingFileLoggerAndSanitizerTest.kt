@@ -157,6 +157,7 @@ class RollingFileLoggerAndSanitizerTest {
             "https://v.douyin.com/Hidden_A-1/?sec_user_id=HiddenUid&room=42",
             "https://v.kuaishou.com/HiddenKS v.kuaishou.com:HiddenShort v.douyin.com:HiddenDy",
             "https://www.kuaishou.com/f/HiddenShare?principalId=HiddenPid ks_f:Hidden2",
+            "https://live.kuaishou.com/?eid=HiddenEid&ref=%3FprincipalId%3DHiddenPid%26userId%3DHiddenId",
             "target=reflow:123456789:HiddenUser secUid=HiddenAlias secUserId=HiddenOther",
             """{"sec_uid":"HiddenJson","sec_user_id":"HiddenId","count":3}""",
             "go=%3Fsec%5Fuser%5Fid%3DHiddenNested%26room%3D42 encoded=reflow%3A123%3AHiddenUser",
