@@ -620,7 +620,8 @@ class FlvTagSplicer(
     private val telemetryCounters: FlvTelemetryCounters? = null,
     private val onHeaderEmitted: ((ByteArray) -> Unit)? = null,
     private val onTagEmitted: ((FlvTag) -> Unit)? = null,
-    private val onTagSliceEmitted: FlvTagSliceCallback? = null
+    private val onTagSliceEmitted: FlvTagSliceCallback? = null,
+    private val compactPlaybackGaps: Boolean = false
 ) {
     private class FlvBootstrapState(
         val flvHeaderBytes: ByteArray? = null,
@@ -667,6 +668,14 @@ class FlvTagSplicer(
     private val keyframes = FlvKeyframeHistory()
     private var lastKeyOffsetMs = 0L
     private var continuingMatchedGop = false
+
+    // Keep the splice clock intact for replay matching and the recording tap. Only the
+    // bytes sent to the playback extractor skip time for which there were no samples.
+    private var checkPlaybackGap = false
+    private var removedPlaybackMs = 0L
+    private var lastPlaybackVideoMs = -1L
+    private var lastPlaybackAudioMs = -1L
+    private val playbackPrefix = ByteArray(8)
 
     private var lastVideoSeqHeaderConfig: ByteArray? = null
     private var lastAudioSeqHeaderConfig: ByteArray? = null
@@ -786,6 +795,7 @@ class FlvTagSplicer(
         pendingVideoSeqHeaderTag = null
         pendingAudioSeqHeaderTag = null
         pendingInBandAvcSpsPps = null
+        checkPlaybackGap = compactPlaybackGaps && emittedMediaTags > 0L
         segmentIndex += 1
         if (!hasEmittedOutput && !timeline.hasVideo && !timeline.hasAudio) {
             continuation = false
@@ -977,6 +987,15 @@ class FlvTagSplicer(
                 rewriteTagTimestamp(slice, outTs)
             }
 
+            // A matched GOP can open the gate on a replayed keyframe. Wait for the first
+            // retained media tag, then apply its adjustment to any preceding codec config too.
+            if (checkPlaybackGap && slice.length > 15 &&
+                (slice.type == FlvConstants.TAG_VIDEO || slice.type == FlvConstants.TAG_AUDIO)
+            ) {
+                checkPlaybackGap = false
+                val step = outTs - removedPlaybackMs - maxOf(lastPlaybackVideoMs, lastPlaybackAudioMs)
+                if (step > MAX_PLAYBACK_HANDOVER_STEP_MS) removedPlaybackMs += step - REBASE_STEP_MS
+            }
             emitPendingSequenceHeaderBeforeMediaTagIfNeeded(slice.type, outTs, out)
 
             val inBandPrefix = pendingInBandAvcSpsPps
@@ -1270,7 +1289,12 @@ class FlvTagSplicer(
             bootstrapDirty = true
         }
         telemetryCounters?.onMediaTagEmitted(type, length, timestampMs, isSequenceHeader)
-        out.write(buffer, offset, length)
+        val mediaTrack = length > 15 && (type == FlvConstants.TAG_AUDIO || type == FlvConstants.TAG_VIDEO)
+        if (compactPlaybackGaps && mediaTrack) {
+            writePlaybackTag(buffer, offset, length, type, timestampMs, isSequenceHeader, out)
+        } else {
+            out.write(buffer, offset, length)
+        }
         if (type == FlvConstants.TAG_VIDEO && !isSequenceHeader && isKeyframe && length > 15) {
             lastKeyOffsetMs = segmentTsOffsetMs
             keyframes.record(
@@ -1278,7 +1302,7 @@ class FlvTagSplicer(
                 keyframes.fingerprint(buffer, latestVideoSeqHeaderTagRaw, offset, length)
             )
         }
-        if (!isSequenceHeader && length > 15 && (type == FlvConstants.TAG_AUDIO || type == FlvConstants.TAG_VIDEO)) {
+        if (!isSequenceHeader && mediaTrack) {
             emittedMediaTags++
         }
         hasEmittedOutput = true
@@ -1306,6 +1330,30 @@ class FlvTagSplicer(
                     isSequenceHeader = isSequenceHeader
                 )
             )
+        }
+    }
+
+    private fun writePlaybackTag(
+        buffer: ByteArray, offset: Int, length: Int, type: Int, timestampMs: Long,
+        isSequenceHeader: Boolean, out: OutputStream
+    ) {
+        val video = type == FlvConstants.TAG_VIDEO
+        val playbackMs = if (removedPlaybackMs == 0L) {
+            out.write(buffer, offset, length)
+            timestampMs
+        } else {
+            // Interleaved audio may predate the first retained video DTS. Clamp just
+            // that track until it catches up, without changing the common offset or CTS.
+            val last = if (video) lastPlaybackVideoMs else lastPlaybackAudioMs
+            val dts = maxOf(timestampMs - removedPlaybackMs, last + 1L).coerceAtMost(0xFFFFFFFFL)
+            System.arraycopy(buffer, offset, playbackPrefix, 0, 4)
+            writeTimestamp(playbackPrefix, 0, dts)
+            out.write(playbackPrefix, 0, playbackPrefix.size)
+            out.write(buffer, offset + playbackPrefix.size, length - playbackPrefix.size)
+            dts
+        }
+        if (!isSequenceHeader) {
+            if (video) lastPlaybackVideoMs = playbackMs else lastPlaybackAudioMs = playbackMs
         }
     }
 
@@ -1423,25 +1471,21 @@ class FlvTagSplicer(
         val ctsDelta = tag.ptsMs - tag.timestampMs
         tag.timestampMs = outTs
         tag.ptsMs = outTs + ctsDelta
-        if (tag.raw.size >= 8) {
-            tag.raw[4] = ((outTs ushr 16) and 0xFF).toByte()
-            tag.raw[5] = ((outTs ushr 8) and 0xFF).toByte()
-            tag.raw[6] = (outTs and 0xFF).toByte()
-            tag.raw[7] = ((outTs ushr 24) and 0xFF).toByte()
-        }
+        if (tag.raw.size >= 8) writeTimestamp(tag.raw, 0, outTs)
     }
 
     private fun rewriteTagTimestamp(slice: FlvTagSlice, outTs: Long) {
         val ctsDelta = slice.ptsMs - slice.timestampMs
         slice.timestampMs = outTs
         slice.ptsMs = outTs + ctsDelta
-        if (slice.length >= 8) {
-            val base = slice.offset
-            slice.buffer[base + 4] = ((outTs ushr 16) and 0xFF).toByte()
-            slice.buffer[base + 5] = ((outTs ushr 8) and 0xFF).toByte()
-            slice.buffer[base + 6] = (outTs and 0xFF).toByte()
-            slice.buffer[base + 7] = ((outTs ushr 24) and 0xFF).toByte()
-        }
+        if (slice.length >= 8) writeTimestamp(slice.buffer, slice.offset, outTs)
+    }
+
+    private fun writeTimestamp(buffer: ByteArray, base: Int, outTs: Long) {
+        buffer[base + 4] = ((outTs ushr 16) and 0xFF).toByte()
+        buffer[base + 5] = ((outTs ushr 8) and 0xFF).toByte()
+        buffer[base + 6] = (outTs and 0xFF).toByte()
+        buffer[base + 7] = ((outTs ushr 24) and 0xFF).toByte()
     }
 
     companion object {
@@ -1453,6 +1497,7 @@ class FlvTagSplicer(
         private const val HEADER_PROBE_MAX_BYTES = 2 * 1024 * 1024
 
         private const val CONTINUOUS_AHEAD_WINDOW_MS = 12_000L
+        private const val MAX_PLAYBACK_HANDOVER_STEP_MS = 500L
         private const val OVERLAP_WINDOW_MS = 10_000L
         private const val RESET_TO_ZERO_MAX_RAW_TS_MS = 2_500L
         private const val REBASE_STEP_MS = 33L
