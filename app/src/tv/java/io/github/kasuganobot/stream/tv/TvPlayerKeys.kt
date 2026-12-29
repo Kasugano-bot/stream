@@ -1,5 +1,6 @@
 package io.github.kasuganobot.stream.tv
 
+import io.github.kasuganobot.stream.core.media.TV_FULL_HD_UNAVAILABLE
 import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.PlaybackSleepTimer
@@ -44,7 +45,8 @@ internal fun TvPlayerControl.choices(
         .filterNot { it.isAudioOnly }
         .map {
             val rate = if (it.bitrate > 0) "  ·  ${it.bitrate} kbps" else ""
-            TvPlayerChoice(it.id, it.name + rate, it.id == live.stream?.currentQuality?.id)
+            val active = live.errorMessage != TV_FULL_HD_UNAVAILABLE && it.id == live.stream?.currentQuality?.id
+            TvPlayerChoice(it.id, it.name + rate, active)
         }
     TvPlayerControl.LINE -> live.stream?.lines.orEmpty().map {
         TvPlayerChoice(it.id, it.name, it.id == live.displayedLine?.id)
@@ -130,7 +132,9 @@ internal data class TvPlayerFocus(
                 return TvPlayerMove(this, if (key == TvPlayerKey.OK) TvPlayerEffect.QueryNode else null)
             }
             if (key == TvPlayerKey.OK || key == TvPlayerKey.RIGHT) {
-                val unchanged = options[index].selected && control != TvPlayerControl.TIMER
+                // Confirming the current quality pins it against a pending automatic change.
+                val unchanged = options[index].selected &&
+                    control != TvPlayerControl.TIMER && control != TvPlayerControl.QUALITY
                 return TvPlayerMove(bar, if (unchanged) null else TvPlayerEffect.Choose(control, optionId))
             }
             val delta = if (key == TvPlayerKey.UP) -1 else 1

@@ -1236,12 +1236,19 @@ class KuaishouExtractor internal constructor(
                 level = top.level,
                 bitrate = top.bitrate
             )
+            // The user can switch CDN within a tier. Do not advertise one CDN's dimensions
+            // or cadence as a property of the entire tier when the representations disagree.
+            val resolution = top.resolution?.takeIf { size -> reps.all { it.resolution == size } }
             TierBucket(
                 quality = StreamQuality(
                     id = id,
                     name = displayName,
                     bitrate = top.bitrate,
-                    sortOrder = sortScore
+                    sortOrder = sortScore,
+                    width = resolution?.first ?: 0,
+                    height = resolution?.second ?: 0,
+                    frameRate = if (reps.all { it.frameRate == top.frameRate }) top.frameRate else 0.0,
+                    codecs = if (reps.all { it.declaredAvc }) "avc" else null
                 ),
                 qualityType = top.qualityType,
                 reps = reps
@@ -1734,7 +1741,10 @@ class KuaishouExtractor internal constructor(
         val name: String,
         val bitrate: Int,
         val level: Int,
-        val explicitCdnTag: String = ""
+        val explicitCdnTag: String = "",
+        val resolution: Pair<Int, Int>? = null,
+        val frameRate: Double = 0.0,
+        val declaredAvc: Boolean = false
     ) {
         val tierKey: String
             get() = when {
@@ -1954,7 +1964,7 @@ class KuaishouExtractor internal constructor(
                     // STRICT MEDIA3 GUARD: NEVER read "hevc" / "h265"!
                     val h264Node = playUrlsElem["h264"] ?: playUrlsElem["avc"]
                     if (h264Node != null) {
-                        collectFlvRepresentationsFromNode(h264Node, inheritedCdn = "", out = collected)
+                        collectFlvRepresentationsFromNode(h264Node, inheritedCdn = "", out = collected, declaredAvc = true)
                     } else if ("adaptationSet" in playUrlsElem && !isExplicitHevcObject(playUrlsElem)) {
                         collectFlvRepresentationsFromNode(playUrlsElem, inheritedCdn = "", out = collected)
                     }
@@ -1976,12 +1986,13 @@ class KuaishouExtractor internal constructor(
         private fun collectFlvRepresentationsFromNode(
             node: JsonElement,
             inheritedCdn: String,
-            out: MutableList<ParsedFlvRepresentation>
+            out: MutableList<ParsedFlvRepresentation>,
+            declaredAvc: Boolean = false
         ) {
             when (node) {
                 is JsonArray -> {
                     for (child in node) {
-                        collectFlvRepresentationsFromNode(child, inheritedCdn, out)
+                        collectFlvRepresentationsFromNode(child, inheritedCdn, out, declaredAvc)
                     }
                 }
 
@@ -2005,6 +2016,9 @@ class KuaishouExtractor internal constructor(
                             val bitrate = repObj.intOrNull("bitrate") ?: 0
                             val level = repObj.intOrNull("level") ?: 0
                             val repCdn = repObj.stringOrEmpty("cdn").trim().ifEmpty { cdnTag }
+                            val width = repObj.intOrNull("width") ?: 0
+                            val height = repObj.intOrNull("height") ?: 0
+                            val fps = repObj.stringOrEmpty("frameRate").ifBlank { repObj.stringOrEmpty("fps") }
 
                             out.add(
                                 ParsedFlvRepresentation(
@@ -2013,7 +2027,10 @@ class KuaishouExtractor internal constructor(
                                     name = name,
                                     bitrate = bitrate,
                                     level = level,
-                                    explicitCdnTag = repCdn
+                                    explicitCdnTag = repCdn,
+                                    resolution = if (width in 1..16384 && height in 1..16384) width to height else null,
+                                    frameRate = fps.toDoubleOrNull()?.takeIf { it in 1.0..240.0 } ?: 0.0,
+                                    declaredAvc = declaredAvc
                                 )
                             )
                         }

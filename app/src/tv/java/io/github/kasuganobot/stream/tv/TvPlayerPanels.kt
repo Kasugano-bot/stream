@@ -61,6 +61,7 @@ import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.PlaybackSleepTimer
 import io.github.kasuganobot.stream.core.model.matchesSameRoom
+import io.github.kasuganobot.stream.core.media.TV_FULL_HD_UNAVAILABLE
 import io.github.kasuganobot.stream.player.StreamPlayerController
 import io.github.kasuganobot.stream.player.forVideoOutput
 import io.github.kasuganobot.stream.ui.LiveRoomUiState
@@ -183,6 +184,7 @@ private fun PlayerNotice(live: LiveRoomUiState, transport: TvTransport, modifier
             LiveStatus.REPLAY -> "轮播暂不可用"
             else -> "直播源暂不可用"
         }
+        live.errorMessage == TV_FULL_HD_UNAVAILABLE -> TV_FULL_HD_UNAVAILABLE
         live.errorMessage == StreamPlayerController.UNSUPPORTED_VIDEO -> StreamPlayerController.UNSUPPORTED_VIDEO
         live.errorMessage != null -> if (live.isResolveError) "无法获取直播源" else "播放遇到问题"
         live.stallRecoveryNotice != null -> "正在恢复播放"
@@ -194,6 +196,7 @@ private fun PlayerNotice(live: LiveRoomUiState, transport: TvTransport, modifier
     }
     val detail = when {
         limited -> "请稍后重试，或按返回选择其他平台"
+        live.errorMessage == TV_FULL_HD_UNAVAILABLE -> "按确定，在「清晰度」中手动选择其他档位"
         live.errorMessage == StreamPlayerController.UNSUPPORTED_VIDEO -> "按确定，选择较低清晰度或切换线路"
         transport == TvTransport.WAIT && (live.roomRetryAtMs != null || live.resolveRetryAtMs != null) ->
             "稍后可在控制栏重试"

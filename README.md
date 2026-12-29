@@ -27,7 +27,7 @@
 
 | 设备 | 安装包 | 使用方式 |
 | --- | --- | --- |
-| Android 电视、机顶盒、投影仪，Android 6.0 起，含 32 位 ARMv7 | `PureStream-v1.5.0-tv.1-release.apk`，约 2.7 MiB | [遥控器操作、兼容显示、节点查询和手机备份导入](docs/ANDROID_TV.md) |
+| Android 电视、机顶盒、投影仪，Android 6.0 起，含 32 位 ARMv7 | `PureStream-v1.5.0-tv.2-release.apk`，约 2.7 MiB | [遥控器操作、1080p 性能档、兼容显示和手机备份导入](docs/ANDROID_TV.md) |
 | Android 手机，Android 9 起 | `PureStream-vX.Y.Z-universal-release.apk`，约 10 MiB | 下方的触屏使用指南。包含约 2.95 MiB 的离线 IP 属地与运营商索引 |
 
 > 深入阅读底层协议与多媒体管线设计请参阅：[**架构设计与 2026 协议工程白皮书 (`docs/ARCHITECTURE.md`)**](docs/ARCHITECTURE.md) ｜ 版本演进记录请参阅：[**更新日志 (`CHANGELOG.md`)**](CHANGELOG.md)。

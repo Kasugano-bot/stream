@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
@@ -358,6 +359,8 @@ class DouyinUnitTest {
         // Fake "origin" (aliased to _hd) and replay-tagged "ld" (rtm_expr_tag=reflow_room_info) MUST be dropped!
         assertEquals(listOf("uhd", "hd"), tiers.map { it.quality.id })
         assertEquals(listOf(10_000, 6_000), tiers.map { it.quality.bitrate })
+        assertEquals(listOf("hevc", "avc"), tiers.map { it.quality.codecs })
+        assertTrue(tiers.all { it.quality.width == 0 && it.quality.height == 0 && it.quality.frameRate == 0.0 })
 
         // Tier 0 ("uhd", HEVC h265): CRITICAL MEDIA3 CODEC GUARD -> ONLY HLS (.m3u8) candidates, NO FLV!
         val hevcTier = tiers[0]
@@ -374,6 +377,30 @@ class DouyinUnitTest {
         )
         assertEquals(StreamFormat.FLV, avcTier.candidates.first().format)
         assertTrue(avcTier.candidates.all { it.url.startsWith("https://") })
+    }
+
+    @Test
+    fun sdkHintsStayWithTheSurvivingTierAndNeverUseTheRoomResolution() {
+        val data = JsonPrimitive("""
+            {"data":{
+              "origin":{"main":{"flv":"https://cdn.example/live_hd.flv","sdk_params":{"resolution":"3840x2160","fps":120}}},
+              "uhd":{"main":{"flv":"https://cdn.example/live_uhd.flv","sdk_params":{"resolution":"1920x1080","fps":"59.94","VCodec":"h264"}}},
+              "hd":{"main":{"flv":"https://cdn.example/live_hd.flv","sdk_params":{"width":720,"height":"1280","fps":30}}},
+              "sd":{"main":{"flv":"https://cdn.example/live_sd.flv","sdk_params":{"width":1280,"resolution":"1920x","fps":"NaN"}}},
+              "ld":{"backup":{"flv":"https://cdn.example/live_ld.flv","sdk_params":{"resolution":"640X360","fps":0}}}
+            }}
+        """.trimIndent())
+        val stream = Json.parseToJsonElement("""
+            {"width":3840,"height":2160,"fps":120,"live_core_sdk_data":{"pull_data":{
+              "options":{"qualities":[{"sdk_key":"hd","level":3,"v_codec":"264"}]},
+              "stream_data":$data
+            }}}
+        """.trimIndent()).jsonObject
+        val qualities = DouyinExtractor.parseStreamQualitiesAndCandidates(stream).map { it.quality }
+        assertEquals(listOf("uhd", "hd", "sd", "ld"), qualities.map { it.id })
+        assertEquals(listOf(1920 to 1080, 720 to 1280, 0 to 0, 640 to 360), qualities.map { it.width to it.height })
+        assertEquals(listOf(59.94, 30.0, 0.0, 0.0), qualities.map { it.frameRate })
+        assertEquals(listOf("avc", "avc", null, null), qualities.map { it.codecs })
     }
 
     @Test

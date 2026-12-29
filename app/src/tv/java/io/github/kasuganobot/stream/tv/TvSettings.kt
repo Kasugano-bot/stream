@@ -49,6 +49,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import io.github.kasuganobot.stream.BuildConfig
+import io.github.kasuganobot.stream.core.media.TV_FULL_HD_RANK
 import io.github.kasuganobot.stream.core.model.BackupPreview
 import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.Platform
@@ -64,7 +65,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
-private val qualityLabels = listOf("最高画质", "高清晰度", "均衡", "流畅")
+// Keep the four existing stored values stable across upgrades from tv.1.
+internal val tvQualityLabels = listOf("最高画质", "高清晰度", "均衡", "流畅", "性能 · 1080p")
+
+internal fun nextTvQualityRank(rank: Int): Int = if (rank in tvQualityLabels.indices) {
+    (rank + 1) % tvQualityLabels.size
+} else 2
 
 private fun backupPicker(packages: PackageManager): Intent? {
     for (action in listOf(Intent.ACTION_OPEN_DOCUMENT, Intent.ACTION_GET_CONTENT)) {
@@ -157,8 +163,8 @@ internal fun TvSettings(bridge: StreamUiBridge) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(24.dp)) {
             Column(Modifier.weight(1.1f), verticalArrangement = Arrangement.spacedBy(9.dp)) {
                 TvLabel("播放偏好", 20, bold = true)
-                Setting("quality", "默认画质", qualityLabels[prefs.preferredQualityRank.coerceIn(0, 3)]) {
-                    bridge.updatePreferences { it.copy(preferredQualityRank = (it.preferredQualityRank + 1) % qualityLabels.size) }
+                Setting("quality", "默认画质", tvQualityLabels.getOrElse(prefs.preferredQualityRank) { tvQualityLabels[2] }) {
+                    bridge.updatePreferences { it.copy(preferredQualityRank = nextTvQualityRank(it.preferredQualityRank)) }
                 }
                 Setting("decode", "视频解码", if (prefs.decodeMode == DecodeMode.HARDWARE_DEFAULT) "硬解优先" else "软件兼容") {
                     bridge.setDecodeMode(if (prefs.decodeMode == DecodeMode.HARDWARE_DEFAULT) {
@@ -194,7 +200,9 @@ internal fun TvSettings(bridge: StreamUiBridge) {
                         }
                     }
                 }
-                val tip = if (LocalView.current.isHardwareAccelerated) {
+                val tip = if (prefs.preferredQualityRank == TV_FULL_HD_RANK) {
+                    "优先 1080p，没有时选较低画质。播放卡顿可改用均衡。"
+                } else if (LocalView.current.isHardwareAccelerated) {
                     "卡顿时可选流畅画质。只有声音没有画面时，尝试兼容显示。"
                 } else "卡顿时可选流畅画质。硬解花屏时，尝试软件兼容。"
                 TvLabel(tip, 14, color = Muted, lines = 2)

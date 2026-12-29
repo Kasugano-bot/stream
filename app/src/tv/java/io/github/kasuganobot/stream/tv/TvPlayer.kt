@@ -86,7 +86,7 @@ private fun TvPlayerRemote(
     val textureAvailable = LocalView.current.isHardwareAccelerated
     val options = remember(
         focus.control, live.stream, live.displayedLine, live.aspectMode, live.decodeMode, timer,
-        live.canShowPlaybackDetails, textureOutput, textureAvailable
+        live.canShowPlaybackDetails, live.errorMessage, textureOutput, textureAvailable
     ) {
         focus.control?.choices(live, timer, textureOutput, textureAvailable).orEmpty()
     }

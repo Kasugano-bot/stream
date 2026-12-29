@@ -35,8 +35,8 @@ val requestedVersionCode = providers.gradleProperty("appVersionCode").orNull?.le
     requireNotNull(it.toIntOrNull()?.takeIf { n -> n in 1..2_100_000_000 }) { "appVersionCode 无效" }
 }
 // The TV package has its own upgrade sequence. local-ci.sh reads the same defaults.
-val tvVersionCode = 151
-val tvVersionName = "1.5.0-tv.1"
+val tvVersionCode = 152
+val tvVersionName = "1.5.0-tv.2"
 
 android {
     namespace = "io.github.kasuganobot.stream"

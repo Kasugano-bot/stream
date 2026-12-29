@@ -4,6 +4,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.preferencesOf
+import io.github.kasuganobot.stream.core.media.TV_FULL_HD_RANK
 import io.github.kasuganobot.stream.core.model.AppPreferences
 import io.github.kasuganobot.stream.core.model.DecodeMode
 import io.github.kasuganobot.stream.core.model.Platform
@@ -45,6 +46,20 @@ class TvPreferencesTest {
             assertEquals(18f, prefs.danmakuConfig.fontSizeSp, 0f)
             assertEquals(record, store.data.value[AppPreferencesRepository.KEY_APP_PREFERENCES])
         }
+    }
+
+    @Test
+    fun existingSmoothSettingCanBeUpgradedToFullHdAndSurvivesRestart() = runTest {
+        val store = MemoryStore("""{"preferredQualityRank":3}""")
+        val tv = AppPreferencesRepository(store, backgroundScope, isTv = true)
+        tv.awaitLoaded()
+        assertEquals(3, tv.preferencesFlow.value.preferredQualityRank)
+        tv.updatePreferences { it.copy(preferredQualityRank = TV_FULL_HD_RANK) }
+        val reopened = AppPreferencesRepository(store, backgroundScope, isTv = true)
+        reopened.awaitLoaded()
+        assertEquals(TV_FULL_HD_RANK, reopened.preferencesFlow.value.preferredQualityRank)
+        assertEquals(DecodeMode.HARDWARE_DEFAULT, reopened.preferencesFlow.value.decodeMode)
+        assertFalse(reopened.preferencesFlow.value.danmakuConfig.enabled)
     }
 
     @Test

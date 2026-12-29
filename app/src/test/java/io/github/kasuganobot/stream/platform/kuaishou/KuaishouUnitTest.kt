@@ -603,6 +603,7 @@ class KuaishouUnitTest {
                   },
                   "liveStream": {
                     "id": "Ey64lCOyXD8",
+                    "width": 3840, "height": 2160, "frameRate": 120,
                     "caption": undefined,
                     "poster": "https://live4.static.yximgs.com/live/game/screenshot/Ey64lCOyXD8~1797306663413~1",
                     "hlsPlayUrl": "https://tx-hls.pull.yximgs.com/gifshow/Ey64lCOyXD8.m3u8?txTime=$futureTxHex&txSecret=abc",
@@ -626,6 +627,7 @@ class KuaishouUnitTest {
                             {
                               "bitrate": 2000,
                               "qualityType": "HIGH",
+                              "width": 1280, "fps": 30,
                               "level": 50,
                               "name": "超清",
                               "url": "https://ws-origin.pull.yximgs.com/gifshow/Ey64lCOyXD8_avc2000.flv?wsTime=$futureTxEpoch"
@@ -633,6 +635,7 @@ class KuaishouUnitTest {
                             {
                               "bitrate": 8000,
                               "qualityType": "BLUE_RAY",
+                              "width": 1920, "height": 1080, "frameRate": 60,
                               "level": 130,
                               "name": "蓝光 8M",
                               "url": "https://tx-origin.pull.yximgs.com/gifshow/Ey64lCOyXD8_avc8000.flv?txTime=$futureTxHex"
@@ -640,6 +643,7 @@ class KuaishouUnitTest {
                             {
                               "bitrate": 8000,
                               "qualityType": "BLUE_RAY",
+                              "width": "1920", "height": "1080", "frameRate": 30,
                               "level": 130,
                               "name": "蓝光 8M",
                               "url": "https://ali-origin.pull.yximgs.com/gifshow/Ey64lCOyXD8_avc8000.flv?auth_key=$futureAliEpoch-0-0-deadbeef"
@@ -729,6 +733,11 @@ class KuaishouUnitTest {
 
         // 3) Verify playUrls.hevc (4K HEVC codecId=12) is STRICTLY excluded from FLV qualities!
         assertEquals(listOf("BLUE_RAY", "HIGH"), stream.qualities.map { it.id })
+        // These per-representation hints are synthetic. Conflicting frame rates and a
+        // missing height must not borrow data from the room or a different bitrate.
+        assertEquals(listOf(1920 to 1080, 0 to 0), stream.qualities.map { it.width to it.height })
+        assertEquals(listOf(0.0, 30.0), stream.qualities.map { it.frameRate })
+        assertTrue(stream.qualities.all { it.codecs == "avc" })
         assertTrue(stream.qualities.none { it.name.contains("HEVC", ignoreCase = true) || it.id == "4K" })
         assertEquals("BLUE_RAY", stream.currentQuality.id)
         assertEquals("tx", stream.currentLine.id)
@@ -758,6 +767,7 @@ class KuaishouUnitTest {
             preferredQualityId = "HIGH"
         ).getOrThrow()
         assertEquals("ws", wsStream.currentLine.id)
+        assertEquals(stream.qualities.last(), wsStream.currentQuality)
         assertEquals("网宿 CDN", wsStream.currentLine.name)
         assertEquals(futureTxEpoch, wsStream.expiresAtEpochSec)
 

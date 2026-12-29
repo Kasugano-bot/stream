@@ -1,6 +1,7 @@
 package io.github.kasuganobot.stream.tv
 
 import android.view.KeyEvent
+import io.github.kasuganobot.stream.core.media.TV_FULL_HD_UNAVAILABLE
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.Platform
@@ -185,6 +186,26 @@ class TvPlayerKeysTest {
         assertEquals(TvTransport.RETRY, offline.copy(roomDetailFailed = true, roomRetryAtMs = null).tvTransport(0))
         assertEquals(TvTransport.STOP, LiveRoomUiState(room = room, isBuffering = true).tvTransport(0))
         assertEquals(TvTransport.PLAY, LiveRoomUiState(room = room).tvTransport(0))
+    }
+
+    @Test fun fullHdFailureAllowsExplicitOverrideEvenWhenThereIsOnlyOneHigherTier() {
+        val only = StreamQuality("original", "原画4K")
+        val cdn = StreamLine("a", "线路一")
+        val stream = PlayableStream(
+            room.platform, room.roomId, room.realRoomId, listOf(only), listOf(cdn), only, cdn,
+            url = "https://example.invalid/stream"
+        )
+        val live = LiveRoomUiState(room = room, stream = stream, errorMessage = TV_FULL_HD_UNAVAILABLE)
+        val quality = TvPlayerControl.QUALITY
+        val options = quality.choices(live, null)
+        assertFalse(options.single().selected)
+        assertEquals(TvTransport.RETRY, live.tvTransport(0))
+        val move = TvPlayerFocus(quality, only.id).move(TvPlayerKey.OK, false, live.tvTransport(0), options)
+        assertEquals(TvPlayerEffect.Choose(quality, only.id), move.effect)
+        val playing = quality.choices(live.copy(errorMessage = null), null)
+        assertTrue(playing.single().selected)
+        val pin = TvPlayerFocus(quality, only.id).move(TvPlayerKey.OK, false, TvTransport.STOP, playing)
+        assertEquals(TvPlayerEffect.Choose(quality, only.id), pin.effect)
     }
 
     @Test fun remoteCannotEnterAudioOnlyModeAndShowsTheActualFailoverLine() {

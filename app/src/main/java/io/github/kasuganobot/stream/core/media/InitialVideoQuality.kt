@@ -13,6 +13,7 @@ internal fun rankedVideoQuality(qualities: List<StreamQuality>, rank: Int, isTv:
     val options = if (!isTv && videos.isEmpty()) qualities else videos
     val ordinal = options.getOrNull(rank.coerceAtMost(options.lastIndex))
     if (!isTv || rank <= 0) return ordinal
+    if (rank == TV_FULL_HD_RANK) return preferredFullHdQuality(videos)
     val targetKbps = when (rank) {
         1 -> 6_000
         2 -> 3_000
@@ -56,7 +57,7 @@ private fun List<StreamQuality>.preferredTvVariant(shortEdge: Int, longEdge: Int
     )
 }
 
-private fun StreamQuality.hasAvc(): Boolean = codecs?.split(',')?.any {
+internal fun StreamQuality.hasAvc(): Boolean = codecs?.split(',')?.any {
     when (it.trim().substringBefore('.').lowercase()) {
         "avc", "avc1", "avc3", "h264" -> true
         else -> false

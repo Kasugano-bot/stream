@@ -25,6 +25,8 @@ import androidx.media3.exoplayer.ExoPlayer
 import io.github.kasuganobot.stream.BuildConfig
 import io.github.kasuganobot.stream.PureStreamApp
 import io.github.kasuganobot.stream.core.log.AppLog
+import io.github.kasuganobot.stream.core.media.TV_FULL_HD_RANK
+import io.github.kasuganobot.stream.core.media.TV_FULL_HD_UNAVAILABLE
 import io.github.kasuganobot.stream.core.media.rankedVideoQuality
 import io.github.kasuganobot.stream.core.model.AppPreferences
 import io.github.kasuganobot.stream.core.model.BackupPreview
@@ -208,9 +210,9 @@ internal fun tvDanmakuTargets(
         .distinctUntilChanged()
 }
 
-internal fun bilibiliQualityForRank(rank: Int): String? = when {
+internal fun bilibiliQualityForRank(rank: Int, isTv: Boolean = BuildConfig.IS_TV): String? = when {
     rank <= 0 -> null
-    rank == 1 -> BilibiliExtractor.QN_BLURAY.toString()
+    rank == 1 || (isTv && rank == TV_FULL_HD_RANK) -> BilibiliExtractor.QN_BLURAY.toString()
     rank == 2 -> BilibiliExtractor.QN_ULTRA.toString()
     else -> BilibiliExtractor.QN_SMOOTH.toString()
 }
@@ -318,6 +320,7 @@ class RealStreamUiBridge(
     private val _isDanmakuActivelyAnimating = MutableStateFlow(false)
     private val _activeVideoFps = MutableStateFlow(0f)
     private var lastVideoQualityId: String? = null
+    @Volatile private var tvFullHd: TvFullHdSession? = null
 
     private val _videoBoundsInWindow = MutableStateFlow<Rect?>(null)
     override val videoBoundsInWindow: StateFlow<Rect?> = _videoBoundsInWindow.asStateFlow()
@@ -465,6 +468,7 @@ class RealStreamUiBridge(
     }
 
     private fun nextRoomSessionToken(): Long {
+        tvFullHd = null
         val next = roomSessionTokenSeq.incrementAndGet()
         activeRoomSessionToken = next
         return next
@@ -553,11 +557,17 @@ class RealStreamUiBridge(
         // Mirror player controller reactive state into LiveRoomUiState
         appScope.launch {
             playerController.wantsActivePlayback.collect { wants ->
+                if (!wants) tvFullHd?.resetFrameWindow()
                 _liveRoomState.update { it.copy(wantsPlayback = wants) }
             }
         }
         appScope.launch {
             playerController.isPlaying.collect { playing ->
+                // Some decoders only report a large batch of drops at the next keyframe,
+                // just as Media3 re-enters BUFFERING. Keep a bounded window across that gap.
+                if (!playing && tvFullHd != null &&
+                    playerController.exoPlayer.value?.playbackState != Player.STATE_BUFFERING
+                ) tvFullHd?.resetFrameWindow()
                 _liveRoomState.update { it.copy(isPlaying = playing) }
             }
         }
@@ -628,6 +638,13 @@ class RealStreamUiBridge(
                     renderedFps = sample.renderedFps,
                     hasSample = sample.hasSample
                 )
+                if (BuildConfig.IS_TV && tvFullHd != null) {
+                    if (!sample.hasSample || !playerController.isSoftwareDecodingActive.value) {
+                        tvFullHd?.resetFrameWindow()
+                    } else {
+                        playerController.exoPlayer.value?.let { checkTvFullHd(it, sampleDrops = true) }
+                    }
+                }
             }
         }
         appScope.launch {
@@ -662,6 +679,15 @@ class RealStreamUiBridge(
                 val listener = object : Player.Listener {
                     override fun onTracksChanged(tracks: Tracks) {
                         updateSelectedTracks(tracks)
+                    }
+
+                    override fun onEvents(player: Player, events: Player.Events) {
+                        if (BuildConfig.IS_TV && tvFullHd != null &&
+                            (events.contains(Player.EVENT_TRACKS_CHANGED) ||
+                                events.contains(Player.EVENT_VIDEO_SIZE_CHANGED) ||
+                                events.contains(Player.EVENT_RENDERED_FIRST_FRAME) ||
+                                events.contains(Player.EVENT_IS_PLAYING_CHANGED))
+                        ) checkTvFullHd(exo)
                     }
                 }
                 exo.addListener(listener)
@@ -1429,6 +1455,7 @@ class RealStreamUiBridge(
                 playbackIntent.discardSource()
                 stopActiveRecordingAsync(RecordingStopReason.STREAM_UNAVAILABLE)
                 playerController.discardStream()
+                tvFullHd = null
                 lastVideoQualityId = null
                 _liveRoomState.update {
                     it.copy(
@@ -1561,12 +1588,66 @@ class RealStreamUiBridge(
         else -> room.realRoomId.ifBlank { room.roomId }
     }
 
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    private fun checkTvFullHd(exo: ExoPlayer, sampleDrops: Boolean = false) {
+        val session = tvFullHd ?: return
+        val token = activeRoomSessionToken
+        val source = playerController.currentMediaSourceGeneration
+        val active = playerController.currentStream.value ?: return
+        // Leave Media3's event dispatch before replacing a source. A pending manual
+        // selection, stop, source refresh or room switch always wins.
+        appScope.launch {
+            kotlinx.coroutines.yield()
+            val state = _liveRoomState.value
+            val room = state.room ?: return@launch
+            if (session !== tvFullHd || token != activeRoomSessionToken ||
+                source != playerController.currentMediaSourceGeneration || playerController.player !== exo ||
+                active !== playerController.currentStream.value || active != state.stream ||
+                !state.canResumeRoom || state.isResolvingStream || state.isListening ||
+                !playbackIntent.requested || !playerController.wantsActivePlayback.value ||
+                !playerController.isHostInForeground.value || !exo.playWhenReady
+            ) return@launch
+            val input = exo.videoFormat
+            if (exo.currentTracks.aboveFullHd(input)) {
+                val next = session.rejectOversize(active)
+                if (next == null) {
+                    showFullHdUnavailable(active)
+                    return@launch
+                }
+                playerController.discardStream()
+                resolveAndPlayStream(room, next.id, active.currentLine.id, token = token)
+                return@launch
+            }
+            if (!sampleDrops || !exo.isPlaying || input == null ||
+                !playerController.isSoftwareDecodingActive.value
+            ) return@launch
+            val counts = exo.videoDecoderCounters ?: return@launch
+            counts.ensureUpdated()
+            val step = session.onSoftwareFrames(
+                active, source, monotonicNowMs(), minOf(input.width, input.height),
+                counts.renderedOutputBufferCount, counts.droppedBufferCount
+            ) ?: return@launch
+            resolveAndPlayStream(room, step.target.id, active.currentLine.id, token = token, softwareStep = step)
+        }
+    }
+
+    private fun showFullHdUnavailable(stream: PlayableStream) {
+        playerController.discardStream()
+        _liveRoomState.update {
+            it.copy(
+                stream = stream, isResolvingStream = false, isPlaying = false, isBuffering = false,
+                errorMessage = TV_FULL_HD_UNAVAILABLE, isResolveError = true, resolveRetryAtMs = null
+            )
+        }
+    }
+
     private suspend fun renewStreamForPlayback(
         token: Long,
         extractor: LivePlatformExtractor,
         targetId: String,
         preferredQualityId: String?,
-        preferredLineId: String?
+        preferredLineId: String?,
+        fullHd: TvFullHdSession? = null
     ): StreamRenewResult {
         if (token != activeRoomSessionToken) {
             return StreamRenewResult.TransientError(null, isNetworkError = false)
@@ -1581,6 +1662,15 @@ class RealStreamUiBridge(
         }
         val fresh = result.getOrNull()
         if (fresh != null) {
+            if (fullHd != null && fullHd === tvFullHd && !fullHd.accepts(fresh.currentQuality)) {
+                val replacement = fullHd.replacement(fresh, preferredQualityId)?.let { lower ->
+                    extractor.resolvePlayableStream(targetId, lower.id, preferredLineId).getOrNull()
+                }
+                return if (token == activeRoomSessionToken && replacement != null &&
+                    fullHd.accepts(replacement.currentQuality)
+                ) StreamRenewResult.Success(replacement)
+                else StreamRenewResult.TransientError(TV_FULL_HD_UNAVAILABLE, isNetworkError = false)
+            }
             return StreamRenewResult.Success(fresh)
         }
         val err = result.exceptionOrNull()
@@ -1611,14 +1701,15 @@ class RealStreamUiBridge(
         applyRankPreference: Boolean = false,
         token: Long = activeRoomSessionToken,
         requestingAudio: Boolean = false,
-        manualLineSelection: Boolean = false
+        manualLineSelection: Boolean = false,
+        softwareStep: TvSoftwareStep? = null
     ) {
         if (token != activeRoomSessionToken || !_liveRoomState.value.canResumeRoom || !playbackIntent.requested) return
         streamResolveJob?.cancel()
         val retry = {
             resolveAndPlayStream(
                 room, preferredQualityId, preferredLineId, applyRankPreference, token, requestingAudio,
-                manualLineSelection = manualLineSelection
+                manualLineSelection = manualLineSelection, softwareStep = softwareStep
             )
         }
         fun canStart() = playbackIntent.canStart(
@@ -1643,6 +1734,10 @@ class RealStreamUiBridge(
             val extractor = registry.get(room.platform)
             val targetId = streamTargetRoomId(room)
             val rank = preferences.value.preferredQualityRank
+            if (BuildConfig.IS_TV && applyRankPreference) {
+                tvFullHd = if (rank == TV_FULL_HD_RANK) TvFullHdSession() else null
+            }
+            val fullHd = tvFullHd
 
             // Pre-select preferredQualityId when rank > 0 so Huya/Bilibili resolve directly in one pass
             val preselectedQualityId: String? = if (applyRankPreference && rank > 0 && preferredQualityId == null) {
@@ -1669,28 +1764,34 @@ class RealStreamUiBridge(
             }
             if (token != activeRoomSessionToken) return@launch
 
-            // Apply preferred quality rank (0=原画/最高, 1=蓝光, 2=超清, 3=流畅) if platform required discovering multirates first
-            if (applyRankPreference && rank > 0 && preselectedQualityId == null) {
-                val initial = streamResult.getOrNull()
-                if (initial != null && initial.qualities.size > 1) {
-                    val chosenQuality = rankedVideoQuality(initial.qualities, rank, BuildConfig.IS_TV)
-                    if (chosenQuality != null && chosenQuality.id != initial.currentQuality.id) {
-                        val rankedResult = withContext(Dispatchers.IO) {
-                            extractor.resolvePlayableStream(
-                                roomId = targetId,
-                                preferredQualityId = chosenQuality.id,
-                                preferredLineId = preferredLineId
-                            )
-                        }
-                        if (token != activeRoomSessionToken) return@launch
-                        if (rankedResult.isSuccess) {
-                            streamResult = rankedResult
-                        }
+            val initial = streamResult.getOrNull()
+            if (applyRankPreference && rank > 0 && initial != null) {
+                suspend fun resolveTier(id: String) = withContext(Dispatchers.IO) {
+                    extractor.resolvePlayableStream(targetId, id, preferredLineId)
+                }
+                if (fullHd != null) {
+                    streamResult = fullHd.resolveInitial(initial, preselectedQualityId, ::resolveTier)
+                } else if (preselectedQualityId == null && initial.qualities.size > 1) {
+                    val chosen = rankedVideoQuality(initial.qualities, rank, BuildConfig.IS_TV)
+                    if (chosen != null && chosen.id != initial.currentQuality.id) {
+                        val result = resolveTier(chosen.id)
+                        if (result.isSuccess) streamResult = result
                     }
                 }
             }
 
             if (!isActive || token != activeRoomSessionToken || !_liveRoomState.value.canResumeRoom) return@launch
+
+            if (softwareStep != null && (fullHd == null || fullHd !== tvFullHd ||
+                    !playerController.isHostInForeground.value || !playerController.isSoftwareDecodingActive.value ||
+                    !playerController.wantsActivePlayback.value || !softwareStep.canApply(
+                        playerController.currentStream.value, playerController.currentMediaSourceGeneration,
+                        streamResult.getOrNull()?.currentQuality
+                    ))
+            ) {
+                _liveRoomState.update { it.copy(isResolvingStream = false) }
+                return@launch
+            }
 
             if (requestingAudio) {
                 val state = _liveRoomState.value
@@ -1726,6 +1827,13 @@ class RealStreamUiBridge(
                 onSuccess = { playable ->
                     // Check again after the network round trip, before publishing or starting the stream.
                     if (!canStart()) return@fold
+                    if (fullHd != null && !fullHd.accepts(playable.currentQuality)) {
+                        showFullHdUnavailable(playable)
+                        return@fold
+                    }
+                    if (softwareStep != null) {
+                        Toast.makeText(appContext, "软件解码持续丢帧，已降低清晰度", Toast.LENGTH_SHORT).show()
+                    }
                     _liveRoomState.update {
                         it.copy(
                             stream = playable,
@@ -1757,7 +1865,8 @@ class RealStreamUiBridge(
                                 extractor = extractor,
                                 targetId = targetId,
                                 preferredQualityId = active.currentQuality.id,
-                                preferredLineId = active.currentLine.id
+                                preferredLineId = active.currentLine.id,
+                                fullHd = fullHd
                             )
                         },
                         onStreamUnavailable = { status ->
@@ -1770,6 +1879,11 @@ class RealStreamUiBridge(
                 },
                 onFailure = { err ->
                     if (token != activeRoomSessionToken || _liveRoomState.value.room == null) return@fold
+                    val active = _liveRoomState.value.stream
+                    if (active != null && fullHd != null && !fullHd.accepts(active.currentQuality)) {
+                        showFullHdUnavailable(active)
+                        return@fold
+                    }
                     AppLog.e("LiveRoom", "Failed to resolve stream for ${room.platform.id}#${room.roomId}", err)
                     playerController.monitor?.resolveError(RESOLVE_FAILURE_ERROR_CODE)
                     val hadNoActiveStream = _liveRoomState.value.stream == null
@@ -2118,11 +2232,15 @@ class RealStreamUiBridge(
         if (!upgradeToPreferredQuality && !state.canRetryResolve(monotonicNowMs())) return
         if (!upgradeToPreferredQuality) playbackIntent.request()
         val currentStream = state.stream
+        // An explicit retry must rediscover the renditions. The previous one may
+        // have vanished or been rejected after the actual decoder format arrived.
+        val reselect = currentStream == null || tvFullHd != null ||
+            (upgradeToPreferredQuality && !(BuildConfig.IS_TV && preferences.value.preferredQualityRank == TV_FULL_HD_RANK))
         resolveAndPlayStream(
             room = currentRoom,
-            preferredQualityId = if (upgradeToPreferredQuality) null else currentStream?.currentQuality?.id,
+            preferredQualityId = if (reselect) null else currentStream.currentQuality.id,
             preferredLineId = currentStream?.currentLine?.id,
-            applyRankPreference = upgradeToPreferredQuality || currentStream == null,
+            applyRankPreference = reselect,
             token = token
         )
     }
@@ -2175,8 +2293,23 @@ class RealStreamUiBridge(
     override fun selectQuality(quality: StreamQuality) {
         if (quality.isAudioOnly && streamRecorder.isRecording) return
         val token = activeRoomSessionToken
-        val currentRoom = _liveRoomState.value.room ?: return
-        val currentStream = _liveRoomState.value.stream
+        val state = _liveRoomState.value
+        val currentRoom = state.room ?: return
+        val currentStream = state.stream
+        if (BuildConfig.IS_TV && state.canPinTvQuality(
+                quality.id, playerController.currentStream.value, playerController.playerError.value
+            )
+        ) {
+            // The last selection wins, even if a previous *manual* request is still pending.
+            tvFullHd = null
+            if (state.isResolvingStream) {
+                streamResolveJob?.cancel()
+                streamResolveJob = null
+                _liveRoomState.update { it.copy(isResolvingStream = false) }
+            }
+            return
+        }
+        tvFullHd = null
         playbackIntent.request()
         resolveAndPlayStream(
             room = currentRoom,
@@ -2191,6 +2324,7 @@ class RealStreamUiBridge(
         val token = activeRoomSessionToken
         val currentRoom = _liveRoomState.value.room ?: return
         val currentStream = _liveRoomState.value.stream
+        tvFullHd = null
         playbackIntent.request()
         val updatedStream = currentStream?.takeIf { it.platform == currentRoom.platform }?.cachedLineForPlayback(line)
         if (updatedStream != null &&

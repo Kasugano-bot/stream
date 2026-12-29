@@ -1184,8 +1184,26 @@ class DouyinExtractor internal constructor(
             val backupFlv: String,
             val mainHls: String,
             val backupHls: String,
-            val tierSignature: String
+            val tierSignature: String,
+            val resolution: Pair<Int, Int>? = null,
+            val frameRate: Double = 0.0,
+            val codecs: String? = null
         )
+
+        // Only use the SDK parameters of this particular key. A room's source dimensions
+        // also appear beside the renditions and say nothing about a transcoded tier.
+        private fun sdkResolution(params: JsonObject?): Pair<Int, Int>? {
+            if (params == null) return null
+            val width = parseJsonInt(params["width"], 0)
+            val height = parseJsonInt(params["height"], 0)
+            if (width in 1..16384 && height in 1..16384) return width to height
+            val text = parseJsonString(params["resolution"])
+            val separator = text.indexOf('x', ignoreCase = true)
+            if (separator < 1) return null
+            val w = text.substring(0, separator).trim().toIntOrNull() ?: return null
+            val h = text.substring(separator + 1).trim().toIntOrNull() ?: return null
+            return if (w in 1..16384 && h in 1..16384) w to h else null
+        }
 
         private fun parsePullDataTiers(pullDataObj: JsonObject?): List<DouyinQualityTier> {
             if (pullDataObj == null) return emptyList()
@@ -1266,7 +1284,15 @@ class DouyinExtractor internal constructor(
                         backupFlv = backupFlv,
                         mainHls = mainHls,
                         backupHls = backupHls,
-                        tierSignature = signature
+                        tierSignature = signature,
+                        resolution = sdkResolution(sdkParamsObj),
+                        frameRate = parseJsonString(sdkParamsObj?.get("fps")).toDoubleOrNull()
+                            ?.takeIf { it in 1.0..240.0 } ?: 0.0,
+                        codecs = when (sdkCodec.lowercase(Locale.ROOT)) {
+                            "264", "h264", "h.264", "avc", "avc1", "avc3" -> "avc"
+                            "265", "h265", "h.265", "hevc", "hvc1", "hev1" -> "hevc"
+                            else -> null
+                        }
                     )
                 )
             }
@@ -1300,7 +1326,11 @@ class DouyinExtractor internal constructor(
                             name = tier.displayName,
                             // Douyin vbitrate is in bits/s. StreamQuality and its consumers use kbit/s.
                             bitrate = tier.bitrate.coerceAtLeast(0) / 1_000,
-                            sortOrder = tier.level
+                            sortOrder = tier.level,
+                            width = tier.resolution?.first ?: 0,
+                            height = tier.resolution?.second ?: 0,
+                            frameRate = tier.frameRate,
+                            codecs = tier.codecs
                         ),
                         candidates = candidates,
                         isHevc = tier.isHevc

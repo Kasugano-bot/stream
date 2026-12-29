@@ -324,7 +324,7 @@ enum class ThemeModePreference(val displayName: String) {
 data class AppPreferences(
     val defaultPlatform: Platform = Platform.BILIBILI,
     val decodeMode: DecodeMode = DecodeMode.HARDWARE_DEFAULT,
-    val preferredQualityRank: Int = 0, // 0 = 原画/最高, 1 = 蓝光, 2 = 超清, 3 = 流畅
+    val preferredQualityRank: Int = 0, // 0 = 原画/最高, 1 = 蓝光, 2 = 超清, 3 = 流畅, 4 = 性能 1080p (TV)
     val themeMode: ThemeModePreference = ThemeModePreference.SYSTEM,
     val dynamicColor: Boolean = true,
     val highRefreshRate: Boolean = true,
