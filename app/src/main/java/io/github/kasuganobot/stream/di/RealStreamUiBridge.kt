@@ -46,6 +46,7 @@ import io.github.kasuganobot.stream.core.model.PlayableStream
 import io.github.kasuganobot.stream.core.model.RecordedVideoItem
 import io.github.kasuganobot.stream.core.model.RecordingState
 import io.github.kasuganobot.stream.core.model.ReleaseUpdateInfo
+import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.core.model.VideoAspectMode
@@ -81,6 +82,7 @@ import io.github.kasuganobot.stream.player.diagnostics.MixedPower
 import io.github.kasuganobot.stream.player.diagnostics.PlaybackMonitor
 import io.github.kasuganobot.stream.player.diagnostics.Visibility
 import io.github.kasuganobot.stream.player.diagnostics.advertisedFrameRate
+import io.github.kasuganobot.stream.player.flvDeadline
 import io.github.kasuganobot.stream.recorder.LiveStreamRecorder
 import io.github.kasuganobot.stream.recorder.RecordingStopReason
 import io.github.kasuganobot.stream.ui.DisplayRefreshPolicy
@@ -140,6 +142,33 @@ internal fun lineExpiryEpochSec(
         else -> return previous
     }
     return resolved ?: LiveTextUtils.parseCdnExpiryEpochSec(url, nowSec)
+}
+
+/** Null means the explicit choice needs a fresh resolution, never a silent switch to another CDN. */
+internal fun PlayableStream.cachedLineForPlayback(
+    line: StreamLine, nowSec: Long = System.currentTimeMillis() / 1000L
+): PlayableStream? {
+    if (platform == Platform.DOUYU || platform == Platform.HUYA) return null
+    val candidate = candidateUrls.firstOrNull { it.line.id == line.id } ?: return null
+    if (candidate.url.isBlank()) return null
+    val expiry = when {
+        platform == Platform.BILIBILI -> flvDeadline(this, candidate.url).takeUnless { it == Long.MAX_VALUE }
+        else -> lineExpiryEpochSec(platform, candidate.url, expiresAtEpochSec, nowSec)
+    }
+    // Keep enough time for a connection. The FLV source rechecks just before opening.
+    if (expiry != null && expiry <= nowSec + 5L) return null
+    if (candidate.format == StreamFormat.FLV && flvDeadline(this, candidate.url) <= nowSec + 5L) return null
+    return copy(
+        currentLine = candidate.line,
+        url = candidate.url,
+        format = candidate.format,
+        // The FLV source applies per-line headers at open. Promoting them into shared headers
+        // here would send the selected CDN's headers to every other candidate on failover.
+        headers = if (candidate.format == StreamFormat.FLV) headers else headers + candidate.headers,
+        candidateUrls = listOf(candidate) + candidateUrls.filterNot { it.line.id == line.id },
+        expiresAtEpochSec = expiry,
+        hasExternalDemuxedAudio = candidate.hasExternalDemuxedAudio
+    )
 }
 
 internal fun playbackRefreshPolicy(
@@ -2096,31 +2125,13 @@ class RealStreamUiBridge(
         val currentRoom = _liveRoomState.value.room ?: return
         val currentStream = _liveRoomState.value.stream
         playbackIntent.request()
-        // Fast path: if candidateUrls already has a signed URL for this line at the current quality, switch directly or re-resolve
-        // (Douyu & Huya CDN tokens are short-lived / single-use per connection, so always mint fresh signatures via resolvePlayableStream)
-        val candidate = currentStream?.candidateUrls?.firstOrNull { it.line.id == line.id }
-        if (currentStream != null &&
-            candidate != null &&
-            currentRoom.platform != Platform.DOUYU &&
-            currentRoom.platform != Platform.HUYA &&
+        val updatedStream = currentStream?.takeIf { it.platform == currentRoom.platform }?.cachedLineForPlayback(line)
+        if (updatedStream != null &&
             (playerController.isHostInForeground.value ||
                 (preferences.value.backgroundPlay && playbackServiceController.ownsBackgroundPlayback()))
         ) {
             streamResolveJob?.cancel()
             streamResolveJob = null
-            val reorderedCandidates = listOf(candidate) + currentStream.candidateUrls.filterNot { it.line.id == line.id }
-            val updatedExpiresAt = lineExpiryEpochSec(
-                currentRoom.platform, candidate.url, currentStream.expiresAtEpochSec
-            )
-            val updatedStream = currentStream.copy(
-                currentLine = line,
-                url = candidate.url,
-                format = candidate.format,
-                headers = currentStream.headers + candidate.headers,
-                candidateUrls = reorderedCandidates,
-                expiresAtEpochSec = updatedExpiresAt,
-                hasExternalDemuxedAudio = candidate.hasExternalDemuxedAudio
-            )
             _liveRoomState.update {
                 it.copy(
                     stream = updatedStream,
