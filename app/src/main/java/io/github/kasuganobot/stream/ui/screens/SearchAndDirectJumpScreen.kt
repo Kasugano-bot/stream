@@ -84,6 +84,8 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import io.github.kasuganobot.stream.core.model.DirectRoomTarget
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.LiveStatus
@@ -158,11 +160,14 @@ fun SearchAndDirectJumpScreen(
     fun cancelActiveSearch() {
         searchJob?.cancel()
         searchJob = null
-        val previousLoaded = sessionState.loadedQuery
         sessionState = SearchSessionReducer.cancelActiveSearch(sessionState)
-        if (submittedQuery.isNotBlank() && previousLoaded != submittedQuery) {
-            submittedQuery = previousLoaded.orEmpty()
-        }
+    }
+
+    fun enterSearchRoom(room: LiveRoom) {
+        cancelActiveSearch()
+        quickActionRoom = null
+        dismissKeyboardAndFocus()
+        onEnterRoom(room)
     }
 
     fun exitSearch() {
@@ -252,8 +257,10 @@ fun SearchAndDirectJumpScreen(
         }
     }
 
-    LaunchedEffect(submittedQuery) {
-        if (sessionState.needsRestoreQuery(submittedQuery)) {
+    // Keep the submitted query and filters while in a room. A quick Back can resume this same
+    // composition before the outgoing animation disposes it. Restart only incomplete searches.
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        if (!isExitingSearch && sessionState.needsRestoreQuery(submittedQuery)) {
             executeKeywordSearch(submittedQuery, recordHistory = false)
         }
     }
@@ -899,10 +906,7 @@ fun SearchAndDirectJumpScreen(
                                 LiveRoomCard(
                                     room = display,
                                     isFollowed = saved != null,
-                                    onClick = {
-                                        dismissKeyboardAndFocus()
-                                        onEnterRoom(display)
-                                    },
+                                    onClick = { enterSearchRoom(display) },
                                     onLongClick = { quickActionRoom = display }
                                 )
                             }
@@ -922,10 +926,7 @@ fun SearchAndDirectJumpScreen(
                 isFollowed = isFollowed,
                 isPinned = saved?.isPinned == true,
                 onDismiss = { quickActionRoom = null },
-                onEnterRoom = {
-                    dismissKeyboardAndFocus()
-                    onEnterRoom(target)
-                },
+                onEnterRoom = { enterSearchRoom(target) },
                 onToggleFollow = { bridge.setFollow(target, !isFollowed) },
                 onTogglePin = { bridge.togglePinRoom(target.platform, saved?.roomId ?: target.roomId) }
             )

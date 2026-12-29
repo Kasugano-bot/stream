@@ -52,7 +52,8 @@ internal data class PagedRoomFeedState(
     ): Boolean {
         if (!canAutoLoadMore || !hasCompletedInitialLoad) return false
         if (rooms.isEmpty()) return true
-        if (totalGridItems <= 0) return false
+        // Compose may still report the smaller preview layout for a frame after final results arrive.
+        if (totalGridItems < rooms.size) return false
         return if (totalGridItems < PagedRoomFeedReducer.SHORT_LIST_PREFETCH_THRESHOLD) {
             lastVisibleIndex >= totalGridItems - 1
         } else {
