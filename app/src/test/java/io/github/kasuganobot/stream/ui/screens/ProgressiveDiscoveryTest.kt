@@ -94,6 +94,51 @@ class ProgressiveDiscoveryTest {
     }
 
     @Test
+    fun enteringARoomFromPreviewRestoresOnlyAnIncompleteQueryOnReturn() = runTest {
+        val submitted = "sample"
+        val first = SearchSessionReducer.startSearch(SearchSessionState(), submitted)
+        var state = first.state
+        val job = launch {
+            executeAllPlatformSearch(submitted, onPreview = {
+                state = SearchSessionReducer.completeSearch(state, first.requestSeq, it, isFinal = false)
+            }) { platform, _, _ ->
+                if (platform == Platform.HUYA) Result.success(listOf(room("early"))) else awaitCancellation()
+            }
+        }
+        advanceTimeBy(10)
+        job.cancelAndJoin()
+        state = SearchSessionReducer.cancelActiveSearch(state)
+        assertEquals(listOf(room("early")), state.resultsByPlatform[Platform.HUYA])
+        assertFalse(state.isSearching)
+        assertTrue(state.needsRestoreQuery(submitted))
+        assertEquals(state, SearchSessionReducer.completeSearch(state, first.requestSeq, emptyMap()))
+        val restored = SearchSessionReducer.startSearch(state, submitted)
+        assertFalse(restored.state.needsRestoreQuery(submitted))
+        val result = executeAllPlatformSearch(submitted) { platform, query, page ->
+            check(query == submitted && page == 1)
+            Result.success(if (platform == Platform.HUYA) listOf(room("fresh")) else emptyList())
+        }
+        state = SearchSessionReducer.completeSearch(restored.state, restored.requestSeq, result)
+        assertEquals(listOf(room("fresh")), state.resultsByPlatform[Platform.HUYA])
+        assertFalse(state.isEffectivelySearching(submitted))
+        assertFalse(SearchSessionReducer.cancelActiveSearch(state).needsRestoreQuery(submitted))
+    }
+
+    @Test
+    fun aShortPreviewLayoutCannotTriggerPaginationForANewlyCommittedLongList() {
+        val start = PagedRoomFeedReducer.startRefresh(PagedRoomFeedState())!!
+        val all = List(30) { room("room-$it") }
+        val preview = PagedRoomFeedReducer.previewPage(
+            start.state, start.state.refreshGeneration, start.token, 1, all.take(3)
+        )
+        val loaded = PagedRoomFeedReducer.completeRefresh(preview, start.token, Result.success(all))
+        assertFalse(loaded.shouldAutoAppendForGrid(4, 3))
+        assertFalse(loaded.shouldAutoAppendForGrid(30, 3))
+        assertTrue(loaded.shouldAutoAppendForGrid(30, 29))
+        assertEquals(2, loaded.nextAppendPage)
+    }
+
+    @Test
     fun temporaryRowsDoNotCommitPageOrLeakAcrossRefreshAndAppendFailures() {
         val first = PagedRoomFeedReducer.startRefresh(PagedRoomFeedState())!!
         val preview = PagedRoomFeedReducer.previewPage(

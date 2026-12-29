@@ -241,6 +241,9 @@ interface LivePlatformExtractor {
     suspend fun searchRooms(keyword: String, page: Int = 1): Result<List<LiveRoom>>
     suspend fun getRoomDetail(roomId: String): Result<LiveRoom>
 
+    /** Explicit room entry or retry. Automatic follow checks must continue to use [getRoomDetail]. */
+    suspend fun getRoomDetailForPlayback(roomId: String): Result<LiveRoom> = getRoomDetail(roomId)
+
     /**
      * Declares whether [getPopularRooms] actively supports fetching [page].
      * Single-page feeds (or extractors whose pagination is already known to have ended) return

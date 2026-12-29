@@ -1288,7 +1288,7 @@ class RealStreamUiBridge(
             if (token != activeRoomSessionToken) return@launch
             val extractor = registry.get(platform)
             val detailResult = openingLookup(token, OpeningNetworkWait.ROOM, eligible = !canFastStart) {
-                extractor.getRoomDetail(cleanId)
+                extractor.getRoomDetailForPlayback(cleanId)
             }
             if (token != activeRoomSessionToken) return@launch
 

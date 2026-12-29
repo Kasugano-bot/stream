@@ -161,7 +161,9 @@ class TwitchExtractor(
         }
         // Even an HTTP rejection means the route is reachable. Do not carry an old network's
         // success or timeout across a Wi-Fi / cellular / VPN transition.
-        if (network === networkPeriod()) transport.set(TransportState(network))
+        coroutineContext.ensureActive()
+        val latest = transport.get()
+        if (network === networkPeriod()) transport.compareAndSet(latest, TransportState(network))
         return response
     }
 
@@ -483,10 +485,17 @@ class TwitchExtractor(
         }
     }
 
-    override suspend fun getRoomDetail(roomId: String): Result<LiveRoom> = runCatchingCancellable {
+    override suspend fun getRoomDetail(roomId: String) = loadRoomDetail(roomId, ::executeGql)
+
+    // Direct links and previously offline rooms require metadata before playback can request a token.
+    override suspend fun getRoomDetailForPlayback(roomId: String) = loadRoomDetail(roomId, ::executeGqlNow)
+
+    private suspend fun loadRoomDetail(
+        roomId: String,
+        request: suspend (String) -> JsonObject
+    ): Result<LiveRoom> = runCatchingCancellable {
         withContext(Dispatchers.IO) {
             val login = normalizeChannelLogin(roomId)
-            checkTransportCircuitBreaker()
             val payload = buildJsonObject {
                 put("query", GQL_ROOM_DETAIL)
                 putJsonObject("variables") {
@@ -494,7 +503,7 @@ class TwitchExtractor(
                 }
             }.toString()
 
-            val root = executeGql(payload)
+            val root = request(payload)
             val userObj = root.objectField("data")?.objectField("user")
             if (userObj == null) {
                 throwIfGraphQlErrorsAffectTarget(
