@@ -185,7 +185,7 @@ class RealStreamUiBridge(
     val douyuExtractor = DouyuExtractor(prefsRepo, NetworkClientFactory.apiClient)
     val douyinExtractor = DouyinExtractor(prefsRepo, NetworkClientFactory.apiClient)
     val kuaishouExtractor = KuaishouExtractor(prefsRepo, NetworkClientFactory.apiClient)
-    val twitchExtractor = TwitchExtractor(NetworkClientFactory.apiClient)
+    val twitchExtractor = TwitchExtractor(NetworkClientFactory.apiClient, networkPeriod = ::networkPeriod)
     val kickExtractor = KickExtractor(NetworkClientFactory.apiClient)
 
     val registry = LivePlatformRegistry(
@@ -212,6 +212,8 @@ class RealStreamUiBridge(
     private val recordingIndex = RecordingIndexWriter(libraryRepo::addRecording) { error ->
         notifyLibrarySaveError("录像已保存，未能更新录像列表", error)
     }
+    private fun networkPeriod(): Any? = playerController.validatedNetwork.value
+
     val playerController = StreamPlayerController(appContext, NetworkClientFactory.streamCallFactory)
     val streamRecorder = LiveStreamRecorder(
         context = appContext,
@@ -993,15 +995,17 @@ class RealStreamUiBridge(
     override suspend fun loadExploreRoomPage(
         platform: Platform?,
         page: Int,
-        forceRefresh: Boolean
+        forceRefresh: Boolean,
+        onPreview: ((List<LiveRoom>) -> Unit)?
     ): Result<RoomPageResult> = loadVisibleFeed(feedVisible) {
         feedCacheCoordinator.loadExploreRoomPage(
             platform = platform,
             page = page,
             forceRefresh = forceRefresh,
-            annotator = ::annotateFollowState
-        ) {
-            registry.getAggregatedPopularRoomPage(platform = platform, page = page)
+            annotator = ::annotateFollowState,
+            onPreview = onPreview.takeIf { platform == null }
+        ) { publish ->
+            registry.getAggregatedPopularRoomPage(platform = platform, page = page, onPreview = publish)
         }
     }
 
@@ -1935,6 +1939,7 @@ class RealStreamUiBridge(
         feedCacheCoordinator.clearAll()
         val _ = runCatching {
             NetworkClientFactory.apiClient.connectionPool.evictAll()
+            NetworkClientFactory.trimImageConnections()
         }
         @Suppress("DEPRECATION")
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||

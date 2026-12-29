@@ -60,6 +60,7 @@ import java.util.Locale
 import java.util.concurrent.ThreadLocalRandom
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 100% guest/anonymous [LivePlatformExtractor] for Twitch (`twitch.tv`).
@@ -80,6 +81,7 @@ class TwitchExtractor(
     private val gqlUrl: String = DEFAULT_GQL_URL,
     private val usherBaseUrl: String = DEFAULT_USHER_BASE_URL,
     private val ircWsUrl: String = DEFAULT_IRC_WS_URL,
+    private val networkPeriod: () -> Any? = { null },
     private val monotonicClockMs: () -> Long = { System.nanoTime() / 1_000_000L }
 ) : LivePlatformExtractor {
 
@@ -105,14 +107,20 @@ class TwitchExtractor(
     private var cachedCategories: List<LiveCategoryGroup>? = null
     private var categoriesCachedAtMs: Long = 0L
 
-    @Volatile
-    internal var lastTransportFailureAtMs: Long = 0L
+    private class TransportState(
+        val network: Any?,
+        val failedAtMs: Long = 0L,
+        val cooldownMs: Long = 0L
+    ) {
+        val probe = if (cooldownMs > 0L) Mutex() else null
+    }
 
-    @Volatile
-    private var hasTransportFailure: Boolean = false
+    private val transport = AtomicReference(TransportState(null))
+    internal val lastTransportFailureAtMs: Long
+        get() = transport.get().takeIf { it.network === networkPeriod() }?.failedAtMs ?: 0L
 
     override fun clearMemoryCaches() {
-        resetTransportFailure()
+        transport.set(TransportState(null))
         synchronized(cacheLock) {
             popularCursors.clear()
             categoryCursorsBySlug.clear()
@@ -121,22 +129,40 @@ class TwitchExtractor(
         }
     }
 
-    private fun recordTransportFailure() {
-        lastTransportFailureAtMs = monotonicClockMs()
-        hasTransportFailure = true
-    }
-
-    private fun resetTransportFailure() {
-        hasTransportFailure = false
-        lastTransportFailureAtMs = 0L
-    }
-
-    private fun checkTransportCircuitBreaker() {
-        if (!hasTransportFailure) return
-        val nowMs = monotonicClockMs()
-        if (nowMs - lastTransportFailureAtMs in 0L until TRANSPORT_CIRCUIT_BREAKER_MS) {
+    private fun checkTransportCircuitBreaker(): TransportState? {
+        val state = transport.get()
+        if (state.probe == null || state.network !== networkPeriod()) return null
+        if (monotonicClockMs() - state.failedAtMs in 0L until state.cooldownMs) {
             throw IOException(TRANSPORT_CIRCUIT_BREAKER_MESSAGE)
         }
+        return state
+    }
+
+    private suspend fun checkedGqlAttempt(payload: String, clientId: String): GqlAttemptOutcome {
+        val before = transport.get()
+        val network = networkPeriod()
+        val response = try {
+            executeSingleGqlAttempt(payload, clientId)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (error: Exception) {
+            coroutineContext.ensureActive()
+            if (isTransportUnreachableError(error) && network === networkPeriod()) {
+                val now = monotonicClockMs()
+                val recentFailure = before.network === network && before.cooldownMs > 0L &&
+                    now - before.failedAtMs in 0L..TRANSPORT_RETRY_HISTORY_MS
+                val cooldown = if (recentFailure) {
+                    (before.cooldownMs * 2).coerceAtMost(MAX_TRANSPORT_COOLDOWN_MS)
+                } else TRANSPORT_CIRCUIT_BREAKER_MS
+                // Concurrent failures count once. A late timeout cannot overwrite a newer success.
+                transport.compareAndSet(before, TransportState(network, now, cooldown))
+            }
+            throw error
+        }
+        // Even an HTTP rejection means the route is reachable. Do not carry an old network's
+        // success or timeout across a Wi-Fi / cellular / VPN transition.
+        if (network === networkPeriod()) transport.set(TransportState(network))
+        return response
     }
 
     override fun supportsPopularPage(page: Int): Boolean {
@@ -1295,10 +1321,7 @@ class TwitchExtractor(
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            if (isTransportUnreachableError(t)) {
-                recordTransportFailure()
-                throw t
-            }
+            if (isTransportUnreachableError(t)) throw t
             lastError = t
         }
 
@@ -1310,10 +1333,7 @@ class TwitchExtractor(
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            if (isTransportUnreachableError(t)) {
-                recordTransportFailure()
-                throw t
-            }
+            if (isTransportUnreachableError(t)) throw t
             lastError = t
         }
 
@@ -1325,10 +1345,7 @@ class TwitchExtractor(
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            if (isTransportUnreachableError(t)) {
-                recordTransportFailure()
-                throw t
-            }
+            if (isTransportUnreachableError(t)) throw t
             lastError = t
         }
 
@@ -1351,7 +1368,7 @@ class TwitchExtractor(
                 put("platform", platform)
             }
         }.toString()
-        val root = executeGql(payload)
+        val root = executeGqlNow(payload)
         return extractPlaybackToken(root)
     }
 
@@ -1377,7 +1394,7 @@ class TwitchExtractor(
                 put("platform", platform)
             }
         }.toString()
-        val root = executeGql(payload)
+        val root = executeGqlNow(payload)
         return extractPlaybackToken(root)
     }
 
@@ -1473,30 +1490,19 @@ class TwitchExtractor(
      * (DNS sinkhole / TCP connect timeout / no route).
      */
     internal suspend fun executeGql(payloadJson: String): JsonObject {
-        val primaryOutcome = try {
-            executeSingleGqlAttempt(payloadJson, CLIENT_ID_WEBTV)
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            if (isTransportUnreachableError(t)) {
-                recordTransportFailure()
-            }
-            throw t
+        val retry = checkTransportCircuitBreaker()
+        retry?.probe?.withLock {
+            // Only the first discovery request probes a failed route after cooldown. Others
+            // continue concurrently on success. Playback tokens always go directly to the network.
+            if (checkTransportCircuitBreaker() === retry) return executeGqlNow(payloadJson)
         }
-        resetTransportFailure()
+        return executeGqlNow(payloadJson)
+    }
 
+    private suspend fun executeGqlNow(payloadJson: String): JsonObject {
+        val primaryOutcome = checkedGqlAttempt(payloadJson, CLIENT_ID_WEBTV)
         if (primaryOutcome.shouldFallbackToBackupClientId) {
-            val backupOutcome = try {
-                executeSingleGqlAttempt(payloadJson, CLIENT_ID_ANDROID)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                if (isTransportUnreachableError(t)) {
-                    recordTransportFailure()
-                }
-                throw t
-            }
-            resetTransportFailure()
+            val backupOutcome = checkedGqlAttempt(payloadJson, CLIENT_ID_ANDROID)
             if (backupOutcome.parsedJson != null && !backupOutcome.hasBlockingGqlErrors) {
                 return backupOutcome.parsedJson
             }
@@ -2216,8 +2222,10 @@ class TwitchExtractor(
         internal const val GQL_READ_TIMEOUT_MS = 8_000L
         internal const val GQL_WRITE_TIMEOUT_MS = 8_000L
         internal const val TRANSPORT_CIRCUIT_BREAKER_MS = 15_000L
+        private const val MAX_TRANSPORT_COOLDOWN_MS = 60_000L
+        private const val TRANSPORT_RETRY_HISTORY_MS = 120_000L
         internal const val TRANSPORT_CIRCUIT_BREAKER_MESSAGE =
-            "Twitch GQL 节点暂不可达 (处于快速熔断冷却期)"
+            "暂时无法连接 Twitch，请稍后重试或切换网络"
 
         internal fun isTransportUnreachableError(t: Throwable): Boolean {
             if (t is CancellationException) return false

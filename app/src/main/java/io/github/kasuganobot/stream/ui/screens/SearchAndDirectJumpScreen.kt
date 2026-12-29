@@ -221,6 +221,11 @@ fun SearchAndDirectJumpScreen(
             try {
                 val outcomes = executeAllPlatformSearch(
                     keyword = keyword,
+                    onPreview = { partial ->
+                        sessionState = SearchSessionReducer.completeSearch(
+                            sessionState, started.requestSeq, partial, isFinal = false
+                        )
+                    },
                     searchPlatform = bridge::searchPlatform
                 )
                 sessionState = SearchSessionReducer.completeSearch(
@@ -274,8 +279,8 @@ fun SearchAndDirectJumpScreen(
         val filterFn: (LiveRoom) -> Boolean = { !onlyLive || it.status == LiveStatus.LIVE }
         buildMap<Platform?, Int> {
             put(null, interleavedAllResults.count(filterFn))
-            Platform.entries.forEach { p ->
-                put(p, resultsByPlatform[p].orEmpty().count(filterFn))
+            resultsByPlatform.forEach { (platform, rooms) ->
+                put(platform, rooms.count(filterFn))
             }
         }
     }
@@ -665,7 +670,7 @@ fun SearchAndDirectJumpScreen(
                     onSelectPlatform = { p -> selectedPlatformId = p?.id ?: "" },
                     includeAggregated = true,
                     aggregatedLabel = "全部平台",
-                    countsByPlatform = if (effectiveSearching) null else countsByTab,
+                    countsByPlatform = if (resultsByPlatform.isEmpty()) null else countsByTab,
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                     modifier = Modifier.weight(1f)
                 )
@@ -679,7 +684,11 @@ fun SearchAndDirectJumpScreen(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = "关键词「$submittedQuery」搜索结果",
+                    text = if (effectiveSearching) {
+                        "已返回 ${resultsByPlatform.size}/${Platform.entries.size} 个平台 · 「$submittedQuery」"
+                    } else {
+                        "关键词「$submittedQuery」搜索结果"
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -703,7 +712,8 @@ fun SearchAndDirectJumpScreen(
             }
 
             when {
-                effectiveSearching -> {
+                effectiveSearching && displayedRooms.isEmpty() &&
+                    (selectedPlatform == null || selectedPlatform !in resultsByPlatform) -> {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
