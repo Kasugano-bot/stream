@@ -32,6 +32,7 @@ import okio.BufferedSource
 import okio.Source
 import okio.Timeout
 import okio.buffer
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -1627,9 +1628,9 @@ class SeamlessFlvRenewalDataSourceTest {
             makeAvcTag(0L, keyframe = true, seqHeader = true) +
             makeAvcTag(0L, keyframe = true) +
             makeAvcTag(33L, keyframe = false)
-        val recoveryPayload = flvHeader() +
-            makeAvcTag(0L, keyframe = true, seqHeader = true) +
-            makeAvcTag(66L, keyframe = true)
+        val recoveredKey = makeAvcTag(9_554L, keyframe = true)
+        val recoveryPayload = flvHeader() + makeAvcTag(0L, keyframe = true, seqHeader = true) + recoveredKey
+        val tapped = ByteArrayOutputStream()
 
         val requestCount = AtomicInteger(0)
         val suppressChecks = AtomicInteger(0)
@@ -1661,6 +1662,13 @@ class SeamlessFlvRenewalDataSourceTest {
             },
             onInPlaceRecoveryStarted = {
                 recoveryStarts.incrementAndGet()
+            },
+            onFlvTagEmitted = FlvTagTapCallback { _, bytes, offset, length, _, dts, pts, _, _, segment ->
+                if (segment == 1) {
+                    assertEquals(9_554L, dts)
+                    assertEquals(9_554L, pts)
+                    tapped.write(bytes, offset, length)
+                }
             }
         )
 
@@ -1684,6 +1692,9 @@ class SeamlessFlvRenewalDataSourceTest {
             // Next read hits segment-0 EOF -> triggers real upstream failover/recovery!
             val n2 = ds.read(buf, 0, buf.size)
             assertTrue(n2 > 0)
+            // A 9,521 ms outage is closed for Media3 while the recording tap keeps the source key.
+            assertArrayEquals(makeAvcTag(66L, keyframe = true), buf.copyOf(n2))
+            assertArrayEquals(recoveredKey, tapped.toByteArray())
             assertTrue(
                 "Upstream recovery must check shouldSuppressRecovery",
                 suppressChecks.get() >= 1

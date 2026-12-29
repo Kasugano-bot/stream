@@ -428,6 +428,71 @@ class FlvTagSplicerTest {
     }
 
     @Test
+    fun playbackCompactsOnlyContinuationGapsOver500msFromTheLaterTrack() {
+        fun play(splicer: FlvTagSplicer, gap: Long): List<Long> {
+            val out = ByteArrayOutputStream()
+            splicer.processChunk(flvHeader() + makeAvcTag(10_000, 0, true) + makeSimpleAudioTag(10_250), out = out)
+            splicer.beginContinuationSegment()
+            // Pre-keyframe media must not consume the one boundary check.
+            splicer.processChunk(flvHeader() + makeSimpleAudioTag(10_300) + makeAvcTag(10_333, 0, false), out = out)
+            val key = 10_250L + gap
+            splicer.processChunk(
+                makeAvcTag(key, 0, true) + makeSimpleAudioTag(key) + makeSimpleAudioTag(key + 21) +
+                    makeAvcTag(key + 33, 0, false) + makeAvcTag(key + 2_033, 0, true),
+                out = out
+            )
+            return assertStrictFlvBinaryFraming(out.toByteArray()).map { it.timestampMs }
+        }
+
+        fun expected(key: Long) = listOf(10_000L, 10_250L, key, key, key + 21, key + 33, key + 2_033)
+        assertEquals(expected(10_751), play(FlvTagSplicer(), 501))
+        assertEquals(expected(10_750), play(FlvTagSplicer(compactPlaybackGaps = true), 500))
+        assertEquals(expected(10_283), play(FlvTagSplicer(compactPlaybackGaps = true), 501))
+    }
+
+    @Test
+    fun playbackAlignsChangedCodecHeadersAndClampsEarlyAudioWithoutMovingLaterFrames() {
+        val splicer = FlvTagSplicer(compactPlaybackGaps = true)
+        val out = ByteArrayOutputStream()
+        fun headers(level: Byte, aac: Byte) = flvHeader() +
+            buildAvcSequenceHeaderTag(0, byteArrayOf(0x67, 0x64, 0, level), byteArrayOf(0x68, 1)) +
+            makeFlvTag(FlvConstants.TAG_AUDIO, 0, byteArrayOf(0xAF.toByte(), 0, aac, 0x10))
+        splicer.processChunk(headers(31, 0x12) + makeAvcTag(10_000, 0, true) + makeSimpleAudioTag(10_020), out = out)
+        splicer.beginContinuationSegment()
+        splicer.processChunk(
+            headers(40, 0x11) + buildAvcNaluTag(19_000, -12, true, byteArrayOf(0x65, 1)) +
+                makeSimpleAudioTag(18_960) + makeSimpleAudioTag(19_000) + makeAvcTag(19_033, 0, false),
+            out = out
+        )
+        val tags = assertStrictFlvBinaryFraming(out.toByteArray()).drop(4)
+        assertEquals(listOf(true, false, true, false, false, false), tags.map { it.isSequenceHeader })
+        assertEquals(listOf(10_053L, 10_053L, 10_021L, 10_021L, 10_053L, 10_086L), tags.map { it.timestampMs })
+        assertEquals(10_041L, tags[1].ptsMs)
+    }
+
+    @Test
+    fun playbackMatchesReplayedKeyframesInSourceTimeAcrossConsecutiveGaps() {
+        val splicer = FlvTagSplicer(compactPlaybackGaps = true)
+        val out = ByteArrayOutputStream()
+        fun key(time: Long) = makeAvcTag(time, 0, true)
+        fun inter(time: Long) = makeAvcTag(time, 0, false)
+        splicer.processChunk(flvHeader() + key(10_000) + makeSimpleAudioTag(10_010), out = out)
+        val replay = key(14_000) + makeSimpleAudioTag(14_012) + inter(14_033)
+        splicer.beginContinuationSegment()
+        splicer.processChunk(flvHeader() + replay, out = out)
+        splicer.beginContinuationSegment()
+        splicer.processChunk(flvHeader() + replay, out = out)
+        // Audio is the first unseen tag. The later 2 s GOP interval belongs to this segment.
+        splicer.processChunk(makeSimpleAudioTag(16_012) + inter(16_033) + key(18_000), out = out)
+        splicer.beginContinuationSegment()
+        splicer.processChunk(flvHeader() + key(18_000) + makeSimpleAudioTag(18_012) + key(20_000), out = out)
+        assertEquals(
+            listOf(10_000L, 10_010L, 10_043L, 10_055L, 10_076L, 10_109L, 10_130L, 12_097L, 12_109L, 14_097L),
+            assertStrictFlvBinaryFraming(out.toByteArray()).map { it.timestampMs }
+        )
+    }
+
+    @Test
     fun demuxerSkipsMidStreamResent13ByteFlvHeaderWithoutCorruptingDemuxing() {
         val streamWithMidStreamHeader = ByteArrayOutputStream().apply {
             write(flvHeader())
