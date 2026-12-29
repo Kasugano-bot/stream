@@ -19,6 +19,7 @@ sealed interface FollowGroupEdit {
     data class Save(val id: String?, val name: String, val roomKeys: Set<String>) : FollowGroupEdit
     data class Delete(val id: String) : FollowGroupEdit
     data class Assign(val roomKey: String, val groupIds: Set<String>) : FollowGroupEdit
+    data class SetMembership(val roomKey: String, val groupId: String, val included: Boolean) : FollowGroupEdit
 }
 
 object FollowGroups {
@@ -39,6 +40,28 @@ object FollowGroups {
         }
     }
 
+    // A refresh may merge two room IDs while the editor is open or awaiting the write lock.
+    // Match persisted keys exactly first, then resolve surviving aliases within the same platform.
+    internal fun memberIndex(rooms: List<LiveRoom>): Map<String, LiveRoom> =
+        rooms.associateByTo(rooms.buildRoomIdentityIndex().toMutableMap()) { it.followKey }
+
+    internal fun resolveRoom(index: Map<String, LiveRoom>, key: String): LiveRoom? {
+        index[key]?.let { return it }
+        // Legacy imports can include whitespace that a later alias merge normalizes.
+        val split = key.indexOf(':')
+        if (split < 1) return null
+        return index[key.take(split + 1) + key.substring(split + 1).trim()]
+    }
+
+    internal fun resolveMembers(index: Map<String, LiveRoom>, keys: Collection<String>): Set<String> =
+        keys.mapNotNullTo(linkedSetOf()) { resolveRoom(index, it)?.followKey }
+
+    private fun FollowGroup.withMember(key: String, included: Boolean): FollowGroup = when {
+        included == (key in roomKeys) -> this
+        included -> copy(roomKeys = roomKeys + key)
+        else -> copy(roomKeys = roomKeys - key)
+    }
+
     fun applyEdit(
         groups: List<FollowGroup>,
         rooms: List<LiveRoom>,
@@ -48,21 +71,21 @@ object FollowGroups {
             val error = nameError(edit.name, groups, edit.id)
             require(error == null) { error.orEmpty() }
             require(edit.id == null || groups.any { it.id == edit.id }) { "分组已删除" }
-            val members = rooms.mapNotNullTo(linkedSetOf()) { it.followKey.takeIf(edit.roomKeys::contains) }
+            val members = resolveMembers(memberIndex(rooms), edit.roomKeys)
             val updated = FollowGroup(edit.id ?: UUID.randomUUID().toString(), edit.name.trim(), members)
             if (edit.id == null) groups + updated else groups.map { if (it.id == edit.id) updated else it }
         }
         is FollowGroupEdit.Delete -> groups.filterNot { it.id == edit.id }
         is FollowGroupEdit.Assign -> {
-            require(rooms.any { it.followKey == edit.roomKey }) { "主播已取消关注" }
-            groups.map { group ->
-                val include = group.id in edit.groupIds
-                when {
-                    include == (edit.roomKey in group.roomKeys) -> group
-                    include -> group.copy(roomKeys = group.roomKeys + edit.roomKey)
-                    else -> group.copy(roomKeys = group.roomKeys - edit.roomKey)
-                }
-            }
+            val key = requireNotNull(resolveRoom(memberIndex(rooms), edit.roomKey)) { "主播已取消关注" }.followKey
+            groups.map { it.withMember(key, it.id in edit.groupIds) }
+        }
+        is FollowGroupEdit.SetMembership -> {
+            // A checkbox only changes its own group. A concurrent refresh may have merged
+            // aliases and added memberships that were not visible when the sheet opened.
+            val key = requireNotNull(resolveRoom(memberIndex(rooms), edit.roomKey)) { "主播已取消关注" }.followKey
+            require(groups.any { it.id == edit.groupId }) { "分组已删除" }
+            groups.map { if (it.id == edit.groupId) it.withMember(key, edit.included) else it }
         }
     }
 

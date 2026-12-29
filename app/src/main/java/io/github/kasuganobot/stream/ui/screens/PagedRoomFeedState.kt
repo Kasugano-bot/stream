@@ -16,8 +16,11 @@ internal data class PagedRoomFeedState(
     val activeAppendToken: Long = 0L,
     val refreshError: String? = null,
     val appendError: String? = null,
-    val consecutiveEmptyAppends: Int = 0
+    val consecutiveEmptyAppends: Int = 0,
+    val previewRooms: List<LiveRoom>? = null
 ) {
+    val displayedRooms: List<LiveRoom> get() = previewRooms ?: rooms
+
     val hasCompletedInitialLoad: Boolean
         get() = currentPage > 0 && !isInitialLoading
 
@@ -49,7 +52,8 @@ internal data class PagedRoomFeedState(
     ): Boolean {
         if (!canAutoLoadMore || !hasCompletedInitialLoad) return false
         if (rooms.isEmpty()) return true
-        if (totalGridItems <= 0) return false
+        // Compose may still report the smaller preview layout for a frame after final results arrive.
+        if (totalGridItems < rooms.size) return false
         return if (totalGridItems < PagedRoomFeedReducer.SHORT_LIST_PREFETCH_THRESHOLD) {
             lastVisibleIndex >= totalGridItems - 1
         } else {
@@ -88,10 +92,38 @@ internal object PagedRoomFeedReducer {
             isLoadingMore = false,
             refreshGeneration = nextGeneration,
             activeRefreshToken = nextToken,
+            previewRooms = null,
             refreshError = null,
             appendError = null
         )
         return RefreshStartResult(state = nextState, token = nextToken)
+    }
+
+    // The tentative page never changes pagination or the last successful list. An interrupted
+    // append can therefore be retried, or be superseded by a refresh without leaking old rows.
+    fun previewPage(
+        state: PagedRoomFeedState,
+        generation: Long,
+        token: Long,
+        page: Int,
+        rooms: List<LiveRoom>
+    ): PagedRoomFeedState {
+        if (generation != state.refreshGeneration) return state
+        val preview = if (page == 1) {
+            if (token != state.activeRefreshToken || (!state.isInitialLoading && !state.isRefreshing)) return state
+            rooms.distinctBy { it.uniqueKey.lowercase(Locale.ROOT) }
+        } else {
+            if (token != state.activeAppendToken || !state.isLoadingMore || page != state.nextAppendPage) return state
+            if (rooms.isEmpty()) return state.copy(previewRooms = null)
+            mergeAppend(state.rooms, rooms)
+        }
+        return state.copy(previewRooms = preview.takeIf { it.isNotEmpty() })
+    }
+
+    private fun mergeAppend(existing: List<LiveRoom>, incoming: List<LiveRoom>): List<LiveRoom> {
+        val seen = existing.mapTo(HashSet(existing.size + incoming.size)) { it.uniqueKey.lowercase(Locale.ROOT) }
+        val additions = incoming.filter { seen.add(it.uniqueKey.lowercase(Locale.ROOT)) }
+        return if (additions.isEmpty()) existing else existing + additions
     }
 
     fun completeRefresh(
@@ -108,6 +140,7 @@ internal object PagedRoomFeedReducer {
                 val resolvedHasMore = hasMoreHint ?: fetched.isNotEmpty()
                 val initialEmptyAppends = if (deduped.isEmpty() && resolvedHasMore) 1 else 0
                 state.copy(
+                    previewRooms = null,
                     rooms = deduped,
                     currentPage = 1,
                     hasMore = resolvedHasMore,
@@ -123,6 +156,7 @@ internal object PagedRoomFeedReducer {
                 state.copy(
                     isInitialLoading = false,
                     isRefreshing = false,
+                    previewRooms = null,
                     refreshError = message
                 )
             }
@@ -186,18 +220,15 @@ internal object PagedRoomFeedReducer {
         }
         return result.fold(
             onSuccess = { fetched ->
-                val seen = state.rooms.mapTo(HashSet(state.rooms.size + fetched.size)) {
-                    it.uniqueKey.lowercase(Locale.ROOT)
-                }
-                val newRooms = fetched.filter { seen.add(it.uniqueKey.lowercase(Locale.ROOT)) }
-                val merged = if (newRooms.isEmpty()) state.rooms else state.rooms + newRooms
+                val merged = mergeAppend(state.rooms, fetched)
                 val resolvedHasMore = hasMoreHint ?: fetched.isNotEmpty()
-                val nextConsecutiveEmptyAppends = if (newRooms.isEmpty() && resolvedHasMore) {
+                val nextConsecutiveEmptyAppends = if (merged.size == state.rooms.size && resolvedHasMore) {
                     state.consecutiveEmptyAppends + 1
                 } else {
                     0
                 }
                 state.copy(
+                    previewRooms = null,
                     rooms = merged,
                     currentPage = page,
                     hasMore = resolvedHasMore,
@@ -211,6 +242,7 @@ internal object PagedRoomFeedReducer {
                 state.copy(
                     hasMore = true,
                     isLoadingMore = false,
+                    previewRooms = null,
                     appendError = message,
                     consecutiveEmptyAppends = 0
                 )

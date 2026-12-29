@@ -4,6 +4,7 @@ import io.github.kasuganobot.stream.core.model.LiveCategory
 import io.github.kasuganobot.stream.core.model.LiveCategoryGroup
 import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.Platform
+import io.github.kasuganobot.stream.core.platform.RoomPageResult
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
@@ -29,6 +30,84 @@ class UiFeedCacheCoordinatorTest {
         title = "${platform.shortName} #$roomId",
         streamerName = "Streamer $roomId"
     )
+
+    @Test
+    fun sharedPreviewReplaysToLateSubscribersAndOnlyFinalRoomsAreCached() = runTest {
+        val coordinator = UiFeedCacheCoordinator(backgroundScope, StandardTestDispatcher(testScheduler)) {
+            testScheduler.currentTime
+        }
+        val fast = sampleRoom(Platform.HUYA, "fast")
+        val slow = sampleRoom(Platform.KICK, "slow")
+        val first = mutableListOf<List<LiveRoom>>()
+        val second = mutableListOf<List<LiveRoom>>()
+        var calls = 0
+        suspend fun load(followed: Boolean, updates: MutableList<List<LiveRoom>>) =
+            coordinator.loadExploreRoomPage(
+                platform = null, page = 1, forceRefresh = false,
+                annotator = { rooms -> rooms.map { it.copy(isFollowed = followed) } },
+                onPreview = { updates.add(it) }
+            ) { publish ->
+                calls++
+                publish(listOf(fast))
+                delay(100)
+                publish(listOf(fast, slow))
+                delay(100)
+                Result.success(RoomPageResult(listOf(fast, slow), hasMore = false))
+            }
+
+        val a = async { load(false, first) }
+        runCurrent()
+        assertEquals(listOf(listOf(fast)), first)
+        val b = async { load(true, second) }
+        runCurrent()
+        assertEquals(listOf(listOf(fast.copy(isFollowed = true))), second)
+        assertFalse(b.isCompleted)
+        a.cancel()
+        runCurrent()
+        advanceTimeBy(201)
+        val final = b.await().getOrThrow()
+        assertEquals(false, final.hasMore)
+        assertTrue(final.rooms.all { it.isFollowed })
+        assertEquals(1, first.size)
+        assertEquals(2, second.size)
+        val cached = load(false, first).getOrThrow()
+        assertEquals(listOf(fast, slow), cached.rooms)
+        assertEquals(false, cached.hasMore)
+        assertEquals(1, first.size)
+        assertEquals(1, calls)
+    }
+
+    @Test
+    fun hidingTheFeedStopsAppendPreviewsAndRetriesOnlyWhenVisible() = runTest {
+        val coordinator = UiFeedCacheCoordinator(backgroundScope, StandardTestDispatcher(testScheduler)) {
+            testScheduler.currentTime
+        }
+        val visible = MutableStateFlow(true)
+        val previews = mutableListOf<String>()
+        var attempts = 0
+        val job = async {
+            loadVisibleFeed(visible) {
+                coordinator.loadExploreRoomPage(
+                    null, 2, false, { it },
+                    onPreview = { rooms -> previews.add(rooms.singleOrNull()?.roomId ?: "cleared") }
+                ) { publish ->
+                    val attempt = ++attempts
+                    publish(listOf(sampleRoom(Platform.HUYA, "preview-$attempt")))
+                    delay(200)
+                    Result.success(RoomPageResult(listOf(sampleRoom(Platform.KICK, "final-$attempt"))))
+                }
+            }
+        }
+        runCurrent()
+        visible.value = false
+        coordinator.clearAll(cancelInFlight = true)
+        advanceTimeBy(500)
+        assertFalse(job.isCompleted)
+        assertEquals(listOf("preview-1", "cleared"), previews)
+        visible.value = true
+        assertEquals("final-2", job.await().getOrThrow().rooms.single().roomId)
+        assertEquals(listOf("preview-1", "cleared", "preview-2"), previews)
+    }
 
     @Test
     fun `explorePage1Cache deduplicates in-flight loads caches for 90s re-annotates follow state and invalidates on cookie or trim`() = runTest {

@@ -152,6 +152,41 @@ class RollingFileLoggerAndSanitizerTest {
     }
 
     @Test
+    fun `share tokens legacy filenames and client versions stay safe when exported again`() {
+        val raw = listOf(
+            "https://v.douyin.com/Hidden_A-1/?sec_user_id=HiddenUid&room=42",
+            "https://v.kuaishou.com/HiddenKS v.kuaishou.com:HiddenShort v.douyin.com:HiddenDy",
+            "https://www.kuaishou.com/f/HiddenShare?principalId=HiddenPid ks_f:Hidden2",
+            "https://live.kuaishou.com/?eid=HiddenEid&ref=%3FprincipalId%3DHiddenPid%26userId%3DHiddenId",
+            "target=reflow:123456789:HiddenUser secUid=HiddenAlias secUserId=HiddenOther",
+            """{"sec_uid":"HiddenJson","sec_user_id":"HiddenId","count":3}""",
+            "go=%3Fsec%5Fuser%5Fid%3DHiddenNested%26room%3D42 encoded=reflow%3A123%3AHiddenUser",
+            "file=PureStream_huya_主播Hidden._1_20261228_190102_223344.flv bytes=245 partial=false",
+            "/Movies/PureStream/PureStream_douyin_Hidden_20261228_190102.mp4 saved",
+            "browser_version=125.0.0.0&engine_version=<ip>&src=192.0.2.14"
+        )
+        val prefix = "2026-12-28 19:01:02.001 I/Http [main]: "
+        val dir = tempFolder.newFolder()
+        File(dir, RollingFileLogger.PREV_FILE_NAME).writeText(raw.joinToString("") { "$prefix$it\n" })
+        RollingFileLogger(dir, asyncDiskWrites = false).use { logger ->
+            assertEquals(raw.size, logger.entries.value.size)
+            logger.logSync(LogLevel.INFO, "Http", raw.first())
+            for (text in listOf(logger.entries.value.joinToString("\n") { it.message }, logger.readCombinedLogText())) {
+                assertFalse(text.contains("Hidden"))
+                assertFalse(text.contains("主播"))
+                assertTrue(text.contains("sec_user_id=***&room=42"))
+                assertTrue(text.contains("reflow:123456789:***"))
+                assertTrue(text.contains("%26room%3D42"))
+                assertTrue(text.contains("PureStream_huya_***.flv bytes=245 partial=false"))
+                assertTrue(text.contains("PureStream_douyin_***.mp4 saved"))
+                assertTrue(text.contains("browser_version=<version>&engine_version=<version>&src=<ip>"))
+                assertEquals(text, LogSanitizer.sanitize(text))
+            }
+            assertFalse(logger.currentFile.readText().contains("Hidden"))
+        }
+    }
+
+    @Test
     fun `background hydration prepends only the bounded sanitized tail without overwriting startup events`() = runBlocking {
         val dir = tempFolder.newFolder()
         val prefix = "2026-12-15 12:00:01.001 I/Http [main]: "
@@ -626,6 +661,26 @@ class RollingFileLoggerAndSanitizerTest {
             assertFalse(apiWarnLog.message.contains("should_be_scrubbed"))
         } finally {
             logger.close()
+        }
+    }
+
+    @Test
+    fun `online sharing defaults to the summary and never substitutes recent log details`() = runBlocking {
+        AppLog.initForTest(tempFolder.newFolder())
+        try {
+            AppLog.i("Http", "GET https://example.org/live?room=PrivateRoom")
+            AppLog.flush()
+            assertTrue(AppLog.onlineShareText().isBlank())
+            assertTrue(AppLog.onlineShareText(includeRecentLog = true).contains("PrivateRoom"))
+            AppLog.i("WatchSession", "run=1797400000000 platform=huya v=1.4.11 why=end pid=77 endReason=close playMs=3210")
+            AppLog.flush()
+            val text = AppLog.onlineShareText()
+            assertTrue(text, text.contains("playMs=3210"))
+            assertFalse(text.contains("PrivateRoom"))
+            assertFalse(text.contains("example.org"))
+            assertFalse(AppLog.onlineShareText().contains("PrivateRoom"))
+        } finally {
+            AppLog.clear()
         }
     }
 

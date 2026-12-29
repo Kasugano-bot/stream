@@ -1,6 +1,8 @@
 package io.github.kasuganobot.stream.core.log
 
+import io.github.kasuganobot.stream.core.network.FlvRequestTrace
 import io.github.kasuganobot.stream.core.network.IllegalTlsHostnameException
+import io.github.kasuganobot.stream.core.network.transportFailureKind
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.ConnectException
@@ -54,6 +56,9 @@ class DiagnosticHttpInterceptor @JvmOverloads constructor(
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()
         val method = request.method
+        val trace = request.tag(FlvRequestTrace::class.java)?.let {
+            " openId=${it.openId} attempt=${it.attempt}"
+        }.orEmpty()
         val startMs = monotonicClockMs()
 
         val response: Response
@@ -65,19 +70,19 @@ class DiagnosticHttpInterceptor @JvmOverloads constructor(
             if (isCancellationOrInterrupt(chain.call(), e)) {
                 emit(
                     level = LogLevel.DEBUG,
-                    message = "<-- CANCELED $method $sanitizedUrl (${elapsedMs}ms)",
+                    message = "<-- CANCELED $method $sanitizedUrl (${elapsedMs}ms)$trace",
                     throwable = null
                 )
             } else if (isTransientTransportFailure(e)) {
                 emit(
                     level = LogLevel.WARN,
-                    message = "<-- FAILED $method $sanitizedUrl (${elapsedMs}ms): ${formatSingleLineDetail(e)}",
+                    message = "<-- FAILED $method $sanitizedUrl (${elapsedMs}ms)$trace errorType=${transportFailureKind(e)}: ${formatSingleLineDetail(e)}",
                     throwable = null
                 )
             } else {
                 emit(
                     level = LogLevel.ERROR,
-                    message = "<-- FAILED $method $sanitizedUrl (${elapsedMs}ms): ${e.javaClass.simpleName}: ${e.message}",
+                    message = "<-- FAILED $method $sanitizedUrl (${elapsedMs}ms)$trace errorType=${transportFailureKind(e)}: ${formatSingleLineDetail(e)}",
                     throwable = e
                 )
             }
@@ -88,13 +93,13 @@ class DiagnosticHttpInterceptor @JvmOverloads constructor(
             if (isCancellationOrInterrupt(chain.call(), t)) {
                 emit(
                     level = LogLevel.DEBUG,
-                    message = "<-- CANCELED $method $sanitizedUrl (${elapsedMs}ms)",
+                    message = "<-- CANCELED $method $sanitizedUrl (${elapsedMs}ms)$trace",
                     throwable = null
                 )
             } else {
                 emit(
                     level = LogLevel.ERROR,
-                    message = "<-- ERROR $method $sanitizedUrl (${elapsedMs}ms): ${t.javaClass.simpleName}: ${t.message}",
+                    message = "<-- ERROR $method $sanitizedUrl (${elapsedMs}ms)$trace: ${t.javaClass.simpleName}: ${t.message}",
                     throwable = t
                 )
             }
@@ -118,7 +123,7 @@ class DiagnosticHttpInterceptor @JvmOverloads constructor(
             val bodySuffix = if (errorSnippet.isNotEmpty()) " body=$errorSnippet" else ""
             emit(
                 level = LogLevel.WARN,
-                message = "<-- $code $method $sanitizedUrl (${elapsedMs}ms, ct=$shortContentType)$bodySuffix",
+                message = "<-- $code $method $sanitizedUrl (${elapsedMs}ms, ct=$shortContentType)$trace$bodySuffix",
                 throwable = null
             )
             return response
@@ -146,7 +151,7 @@ class DiagnosticHttpInterceptor @JvmOverloads constructor(
             TrafficKind.LIVE_STREAM_OPEN -> {
                 emit(
                     level = LogLevel.INFO,
-                    message = "<-- $code [STREAM] $method $sanitizedUrl (${elapsedMs}ms, ct=$shortContentType$suppressedSuffix)",
+                    message = "<-- $code [STREAM] $method $sanitizedUrl (${elapsedMs}ms, ct=$shortContentType$suppressedSuffix)$trace",
                     throwable = null
                 )
             }
@@ -154,7 +159,7 @@ class DiagnosticHttpInterceptor @JvmOverloads constructor(
             TrafficKind.MEDIA_SEGMENT_OR_ASSET -> {
                 emit(
                     level = LogLevel.DEBUG,
-                    message = "<-- $code [MEDIA] $method $sanitizedUrl (${elapsedMs}ms, ct=$shortContentType$suppressedSuffix)",
+                    message = "<-- $code [MEDIA] $method $sanitizedUrl (${elapsedMs}ms, ct=$shortContentType$suppressedSuffix)$trace",
                     throwable = null
                 )
             }
@@ -163,7 +168,7 @@ class DiagnosticHttpInterceptor @JvmOverloads constructor(
                 val contentLen = apiBodyLengthForLog(response)
                 emit(
                     level = LogLevel.INFO,
-                    message = "<-- $code $method $sanitizedUrl (${elapsedMs}ms, ct=$shortContentType, len=$contentLen$suppressedSuffix)",
+                    message = "<-- $code $method $sanitizedUrl (${elapsedMs}ms, ct=$shortContentType, len=$contentLen$suppressedSuffix)$trace",
                     throwable = null
                 )
             }
@@ -391,14 +396,15 @@ class DiagnosticHttpInterceptor @JvmOverloads constructor(
         }
 
         private fun formatSingleLineDetail(error: Throwable): String {
+            val name = if (error is IllegalTlsHostnameException) "IllegalTlsHostnameException" else error.javaClass.simpleName
             val cleanMsg = error.message
                 ?.replace('\r', ' ')
                 ?.replace('\n', ' ')
                 ?.trim()
             return if (cleanMsg.isNullOrEmpty()) {
-                error.javaClass.simpleName
+                name
             } else {
-                "${error.javaClass.simpleName}: $cleanMsg"
+                "$name: $cleanMsg"
             }
         }
 

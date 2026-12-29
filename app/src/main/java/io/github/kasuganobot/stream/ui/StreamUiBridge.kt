@@ -367,7 +367,8 @@ interface StreamUiBridge {
     suspend fun loadExploreRoomPage(
         platform: Platform?,
         page: Int = 1,
-        forceRefresh: Boolean = false
+        forceRefresh: Boolean = false,
+        onPreview: ((List<LiveRoom>) -> Unit)? = null
     ): Result<RoomPageResult> = loadExploreRooms(
         platform = platform,
         page = page,

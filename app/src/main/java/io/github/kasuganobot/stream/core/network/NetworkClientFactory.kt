@@ -8,6 +8,7 @@ import okhttp3.CipherSuite
 import okhttp3.ConnectionPool
 import okhttp3.ConnectionSpec
 import okhttp3.Dispatcher
+import okhttp3.EventListener
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
@@ -45,6 +46,27 @@ object NetworkClientFactory {
             .addInterceptor(DiagnosticHttpInterceptor())
             .addInterceptor(IllegalTlsHostnameInterceptor())
             .build()
+    }
+
+    // A grid of slow covers must not occupy the API queue or displace playback connections.
+    // Keep the same TLS and redaction interceptors, without counting images as media loads.
+    private val images = lazy {
+        apiClient.newBuilder()
+            .dispatcher(Dispatcher().apply {
+                maxRequests = 6
+                maxRequestsPerHost = 3
+            })
+            .connectionPool(ConnectionPool(2, 45, TimeUnit.SECONDS))
+            .eventListener(EventListener.NONE)
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .callTimeout(8, TimeUnit.SECONDS)
+            .build()
+    }
+    internal val imageClient: OkHttpClient by images
+
+    internal fun trimImageConnections() {
+        if (images.isInitialized()) imageClient.connectionPool.evictAll()
     }
 
     /**

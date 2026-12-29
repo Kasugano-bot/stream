@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -240,6 +241,9 @@ interface LivePlatformExtractor {
     suspend fun searchRooms(keyword: String, page: Int = 1): Result<List<LiveRoom>>
     suspend fun getRoomDetail(roomId: String): Result<LiveRoom>
 
+    /** Explicit room entry or retry. Automatic follow checks must continue to use [getRoomDetail]. */
+    suspend fun getRoomDetailForPlayback(roomId: String): Result<LiveRoom> = getRoomDetail(roomId)
+
     /**
      * Declares whether [getPopularRooms] actively supports fetching [page].
      * Single-page feeds (or extractors whose pagination is already known to have ended) return
@@ -310,6 +314,55 @@ interface LivePlatformExtractor {
     fun clearMemoryCaches() {}
 }
 
+/**
+ * Start all participating requests together. Observe completions on the caller's coroutine
+ * (the UI thread for search), always returning immutable snapshots in platform order.
+ * Only the returned map is final. A preview must never commit pagination or cache state.
+ */
+internal suspend fun <T> queryPlatformsBounded(
+    platforms: List<Platform>,
+    timeoutLabel: String,
+    timeoutMs: Long = LivePlatformRegistry.CROSS_PLATFORM_QUERY_TIMEOUT_MS,
+    onPreview: ((Map<Platform, Result<T>>) -> Unit)? = null,
+    query: suspend (Platform) -> Result<T>
+): Map<Platform, Result<T>> = coroutineScope {
+    val pending = platforms.associateWith { platform ->
+        async<Result<T>> {
+            val budget = timeoutMs.coerceAtLeast(1L)
+            val deadline = PlatformAggregationDeadline.DEFAULT_MONO_CLOCK_MS() + budget
+            val parent = coroutineContext[PlatformAggregationDeadline]
+            try {
+                withContext(PlatformAggregationDeadline(minOf(deadline, parent?.deadlineMonoMs ?: deadline))) {
+                    withTimeout(budget) { query(platform) }
+                }.also { outcome ->
+                    val error = outcome.exceptionOrNull()
+                    if (error is CancellationException) throw error
+                }
+            } catch (e: TimeoutCancellationException) {
+                coroutineContext.ensureActive()
+                Result.failure(IOException("${platform.displayName} $timeoutLabel", e))
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                coroutineContext.ensureActive()
+                Result.failure(e)
+            }
+        }
+    }.toMutableMap()
+    val completed = HashMap<Platform, Result<T>>(platforms.size)
+    fun snapshot() = platforms.filter { it in completed }.associateWith { completed.getValue(it) }
+    while (pending.isNotEmpty()) {
+        val (platform, outcome) = select<Pair<Platform, Result<T>>> {
+            for ((key, task) in pending) task.onAwait { key to it }
+        }
+        coroutineContext.ensureActive()
+        pending.remove(platform)
+        completed[platform] = outcome
+        if (pending.isNotEmpty()) onPreview?.invoke(snapshot())
+    }
+    snapshot()
+}
+
 class LivePlatformRegistry(
     extractors: List<LivePlatformExtractor>
 ) {
@@ -332,49 +385,6 @@ class LivePlatformRegistry(
 
     internal var crossPlatformQueryTimeoutMs: Long = CROSS_PLATFORM_QUERY_TIMEOUT_MS
 
-    private sealed interface PlatformQueryOutcome<out T> {
-        data class Success<T>(val extractor: LivePlatformExtractor, val value: T) : PlatformQueryOutcome<T>
-        data class Failure(val platform: Platform, val error: Throwable) : PlatformQueryOutcome<Nothing>
-    }
-
-    private suspend fun <T> queryPlatformBounded(
-        extractor: LivePlatformExtractor,
-        timeoutLabel: String,
-        block: suspend (LivePlatformExtractor) -> Result<T>
-    ): PlatformQueryOutcome<T> = try {
-        val timeoutMs = crossPlatformQueryTimeoutMs.coerceAtLeast(1L)
-        val nowMonoMs = PlatformAggregationDeadline.DEFAULT_MONO_CLOCK_MS()
-        val proposedDeadlineMs = nowMonoMs + timeoutMs
-        val existingDeadline = coroutineContext[PlatformAggregationDeadline]
-        val effectiveDeadlineMs = existingDeadline?.deadlineMonoMs?.let { minOf(it, proposedDeadlineMs) }
-            ?: proposedDeadlineMs
-        val deadline = PlatformAggregationDeadline(deadlineMonoMs = effectiveDeadlineMs)
-        val result = withContext(deadline) {
-            withTimeout(timeoutMs) {
-                block(extractor)
-            }
-        }
-        result.fold(
-            onSuccess = { value -> PlatformQueryOutcome.Success(extractor, value) },
-            onFailure = { err ->
-                coroutineContext.ensureActive()
-                if (err is CancellationException) throw err
-                PlatformQueryOutcome.Failure(extractor.platform, err)
-            }
-        )
-    } catch (tce: TimeoutCancellationException) {
-        coroutineContext.ensureActive()
-        PlatformQueryOutcome.Failure(
-            extractor.platform,
-            IOException("${extractor.platform.displayName} $timeoutLabel", tce)
-        )
-    } catch (ce: CancellationException) {
-        throw ce
-    } catch (e: Exception) {
-        coroutineContext.ensureActive()
-        PlatformQueryOutcome.Failure(extractor.platform, e)
-    }
-
     /**
      * Interleaved cross-platform trending feed ("全平台精选") combining all registered platforms in parallel,
      * bounded per-platform by a 6-second timeout so unreachable domestic/overseas platforms never stall the feed.
@@ -391,7 +401,8 @@ class LivePlatformRegistry(
      */
     suspend fun getAggregatedPopularRoomPage(
         platform: Platform? = null,
-        page: Int = 1
+        page: Int = 1,
+        onPreview: ((List<LiveRoom>) -> Unit)? = null
     ): Result<RoomPageResult> {
         if (platform != null) {
             return try {
@@ -403,7 +414,7 @@ class LivePlatformRegistry(
             }
         }
         return try {
-            Result.success(getAggregatedPopularRoomPageInternal(page))
+            Result.success(getAggregatedPopularRoomPageInternal(page, onPreview))
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
@@ -425,33 +436,49 @@ class LivePlatformRegistry(
         Result.failure(t)
     }
 
-    private suspend fun getAggregatedPopularRoomPageInternal(page: Int): RoomPageResult = coroutineScope {
+    private fun interleavePopularRooms(pages: List<RoomPageResult>): List<LiveRoom> = buildList {
+        val seen = HashSet<String>()
+        val maxLen = pages.maxOfOrNull { it.rooms.size } ?: 0
+        for (index in 0 until maxLen) {
+            for (page in pages) {
+                val room = page.rooms.getOrNull(index) ?: continue
+                if (seen.add(room.uniqueKey)) add(room)
+            }
+        }
+    }
+
+    private suspend fun getAggregatedPopularRoomPageInternal(
+        page: Int,
+        onPreview: ((List<LiveRoom>) -> Unit)? = null
+    ): RoomPageResult = coroutineScope {
         val extractors = all()
         if (extractors.isEmpty()) return@coroutineScope RoomPageResult(emptyList(), hasMore = false)
 
         val activeExtractors = extractors.filter { it.supportsPopularPage(page) }
         if (activeExtractors.isEmpty()) return@coroutineScope RoomPageResult(emptyList(), hasMore = false)
 
-        val outcomes = activeExtractors.map { extractor ->
-            async {
-                queryPlatformBounded(extractor, "热门直播加载超时") { it.getPopularRoomPage(page) }
-            }
-        }.awaitAll()
-
-        val succeededOutcomes = ArrayList<Pair<LivePlatformExtractor, RoomPageResult>>(outcomes.size)
-        var failedCount = 0
-        var firstFailure: Throwable? = null
-        for (outcome in outcomes) {
-            when (outcome) {
-                is PlatformQueryOutcome.Success -> succeededOutcomes.add(outcome.extractor to outcome.value)
-                is PlatformQueryOutcome.Failure -> {
-                    failedCount++
-                    if (firstFailure == null) firstFailure = outcome.error
+        var published = 0
+        val outcomes = queryPlatformsBounded<RoomPageResult>(
+            platforms = activeExtractors.map { it.platform },
+            timeoutLabel = "热门直播加载超时",
+            timeoutMs = crossPlatformQueryTimeoutMs,
+            onPreview = onPreview?.let { publish ->
+                { partial ->
+                    val pages = partial.values.mapNotNull { it.getOrNull() }.filter { it.rooms.isNotEmpty() }
+                    if (pages.size > published) {
+                        published = pages.size
+                        publish(interleavePopularRooms(pages))
+                    }
                 }
             }
+        ) { get(it).getPopularRoomPage(page) }
+        val succeededOutcomes = outcomes.mapNotNull { (platform, outcome) ->
+            outcome.getOrNull()?.let { get(platform) to it }
         }
+        val failedCount = outcomes.size - succeededOutcomes.size
 
         if (succeededOutcomes.isEmpty()) {
+            val firstFailure = outcomes.values.firstNotNullOfOrNull { it.exceptionOrNull() }
             val detail = firstFailure?.message?.takeIf { it.isNotBlank() }
             throw IOException(
                 detail?.let { "全平台热门直播加载失败：$it" } ?: "全平台热门直播加载失败，请检查网络连接",
@@ -459,22 +486,7 @@ class LivePlatformRegistry(
             )
         }
 
-        val maxLen = succeededOutcomes.maxOfOrNull { it.second.rooms.size } ?: 0
-        val seen = HashSet<String>()
-        val mergedRooms = buildList {
-            for (i in 0 until maxLen) {
-                for ((_, pageResult) in succeededOutcomes) {
-                    val list = pageResult.rooms
-                    if (i < list.size) {
-                        val room = list[i]
-                        if (seen.add(room.uniqueKey)) {
-                            add(room)
-                        }
-                    }
-                }
-            }
-        }
-
+        val mergedRooms = interleavePopularRooms(succeededOutcomes.map { it.second })
         val hasNextPageNumber = page < Int.MAX_VALUE
         val nextPage = if (hasNextPageNumber) page + 1 else Int.MAX_VALUE
         val activePlatforms = activeExtractors.mapTo(HashSet(activeExtractors.size)) { it.platform }
@@ -520,29 +532,13 @@ class LivePlatformRegistry(
                 }
             }
 
-            val outcomes = activeExtractors.map { extractor ->
-                async {
-                    queryPlatformBounded(extractor, "搜索请求超时") { it.searchRooms(keyword, page) }
-                }
-            }.awaitAll()
-
-            var succeededCount = 0
-            var firstFailure: Throwable? = null
-            val activeResults = HashMap<Platform, List<LiveRoom>>(outcomes.size)
-            for (outcome in outcomes) {
-                when (outcome) {
-                    is PlatformQueryOutcome.Success -> {
-                        succeededCount++
-                        activeResults[outcome.extractor.platform] = outcome.value
-                    }
-                    is PlatformQueryOutcome.Failure -> {
-                        if (firstFailure == null) firstFailure = outcome.error
-                        activeResults[outcome.platform] = emptyList()
-                    }
-                }
-            }
-
-            if (succeededCount == 0) {
+            val outcomes = queryPlatformsBounded(
+                platforms = activeExtractors.map { it.platform },
+                timeoutLabel = "搜索请求超时",
+                timeoutMs = crossPlatformQueryTimeoutMs
+            ) { get(it).searchRooms(keyword, page) }
+            if (outcomes.values.none { it.isSuccess }) {
+                val firstFailure = outcomes.values.firstNotNullOfOrNull { it.exceptionOrNull() }
                 val detail = firstFailure?.message?.takeIf { it.isNotBlank() }
                 throw IOException(
                     detail?.let { "全平台搜索失败：$it" } ?: "全平台搜索失败，请检查网络连接",
@@ -552,7 +548,7 @@ class LivePlatformRegistry(
 
             val resultMap = LinkedHashMap<Platform, List<LiveRoom>>(extractors.size)
             for (extractor in extractors) {
-                resultMap[extractor.platform] = activeResults[extractor.platform].orEmpty()
+                resultMap[extractor.platform] = outcomes[extractor.platform]?.getOrNull().orEmpty()
             }
             resultMap
         }

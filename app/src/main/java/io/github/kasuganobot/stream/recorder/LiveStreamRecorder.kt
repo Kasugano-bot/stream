@@ -34,6 +34,7 @@ import io.github.kasuganobot.stream.player.HlsContainerAdjudication
 import io.github.kasuganobot.stream.player.HlsContainerKind
 import io.github.kasuganobot.stream.player.HlsStreamTapHub
 import io.github.kasuganobot.stream.player.StreamPlayerController
+import io.github.kasuganobot.stream.player.flvDeadline
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -5077,15 +5078,11 @@ class LiveStreamRecorder private constructor(
     ) {
         // Keep the original candidate order for failover indexes, but renew the line
         // that supplied the recording even when an independent request needed a backup.
-        val activatedStream: PlayableStream = candidates[candidateIndex].url.let { requested ->
-            if (requested == stream.url.trim()) stream else stream.candidateUrls.firstOrNull {
-                it.format == StreamFormat.FLV && it.url.trim() == requested
-            }?.let { stream.copy(url = requested, currentLine = it.line, format = StreamFormat.FLV) } ?: stream
-        }
+        val activatedStream = activeFlvRecordingRoute(stream, candidates[candidateIndex].url)
 
         // Expiry and request headers are constant for this connection. Compute
         // the deadline once instead of scanning the headers for each socket read.
-        val prefetchAtMonoMs = computeRecorderProactiveTriggerAtMs(stream, startedAtMs)?.let {
+        val prefetchAtMonoMs = computeRecorderProactiveTriggerAtMs(activatedStream, startedAtMs)?.let {
             startedMonoMs + (it - startedAtMs).coerceAtLeast(0L)
         }
         private val closed = AtomicBoolean()
@@ -5131,6 +5128,10 @@ class LiveStreamRecorder private constructor(
         for (i in startIndex until candidates.size) {
             if (session.stopRequested.get() || isAborted()) throw IOException("Recording stopped")
             val cand = candidates[i]
+            if (flvDeadline(stream, cand.url) <= System.currentTimeMillis() / 1000L) {
+                lastErr = IOException("录像线路已过期，需要重新获取")
+                continue
+            }
             val reqBuilder = Request.Builder().url(cand.url).get()
             for ((k, v) in cand.headers) {
                 if (k.isNotBlank() && v.isNotBlank()) reqBuilder.header(k, v)
@@ -5235,9 +5236,14 @@ class LiveStreamRecorder private constructor(
                     AppLog.e(LOG_TAG, "Recording saved but completion notification failed", error)
                 }
                 terminal = RecordingState.Saved(item = item, isPartial = isPartial, warning = warningMsg)
+                val container = when {
+                    session.flvTracks != null -> "flv"
+                    session.mp4Timeline != null -> "mp4"
+                    else -> "ts"
+                }
                 AppLog.i(
                     LOG_TAG,
-                    "Recording saved: session=${session.sessionId} file=${sink.fileName} bytes=$totalBytes mediaBytes=$committedMedia durationSec=$durationSec partial=$isPartial"
+                    "Recording saved: session=${session.sessionId} format=$container bytes=$totalBytes mediaBytes=$committedMedia durationSec=$durationSec partial=$isPartial"
                 )
             } else {
                 quietly { sink?.discardSink() }
@@ -5928,6 +5934,19 @@ class LiveStreamRecorder private constructor(
             rangeOffset = rangeOffset,
             rangeLength = rangeLength
         )
+
+        internal fun activeFlvRecordingRoute(stream: PlayableStream, requested: String): PlayableStream {
+            val expiry = flvDeadline(stream, requested).takeUnless { it == Long.MAX_VALUE }
+            if (requested == stream.url.trim()) {
+                return if (expiry == stream.expiresAtEpochSec) stream else stream.copy(expiresAtEpochSec = expiry)
+            }
+            val selected = stream.candidateUrls.firstOrNull {
+                it.format == StreamFormat.FLV && it.url.trim() == requested
+            } ?: return stream
+            return stream.copy(
+                url = requested, currentLine = selected.line, format = StreamFormat.FLV, expiresAtEpochSec = expiry
+            )
+        }
 
         internal fun computeRecorderProactiveTriggerAtMs(
             stream: PlayableStream,

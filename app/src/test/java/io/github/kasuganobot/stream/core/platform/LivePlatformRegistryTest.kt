@@ -98,6 +98,36 @@ class LivePlatformRegistryTest {
 
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
+    fun popularPreviewsArriveBeforeTheSlowestPlatformAndKeepFinalPageOrder() = runTest {
+        val slow = sampleRoom(Platform.BILIBILI, "slow")
+        val fast = sampleRoom(Platform.HUYA, "fast")
+        val second = sampleRoom(Platform.HUYA, "second")
+        val registry = LivePlatformRegistry(listOf(
+            FakePlatformExtractor(Platform.HUYA, onGetPopularRooms = {
+                delay(50)
+                Result.success(listOf(fast, fast, second))
+            }),
+            FakePlatformExtractor(Platform.BILIBILI, onGetPopularRooms = {
+                delay(900)
+                Result.success(listOf(slow))
+            }),
+            FakePlatformExtractor(Platform.TWITCH, onGetPopularRooms = {
+                delay(9_000)
+                Result.failure(IOException("late"))
+            })
+        ))
+        val updates = mutableListOf<Pair<Long, List<LiveRoom>>>()
+        val page = registry.getAggregatedPopularRoomPage(page = 2) { rooms ->
+            updates.add(currentTime to rooms)
+        }.getOrThrow()
+        assertEquals(listOf(50L to listOf(fast, second), 900L to listOf(slow, fast, second)), updates)
+        assertEquals(LivePlatformRegistry.CROSS_PLATFORM_QUERY_TIMEOUT_MS, currentTime)
+        assertEquals(listOf(slow, fast, second), page.rooms)
+        assertEquals(true, page.hasMore)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
     fun serializedDetailsWaitOutsideTheTimeoutAndLeaveCapacityForOtherPlatforms() = runTest {
         val starts = mutableListOf<Long>()
         var otherAt = -1L

@@ -15,7 +15,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
@@ -48,7 +47,6 @@ import io.github.kasuganobot.stream.core.model.FollowGroup
 import io.github.kasuganobot.stream.core.model.FollowGroupEdit
 import io.github.kasuganobot.stream.core.model.FollowGroups
 import io.github.kasuganobot.stream.core.model.LiveRoom
-import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.followKey
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -120,15 +118,14 @@ internal fun FollowGroupSheet(
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(
-                            if (target == null) "关注分组" else "设置关注分组",
-                            style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold
+                            if (target == null) "管理分组" else target.favoriteName(),
+                            style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis
                         )
-                        Text(
-                            target?.let { "${it.streamerName} · 可加入多个分组" }
-                                ?: "跨平台整理关注，长按主播卡片也可分组",
+                        if (target != null) Text(
+                            "选择分组，可多选",
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 2, overflow = TextOverflow.Ellipsis
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                     TextButton(onClick = onDismiss, enabled = !saving) { Text("完成") }
@@ -139,7 +136,6 @@ internal fun FollowGroupSheet(
                 ) {
                     items(groups, key = { it.id }) { group ->
                         val selected = group.id in selectedIds
-                        val live = rooms.count { it.status == LiveStatus.LIVE && it.followKey in group.roomKeys }
                         val edit = {
                             editingId = group.id
                             editing = true
@@ -153,10 +149,9 @@ internal fun FollowGroupSheet(
                             Row(
                                 modifier = Modifier.fillMaxWidth()
                                     .then(
-                                        if (target == null) Modifier.clickable(enabled = !saving, onClick = edit)
+                                        if (target == null) Modifier.clickable(enabled = !saving, onClickLabel = "编辑分组", onClick = edit)
                                         else Modifier.toggleable(selected, enabled = !saving, role = Role.Checkbox) {
-                                            val ids = if (it) selectedIds + group.id else selectedIds - group.id
-                                            commit(FollowGroupEdit.Assign(target.followKey, ids))
+                                            commit(FollowGroupEdit.SetMembership(target.followKey, group.id, it))
                                         }
                                     )
                                     .padding(start = 14.dp, top = 8.dp, bottom = 8.dp, end = 6.dp)
@@ -168,13 +163,10 @@ internal fun FollowGroupSheet(
                                 Column(Modifier.weight(1f)) {
                                     Text(group.name, fontWeight = FontWeight.SemiBold, maxLines = 1,
                                         overflow = TextOverflow.Ellipsis)
-                                    Text("${group.roomKeys.size} 位主播 · $live 位直播中",
+                                    Text("${group.roomKeys.size} 位主播",
                                         style = MaterialTheme.typography.bodySmall)
                                 }
                                 if (target == null) {
-                                    IconButton(onClick = edit, enabled = !saving) {
-                                        Icon(Icons.Filled.Edit, "编辑${group.name}")
-                                    }
                                     IconButton(onClick = { deleting = group }, enabled = !saving) {
                                         Icon(Icons.Filled.DeleteOutline, "删除${group.name}")
                                     }
@@ -200,7 +192,7 @@ internal fun FollowGroupSheet(
         AlertDialog(
             onDismissRequest = { deleting = null },
             title = { Text("删除「${group.name}」？") },
-            text = { Text("组内主播仍然保留在关注列表和其他分组中。") },
+            text = { Text("不会取消关注或影响其他分组。") },
             confirmButton = {
                 TextButton(onClick = { commit(FollowGroupEdit.Delete(group.id)) }, enabled = !saving) {
                     Text("删除分组", color = MaterialTheme.colorScheme.error)
@@ -223,9 +215,11 @@ private fun androidx.compose.foundation.layout.ColumnScope.GroupEditor(
 ) {
     var name by rememberSaveable(group?.id) { mutableStateOf(group?.name.orEmpty()) }
     var search by rememberSaveable { mutableStateOf("") }
-    var selected by rememberSaveable(group?.id) {
+    var draftKeys by rememberSaveable(group?.id) {
         mutableStateOf((group?.roomKeys ?: listOfNotNull(initialRoom?.followKey)).toList())
     }
+    val index = remember(rooms) { FollowGroups.memberIndex(rooms) }
+    val selected = remember(index, draftKeys) { FollowGroups.resolveMembers(index, draftKeys) }
     val error = FollowGroups.nameError(name, groups, group?.id)
     val filtered = remember(search, rooms) {
         val q = search.trim()
@@ -240,7 +234,7 @@ private fun androidx.compose.foundation.layout.ColumnScope.GroupEditor(
             modifier = Modifier.weight(1f))
         TextButton(onClick = onCancel, enabled = !saving) { Text("取消") }
         Button(
-            onClick = { onSave(FollowGroupEdit.Save(group?.id, name, selected.toSet())) },
+            onClick = { onSave(FollowGroupEdit.Save(group?.id, name, selected)) },
             enabled = error == null && !saving,
             shape = RoundedCornerShape(16.dp)
         ) { Text("保存") }
@@ -268,9 +262,9 @@ private fun androidx.compose.foundation.layout.ColumnScope.GroupEditor(
             }
             Text(
                 when {
-                    rooms.isEmpty() -> "创建后可在关注页长按主播卡片加入分组"
+                    rooms.isEmpty() -> "可稍后添加主播"
                     filtered.isEmpty() -> "没有匹配的主播"
-                    else -> "已选 ${selected.size} 位 · 可加入多个分组"
+                    else -> "已选 ${selected.size} 位"
                 },
                 modifier = Modifier.padding(vertical = 12.dp),
                 style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -280,12 +274,8 @@ private fun androidx.compose.foundation.layout.ColumnScope.GroupEditor(
             val checked = room.followKey in selected
             Row(
                 modifier = Modifier.fillMaxWidth()
-                    .toggleable(checked, role = Role.Checkbox) { add ->
-                        selected = if (add) {
-                            if (room.followKey in selected) selected else selected + room.followKey
-                        } else {
-                            selected.filterNot { it == room.followKey }
-                        }
+                    .toggleable(checked, enabled = !saving, role = Role.Checkbox) { add ->
+                        draftKeys = (if (add) selected + room.followKey else selected - room.followKey).toList()
                     }
                     .padding(vertical = 8.dp, horizontal = 4.dp)
                     .heightIn(min = 44.dp),
@@ -294,7 +284,7 @@ private fun androidx.compose.foundation.layout.ColumnScope.GroupEditor(
             ) {
                 Checkbox(checked, onCheckedChange = null)
                 Column(Modifier.weight(1f)) {
-                    Text(room.streamerName.ifBlank { room.title }, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(room.favoriteName(), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text("${room.platform.shortName} · ${room.roomId}",
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }

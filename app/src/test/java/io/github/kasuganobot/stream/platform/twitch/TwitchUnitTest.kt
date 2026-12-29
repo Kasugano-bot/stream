@@ -7,6 +7,7 @@ import io.github.kasuganobot.stream.core.model.LiveRoom
 import io.github.kasuganobot.stream.core.model.LiveStatus
 import io.github.kasuganobot.stream.core.model.Platform
 import io.github.kasuganobot.stream.core.model.StreamFormat
+import io.github.kasuganobot.stream.core.platform.LivePlatformRegistry
 import io.github.kasuganobot.stream.ui.screens.PagedRoomFeedReducer
 import io.github.kasuganobot.stream.ui.screens.PagedRoomFeedState
 import kotlinx.coroutines.CompletableDeferred
@@ -60,6 +61,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 
 class TwitchUnitTest {
@@ -1670,6 +1672,141 @@ class TwitchUnitTest {
             extractor.clearMemoryCaches()
             assertEquals(0L, extractor.lastTransportFailureAtMs)
         }
+
+    @Test
+    fun explicitRoomEntryCanRetryDuringDiscoveryCooldownWhileFollowChecksStayLocal() = runBlocking {
+        val calls = AtomicInteger()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            if (calls.incrementAndGet() <= 2) throw SocketTimeoutException("unavailable")
+            jsonResponse(chain.request(), """{"data":{"user":{"id":"99","login":"sample","displayName":"Sample","stream":null}}}""")
+        }.build()
+        val extractor = TwitchExtractor(client, monotonicClockMs = { 1_000L })
+        val registry = LivePlatformRegistry(listOf(extractor))
+        val saved = listOf("sample", "other").map { login ->
+            LiveRoom(Platform.TWITCH, login, title = login, streamerName = login, status = LiveStatus.OFFLINE)
+        }
+        assertTrue(extractor.searchRooms("sample").isFailure)
+        assertEquals(saved, registry.refreshRoomsStatus(saved))
+        assertEquals(1, calls.get())
+        val opening = registry.get(Platform.TWITCH)
+        assertTrue(opening.getRoomDetailForPlayback("sample").exceptionOrNull() is SocketTimeoutException)
+        assertEquals(2, calls.get())
+        assertEquals(TwitchExtractor.TRANSPORT_CIRCUIT_BREAKER_MESSAGE,
+            opening.getRoomDetail("sample").exceptionOrNull()?.message)
+        assertEquals(2, calls.get())
+        assertEquals("sample", opening.getRoomDetailForPlayback("sample").getOrThrow().roomId)
+        assertEquals(3, calls.get())
+        assertEquals(0L, extractor.lastTransportFailureAtMs)
+    }
+
+    @Test
+    fun oldSuccessCannotClearANewNetworkFailureBetweenCheckingAndPublishing() = runBlocking {
+        val period = AtomicReference(Any())
+        val checkNext = AtomicBoolean(false)
+        val checked = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val calls = AtomicInteger()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            if (calls.incrementAndGet() > 1) throw SocketTimeoutException("new route failed")
+            checkNext.set(true)
+            jsonResponse(chain.request(), """{"data":{"searchFor":{"channels":{"edges":[]}}}}""")
+        }.build()
+        val extractor = TwitchExtractor(client, networkPeriod = {
+            val current = period.get()
+            if (checkNext.compareAndSet(true, false)) {
+                checked.complete(Unit)
+                check(release.await(4, TimeUnit.SECONDS))
+            }
+            current
+        }, monotonicClockMs = { 1_000L })
+        val previous = async { extractor.searchRooms("previous") }
+        try {
+            withTimeout(2_000L) { checked.await() }
+            period.set(Any())
+            assertTrue(extractor.searchRooms("current").isFailure)
+        } finally {
+            release.countDown()
+        }
+        assertTrue(previous.await().isSuccess)
+        assertEquals(1_000L, extractor.lastTransportFailureAtMs)
+        assertTrue(extractor.searchRooms("current").isFailure)
+        assertEquals(2, calls.get())
+    }
+
+    @Test
+    fun repeatedTransportFailuresBackOffAndAChangedNetworkCanRetryImmediately() = runBlocking {
+        val now = AtomicLong(1_000)
+        val period = AtomicReference(Any())
+        val calls = AtomicInteger()
+        val retryEntered = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val call = calls.incrementAndGet()
+            if (call == 2) {
+                retryEntered.complete(Unit)
+                if (!release.await(4, TimeUnit.SECONDS)) throw IOException("probe did not resume")
+            }
+            if (call <= 4) throw SocketTimeoutException("timed out")
+            jsonResponse(chain.request(), """{"data":{"searchFor":{"channels":{"edges":[]}}}}""")
+        }.build()
+        val extractor = TwitchExtractor(client, networkPeriod = period::get, monotonicClockMs = now::get)
+        assertTrue(extractor.searchRooms("a").isFailure)
+        now.set(16_000)
+        val probe = async { extractor.searchRooms("b") }
+        try {
+            withTimeout(2_000L) { retryEntered.await() }
+            val other = async(start = CoroutineStart.UNDISPATCHED) {
+                runCatching { extractor.executeGql("{}") }
+            }
+            release.countDown()
+            assertTrue(probe.await().isFailure)
+            assertEquals(TwitchExtractor.TRANSPORT_CIRCUIT_BREAKER_MESSAGE,
+                other.await().exceptionOrNull()?.message)
+        } finally {
+            release.countDown()
+        }
+        assertEquals(2, calls.get())
+        for ((due, count) in listOf(46_000L to 3, 106_000L to 4)) {
+            now.set(due - 1)
+            assertTrue(extractor.searchRooms("x").isFailure)
+            assertEquals(count - 1, calls.get())
+            now.set(due)
+            assertTrue(extractor.searchRooms("x").isFailure)
+            assertEquals(count, calls.get())
+        }
+        period.set(Any())
+        assertTrue(extractor.searchRooms("new network").getOrThrow().isEmpty())
+        assertEquals(5, calls.get())
+        assertEquals(0L, extractor.lastTransportFailureAtMs)
+    }
+
+    @Test
+    fun aLateTimeoutFromThePreviousNetworkDoesNotBlockFreshQueries() = runBlocking {
+        val period = AtomicReference(Any())
+        val calls = AtomicInteger()
+        val entered = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            if (calls.incrementAndGet() == 1) {
+                entered.complete(Unit)
+                if (!release.await(4, TimeUnit.SECONDS)) throw IOException("old network did not finish")
+                throw SocketTimeoutException("old route timed out")
+            }
+            jsonResponse(chain.request(), """{"data":{"searchFor":{"channels":{"edges":[]}}}}""")
+        }.build()
+        val extractor = TwitchExtractor(client, networkPeriod = period::get)
+        val previous = async { extractor.searchRooms("previous") }
+        try {
+            withTimeout(2_000L) { entered.await() }
+            period.set(Any())
+        } finally {
+            release.countDown()
+        }
+        assertTrue(previous.await().isFailure)
+        assertEquals(0L, extractor.lastTransportFailureAtMs)
+        assertTrue(extractor.searchRooms("current").getOrThrow().isEmpty())
+        assertEquals(2, calls.get())
+    }
 
     @Test
     fun gqlCoroutineCancellation_abortsUnderlyingOkHttpCallImmediatelyWithoutFallbackRetries() = runBlocking {

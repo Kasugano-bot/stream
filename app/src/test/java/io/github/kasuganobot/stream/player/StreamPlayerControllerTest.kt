@@ -17,6 +17,7 @@ import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSpec
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.LoadEventInfo
@@ -42,15 +43,21 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import okhttp3.Call
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -525,6 +532,73 @@ class StreamPlayerControllerTest {
     }
 
     @Test
+    fun tvExpiredAvcStillGetsOneGuardedRefreshWithoutReopeningHevc() = runTest {
+        val expired = mixedCodecs(1, listOf("unmarked" to null, "a" to "avc")).copy(expiresAtEpochSec = 1L)
+        assertEquals("main", StreamPlayerController.buildOrderedCandidates(expired).single().line.id)
+        var renewals = 0
+        withAvcFallback(mixedCodecs(0), { renewals++; expired }) { controller, player, prepared ->
+            player.emitPlaybackState(Player.STATE_ENDED)
+            runCurrent()
+            assertEquals(listOf("main0", "a0", "a1"), prepared)
+            assertNull(controller.playerError.value)
+            val factory = controller.buildFlvDataSourceFactory(
+                expired, expired.candidateUrls.last(),
+                controller.currentPlaybackGeneration, controller.currentMediaSourceGeneration
+            )
+            repeat(2) {
+                // The dummy client rejects any real request. No expired address may reach it.
+                assertTrue(runCatching { openControllerSource(factory) }.exceptionOrNull() is IOException)
+            }
+            assertEquals(2, renewals) // One EOF renewal and one expiry lookup across both opens.
+        }
+    }
+
+    @Test
+    fun tvExpiredAvcUsesLiveUnmarkedVideoBeforeRefreshingStaleAddresses() = runTest {
+        val next = mixedCodecs(1, listOf("a" to "avc", "u" to null))
+        val expired = next.candidateUrls.first().let { it.copy(url = it.url + "&expires=1") }
+        val renewed = next.copy(candidateUrls = listOf(expired, next.candidateUrls.last()))
+        withAvcFallback(mixedCodecs(0), { renewed }) { _, player, prepared ->
+            player.emitPlaybackState(Player.STATE_ENDED)
+            runCurrent()
+            assertEquals(listOf("main0", "a0", "u1"), prepared)
+        }
+    }
+
+    @Test
+    fun tvLongFlvBurstPromotesTheFreshBackupAndRetainsOnlyCompatibleFailoverLines() = runTest {
+        val lines = listOf("a" to "avc", "other" to "hevc", "b" to "avc")
+        var renewals = 0
+        withAvcFallback(mixedCodecs(0, lines), { mixedCodecs(++renewals, lines) }) { controller, player, prepared ->
+            fun rebuffer() {
+                player.emitIsPlaying(false)
+                player.emitPlaybackState(Player.STATE_BUFFERING)
+                runCurrent()
+                controller.recordSimulatedNetworkBytesForTest(64 * 1024L)
+            }
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            advanceTimeBy(60_000)
+            controller.onVideoFrameRendered()
+            repeat(2) {
+                rebuffer()
+                advanceTimeBy(1_500)
+                player.emitPlaybackState(Player.STATE_READY)
+                player.emitIsPlaying(true)
+                controller.onVideoFrameRendered()
+                advanceTimeBy(1_000)
+            }
+            rebuffer()
+            advanceTimeBy(1_201)
+            assertEquals(listOf("main0", "a0", "b1"), prepared)
+            assertEquals(1, controller.stallRecoveryCount.value)
+            player.failNetwork()
+            assertEquals(listOf("main0", "a0", "b1", "a1"), prepared)
+            assertEquals(1, renewals)
+        }
+    }
+
+    @Test
     fun tvAvcProactiveHlsRenewalHandlesRenamedLinesAndChangedListIndices() = runTest {
         val initial = mixedCodecs(0, format = StreamFormat.HLS)
             .copy(expiresAtEpochSec = System.currentTimeMillis() / 1000L + 30)
@@ -538,17 +612,21 @@ class StreamPlayerControllerTest {
     }
 
     @Test
-    fun tvProactiveHlsRefreshDoesNotInterruptAvcForAnIncompatibleReplacement() = runTest {
+    fun tvProactiveHlsRefreshDoesNotInterruptAvcForAnIncompatibleOrExpiredReplacement() = runTest {
         val initial = mixedCodecs(0, format = StreamFormat.HLS)
             .copy(expiresAtEpochSec = System.currentTimeMillis() / 1000L + 30)
-        var calls = 0
-        withAvcFallback(initial, { mixedCodecs(++calls, emptyList(), StreamFormat.HLS) }) { controller, player, prepared ->
-            player.emitPlaybackState(Player.STATE_READY)
-            advanceTimeBy(20_000)
-            assertEquals(1, calls)
-            assertEquals(listOf("main0", "a0"), prepared)
-            assertTrue(player.playWhenReady)
-            assertNull(controller.playerError.value)
+        val incompatible = mixedCodecs(1, emptyList(), StreamFormat.HLS)
+        val expired = mixedCodecs(1).copy(expiresAtEpochSec = 1L)
+        for (replacement in listOf(incompatible, expired)) {
+            var calls = 0
+            withAvcFallback(initial, { calls++; replacement }) { controller, player, prepared ->
+                player.emitPlaybackState(Player.STATE_READY)
+                advanceTimeBy(20_000)
+                assertEquals(1, calls)
+                assertEquals(listOf("main0", "a0"), prepared)
+                assertTrue(player.playWhenReady)
+                assertNull(controller.playerError.value)
+            }
         }
     }
 
@@ -3475,6 +3553,86 @@ class StreamPlayerControllerTest {
     }
 
     @Test
+    fun quickAppSwitchKeepsVideoButScreenOffShortensTheSameDeadline() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+        val controller = StreamPlayerController(
+            ContextWrapper(null), dummyCallFactory, dispatcher, dispatcher,
+            exoPlayerFactory = { player.proxy }, mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+        try {
+            controller.playStream(sampleStream())
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            controller.onSelectedTracksChanged(true, true, true)
+            controller.onVideoFrameRendered()
+            controller.setHostForegroundState(false)
+            advanceTimeBy(6_530)
+            controller.onHostForegrounded()
+            assertNull(player.parameters)
+            assertTrue(controller.isFirstFrameRendered.value)
+            assertEquals(1, player.prepareCount)
+
+            controller.setHostForegroundState(false)
+            advanceTimeBy(4_000)
+            controller.onScreenInteractiveChanged(false)
+            advanceTimeBy(999)
+            assertFalse(controller.videoDisabled)
+            controller.onScreenInteractiveChanged(false)
+            advanceTimeBy(1)
+            runCurrent()
+            assertTrue(controller.videoDisabled)
+            assertTrue(player.playWhenReady)
+            controller.onScreenInteractiveChanged(true)
+            assertTrue(controller.videoDisabled) // Screen is on but playback is still hidden.
+            controller.onHostForegrounded()
+            assertFalse(controller.videoDisabled)
+            assertEquals(1, player.setMediaSourceCount)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
+    fun wakeBeforeLockDeadlineAndRepeatedTrackEventsDoNotRestartBrightGrace() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+        val controller = StreamPlayerController(
+            ContextWrapper(null), dummyCallFactory, dispatcher, dispatcher,
+            exoPlayerFactory = { player.proxy }, mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+        try {
+            controller.playStream(sampleStream())
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            controller.onSelectedTracksChanged(true, true, true)
+            controller.onScreenInteractiveChanged(false)
+            controller.setHostForegroundState(false)
+            advanceTimeBy(4_500)
+            controller.onScreenInteractiveChanged(true)
+            advanceTimeBy(3_000)
+            controller.onSelectedTracksChanged(true, true, true)
+            advanceTimeBy(4_499)
+            assertFalse(controller.videoDisabled)
+            advanceTimeBy(1)
+            runCurrent()
+            assertTrue(controller.videoDisabled)
+            controller.onHostForegrounded()
+            controller.onScreenInteractiveChanged(false)
+            controller.setHostForegroundState(false)
+            advanceTimeBy(4_999)
+            assertFalse(controller.videoDisabled)
+            advanceTimeBy(1)
+            runCurrent()
+            assertTrue(controller.videoDisabled)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
     fun restoredVideoGetsOneGraceWindowForItsFirstFrameWhileAudioKeepsPlaying() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         for (outcome in listOf("no-frame", "late-frame", "pause", "hidden", "no-video")) {
@@ -4109,7 +4267,7 @@ class StreamPlayerControllerTest {
         checkRecurringRebuffer(4_500, firstStallMs = 1_528, secondStallMs = 1_189, sameLine = true)
         checkRecurringRebuffer(4_500, firstStallMs = 1_528, secondStallMs = 1_189, fallback = StreamFormat.HLS)
         checkRecurringRebuffer(4_500, firstStallMs = 1_528, secondStallMs = 1_189, recording = true)
-        checkRecurringRebuffer(4_500, firstStallMs = 1_528, secondStallMs = 1_189, expiresAt = 1)
+        checkRecurringRebuffer(4_500, firstStallMs = 1_528, secondStallMs = 1_189, expiresAt = 1, expectBackup = false)
         checkRecurringRebuffer(4_500, firstStallMs = 1_528, secondStallMs = 1_189, otherCodec = true)
         // The list becomes stale between arming the early check and its deadline.
         checkRecurringRebuffer(4_500, firstStallMs = 1_528, playMs = 8_250, secondStallMs = 1_189)
@@ -4143,7 +4301,7 @@ class StreamPlayerControllerTest {
 
     @Test
     fun expiredBackupAndFailedReloadOfAnOldListNeverQualifyForEarlyFlvRotation() {
-        checkRecurringRebuffer(4_500, firstStallMs = 1_528, secondStallMs = 1_189, backupSuffix = "?expires=1")
+        checkRecurringRebuffer(4_500, firstStallMs = 1_528, secondStallMs = 1_189, backupSuffix = "?expires=1", expectBackup = false)
         checkRecurringRebuffer(4_500, firstStallMs = 1_528, secondStallMs = 1_189, staleReload = true)
     }
 
@@ -4154,7 +4312,7 @@ class StreamPlayerControllerTest {
         recording: Boolean = false, splicing: Boolean = false,
         secondStallMs: Long? = null, expiresAt: Long? = null,
         otherCodec: Boolean = false, callbackDelayMs: Long = 0L, finalTransfer: Boolean = true,
-        backupSuffix: String = "", staleReload: Boolean = false,
+        backupSuffix: String = "", staleReload: Boolean = false, expectBackup: Boolean = alternate,
         duringFinalStall: ((StreamPlayerController) -> Unit)? = null
     ) = runTest {
         var extraElapsedMs = 0L
@@ -4260,7 +4418,7 @@ class StreamPlayerControllerTest {
             assertEquals(priorRefreshes + 1, controller.stallRecoveryCount.value)
             assertEquals(initialPrepares + 1, player.prepareCount)
             if (expectedDeadline == 1_200L) assertEquals(0, renewals)
-            assertEquals(if (alternate) second else initial.currentLine, controller.activePlaybackLine.value)
+            assertEquals(if (expectBackup) second else initial.currentLine, controller.activePlaybackLine.value)
             ready()
             if (alternate && fallback == StreamFormat.HLS) {
                 val room = LiveRoom(stream.platform, stream.roomId, title = "Test", streamerName = "Test")
@@ -5553,6 +5711,103 @@ class StreamPlayerControllerTest {
     }
 
     @Test
+    fun `background service never stops between an early isPlaying callback and network recovery`() =
+        checkServiceDuringEof(fromBuffering = false)
+
+    @Test
+    fun `background service never stops when buffering goes directly to a recoverable EOF`() =
+        checkServiceDuringEof(fromBuffering = true)
+
+    private fun checkServiceDuringEof(fromBuffering: Boolean) = runTest {
+        val main = StandardTestDispatcher(testScheduler)
+        val immediate = UnconfinedTestDispatcher(testScheduler)
+        val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+        val controller = StreamPlayerController(
+            context = ContextWrapper(null), callFactory = dummyCallFactory,
+            mainDispatcher = main, ioDispatcher = main,
+            exoPlayerFactory = { player.proxy },
+            mediaSourceBuilder = { _, _ -> fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+        val service = LivePlaybackServiceController(
+            ContextWrapper(null), controller, initialBackgroundPlay = true,
+            initialRoomActive = true, scope = backgroundScope
+        )
+        val stops = mutableListOf<String>()
+        var reads = 0
+        val updates = PlaybackServiceUpdates(this, main) {
+            reads++
+            service.stopCause()?.let(stops::add)
+        }
+        val observers = mutableListOf<kotlinx.coroutines.Job>()
+        try {
+            val stream = sampleStream(url = "https://example.com/restore.flv", format = StreamFormat.FLV)
+            val firstAttempt = CompletableDeferred<StreamRenewResult>()
+            var attempts = 0
+            var result: StreamRenewResult = StreamRenewResult.TransientError("offline", isNetworkError = true)
+            controller.playStream(stream, onRenewStreamResult = {
+                if (++attempts == 1) firstAttempt.await() else result
+            })
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            controller.setHostForegroundState(false)
+            if (fromBuffering) {
+                player.emitPlaybackState(Player.STATE_BUFFERING)
+                player.emitIsPlaying(false)
+            }
+            runCurrent()
+            listOf(controller.isPlaying, controller.isBuffering, controller.isAwaitingNetworkRestore,
+                controller.wantsActivePlayback, controller.playerError, controller.exoPlayer).forEach { flow ->
+                observers += backgroundScope.launch(immediate) { flow.collect { updates.request() } }
+            }
+            runCurrent()
+            assertEquals("One read for simultaneous observer starts", 1, reads)
+            // Media3 exposes the new playbackState before delivering individual callbacks.
+            player.playbackState = Player.STATE_ENDED
+            if (!fromBuffering) {
+                player.emitIsPlaying(false)
+                assertEquals("A synchronous decision here would kill playback", "ended", service.stopCause())
+            }
+            player.emitPlaybackState(Player.STATE_ENDED)
+            runCurrent()
+            assertEquals(1, attempts)
+            assertTrue(stops.toString(), stops.isEmpty())
+            firstAttempt.complete(result)
+            runCurrent()
+            advanceTimeBy(1_501)
+            runCurrent()
+            assertEquals(2, attempts)
+            assertTrue(controller.isAwaitingNetworkRestore.value)
+            assertTrue(stops.toString(), stops.isEmpty())
+
+            result = StreamRenewResult.Success(stream)
+            controller.onNetworkRestored()
+            runCurrent()
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            runCurrent()
+            assertTrue(player.playWhenReady)
+            assertFalse(controller.isAwaitingNetworkRestore.value)
+            assertTrue(stops.toString(), stops.isEmpty())
+
+            result = StreamRenewResult.Unavailable(LiveStatus.OFFLINE)
+            player.emitPlaybackState(Player.STATE_ENDED)
+            runCurrent()
+            assertEquals("Only a confirmed end should stop the service", listOf("playbackFailed"), stops)
+            val beforeCancel = reads
+            updates.request()
+            updates.cancel()
+            runCurrent()
+            assertEquals("Destroy cancels pending notification work", beforeCancel, reads)
+        } finally {
+            observers.forEach { it.cancel() }
+            updates.cancel()
+            service.release()
+            controller.release()
+        }
+    }
+
+    @Test
     fun `Round6 Finding8A transient network EOF preserves background network-restore eligibility and auto-resumes on onNetworkRestored`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val createdPlayers = ArrayList<FakeExoPlayerHandle>()
@@ -6297,6 +6552,207 @@ class StreamPlayerControllerTest {
             assertEquals(1, renewInvocations)
         } finally {
             controller.release()
+        }
+    }
+
+    @Test
+    fun longRunningFlvRefreshesAfterRepeatedShortStallsAndUsesOnlyNewCompatibleAddresses() {
+        checkLongFlvBurst(BurstResult.NEW)
+        checkLongFlvBurst(BurstResult.REUSED)
+        checkLongFlvBurst(BurstResult.REORDERED)
+        checkLongFlvBurst(BurstResult.EXPIRED)
+        checkLongFlvBurst(BurstResult.OTHER_CODEC)
+        checkLongFlvBurst(BurstResult.HLS)
+    }
+
+    @Test
+    fun longRunningFlvLeavesRecoveredBackgroundSplicingAndRecordingSourcesAlone() {
+        checkLongFlvBurst(BurstResult.RECOVERED)
+        checkLongFlvBurst(BurstResult.BACKGROUND)
+        checkLongFlvBurst(BurstResult.SPLICING)
+        checkLongFlvBurst(BurstResult.RECORDING)
+    }
+
+    private enum class BurstResult {
+        NEW, REUSED, REORDERED, EXPIRED, OTHER_CODEC, HLS, RECOVERED, BACKGROUND, SPLICING, RECORDING
+    }
+
+    private fun checkLongFlvBurst(outcome: BurstResult) = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val player = FakeExoPlayerHandle(DecodeMode.HARDWARE_DEFAULT)
+        val prepared = mutableListOf<StreamCandidateUrl>()
+        val calls = mutableListOf<Request>()
+        val controller = StreamPlayerController(
+            ContextWrapper(null), if (outcome == BurstResult.REORDERED) rejectFirstRequest(calls) else dummyCallFactory,
+            dispatcher, dispatcher,
+            exoPlayerFactory = { player.proxy },
+            mediaSourceBuilder = { _, candidate -> prepared += candidate; fakeMediaSource() },
+            clockMs = { testScheduler.currentTime }
+        )
+        val initial = sampleStream(url = "https://one.example/live.flv?old")
+        val backup = StreamCandidateUrl(StreamLine("two", "Two"), "https://two.example/live.flv?old", StreamFormat.FLV)
+        val stream = initial.copy(lines = initial.lines + backup.line, candidateUrls = listOf(backup))
+        val fresh = backup.copy(
+            line = if (outcome == BurstResult.OTHER_CODEC) backup.line.copy(videoCodec = "hevc") else backup.line,
+            url = when (outcome) {
+                BurstResult.REUSED -> backup.url
+                BurstResult.EXPIRED -> "https://two.example/live.flv?expires=1"
+                else -> "https://two.example/live.flv?fresh"
+            },
+            headers = mapOf("X-Line" to "new"),
+            format = if (outcome == BurstResult.HLS) StreamFormat.HLS else StreamFormat.FLV
+        )
+        val pending = CompletableDeferred<PlayableStream>()
+        var lookups = 0
+        fun ready() {
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            controller.onVideoFrameRendered()
+            runCurrent()
+        }
+        fun rebuffer() {
+            player.emitIsPlaying(false)
+            player.emitPlaybackState(Player.STATE_BUFFERING)
+            runCurrent()
+            controller.recordSimulatedNetworkBytesForTest(64 * 1024L)
+        }
+        try {
+            controller.playStream(stream, onRenewStream = { lookups++; pending.await() })
+            player.emitPlaybackState(Player.STATE_READY)
+            player.emitIsPlaying(true)
+            advanceTimeBy(60_000)
+            controller.onVideoFrameRendered()
+            repeat(2) {
+                rebuffer()
+                advanceTimeBy(1_500)
+                ready()
+                advanceTimeBy(1_000)
+            }
+            rebuffer()
+            advanceTimeBy(1_199)
+            runCurrent()
+            assertEquals(outcome.name, 0, lookups)
+            advanceTimeBy(1)
+            runCurrent()
+            assertEquals(outcome.name, 1, lookups)
+            assertEquals(1, prepared.size)
+            when (outcome) {
+                BurstResult.RECORDING -> controller.onRecordingChanged(true)
+                BurstResult.BACKGROUND -> controller.setHostForegroundState(false)
+                BurstResult.SPLICING -> controller.flvInPlaceRecoveryActive.set(true)
+                BurstResult.RECOVERED -> ready()
+                else -> Unit
+            }
+            val renewedUrl = "https://one.example/live.flv?fresh"
+            val resolved = if (outcome == BurstResult.REORDERED) {
+                stream.copy(
+                    currentLine = backup.line, url = backup.url,
+                    candidateUrls = listOf(StreamCandidateUrl(initial.currentLine, renewedUrl, StreamFormat.FLV))
+                )
+            } else stream.copy(url = renewedUrl, candidateUrls = listOf(fresh))
+            pending.complete(resolved)
+            runCurrent()
+            if (outcome == BurstResult.NEW) {
+                assertEquals(2, prepared.size)
+                assertEquals(fresh.url, prepared.last().url)
+                assertEquals("new", prepared.last().headers["X-Line"])
+                assertEquals(1, controller.stallRecoveryCount.value)
+            } else {
+                assertEquals(outcome.name, 1, prepared.size)
+                assertEquals(outcome.name, 0, controller.stallRecoveryCount.value)
+                if (outcome == BurstResult.RECOVERED) {
+                    rebuffer()
+                    advanceTimeBy(1_500)
+                    assertEquals(1, lookups)
+                    assertEquals(1, prepared.size)
+                }
+                if (outcome in listOf(BurstResult.REUSED, BurstResult.REORDERED, BurstResult.EXPIRED)) {
+                    advanceTimeBy(3_299)
+                    runCurrent()
+                    assertEquals(1, prepared.size)
+                    advanceTimeBy(1)
+                    runCurrent()
+                    assertEquals(2, prepared.size)
+                    assertEquals(1, lookups)
+                    assertEquals(renewedUrl, prepared.last().url)
+                    if (outcome == BurstResult.REORDERED) {
+                        openControllerSource(controller.buildFlvDataSourceFactory(
+                            resolved, prepared.last(), controller.currentPlaybackGeneration, controller.currentMediaSourceGeneration
+                        ))
+                        assertEquals(listOf(renewedUrl, backup.url), calls.map { it.url.toString() })
+                    }
+                }
+            }
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
+    fun controllerFactoryKeepsLineHeadersPrivateAndRecordsTheActivatedBackupDeadline() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val expiry = System.currentTimeMillis() / 1_000L + 600L
+        val base = sampleStream(url = "https://a.example/live.flv?expires=$expiry", expiresAtEpochSec = expiry)
+        val a = StreamCandidateUrl(base.currentLine, base.url, StreamFormat.FLV, headers = mapOf("X-A" to "a"))
+        val b = StreamCandidateUrl(
+            StreamLine("two", "Two"), "https://b.example/live.flv?expires=${expiry + 300L}",
+            StreamFormat.FLV, headers = mapOf("X-B" to "b")
+        )
+        val stream = base.copy(
+            lines = base.lines + b.line, candidateUrls = listOf(a, b), headers = mapOf("X-Common" to "common")
+        )
+        val calls = mutableListOf<Request>()
+        val client = rejectFirstRequest(calls)
+        lateinit var factory: SeamlessFlvRenewalDataSource.Factory
+        lateinit var controller: StreamPlayerController
+        controller = StreamPlayerController(
+            ContextWrapper(null), client, dispatcher, dispatcher,
+            exoPlayerFactory = { FakeExoPlayerHandle(it).proxy },
+            mediaSourceBuilder = { original, candidate ->
+                factory = controller.buildFlvDataSourceFactory(
+                    original, candidate, controller.currentPlaybackGeneration, controller.currentMediaSourceGeneration
+                )
+                fakeMediaSource()
+            },
+            clockMs = { testScheduler.currentTime }
+        )
+        try {
+            controller.playStream(stream)
+            openControllerSource(factory)
+            runCurrent()
+            assertEquals(listOf(a.url, b.url), calls.map { it.url.toString() })
+            assertEquals("a", calls.first().header("X-A"))
+            assertNull(calls.last().header("X-A"))
+            assertEquals("b", calls.last().header("X-B"))
+            assertTrue(calls.all { it.header("X-Common") == "common" && it.header("X-Spec") == "shared" })
+            val room = LiveRoom(stream.platform, stream.roomId, title = "Test", streamerName = "Test")
+            val recording = controller.recordingSource(room, stream)
+            assertEquals(b.url, recording.url)
+            assertEquals(expiry + 300L, recording.expiresAtEpochSec)
+        } finally {
+            controller.release()
+        }
+    }
+
+    private fun rejectFirstRequest(calls: MutableList<Request>) =
+        OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            calls += request
+            Response.Builder().protocol(Protocol.HTTP_1_1).request(request)
+                .code(if (calls.size == 1) 503 else 200)
+                .message("test").body(ByteArray(0).toResponseBody()).build()
+        }.build()
+
+    private fun openControllerSource(factory: SeamlessFlvRenewalDataSource.Factory) {
+        val unsafe = Unsafe::class.java.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null) as Unsafe
+        val spec = unsafe.allocateInstance(DataSpec::class.java) as DataSpec
+        val field = DataSpec::class.java.getDeclaredField("httpRequestHeaders")
+        unsafe.putObject(spec, unsafe.objectFieldOffset(field), mapOf("X-Spec" to "shared"))
+        val source = factory.createDataSource()
+        try {
+            source.open(spec)
+        } finally {
+            source.close()
         }
     }
 }

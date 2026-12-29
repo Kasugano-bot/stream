@@ -59,6 +59,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -175,7 +177,7 @@ fun QualitySelectorSheet(
                         tint = MaterialTheme.colorScheme.primary
                     )
                     Text(
-                        text = "切换清晰度 / 码率",
+                        text = "画质",
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
@@ -220,7 +222,7 @@ fun QualitySelectorSheet(
 
             if (qualities.isEmpty()) {
                 Text(
-                    text = "当前直播流暂未返回多档清晰度列表",
+                    text = "暂无其他画质",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(vertical = 12.dp)
@@ -356,7 +358,7 @@ private fun BoundQualityAuthExpiredPromptCard(
                 modifier = Modifier.size(20.dp)
             )
             Text(
-                text = "${platform.displayName}登录凭证已过期，重新登录即可解锁原画 / 4K 高码率",
+                text = "${platform.displayName}登录已过期，重新登录后可选更高画质",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onErrorContainer,
                 fontWeight = FontWeight.Medium,
@@ -378,7 +380,7 @@ private fun BoundQualityAuthExpiredPromptCard(
                 )
                 Spacer(Modifier.width(4.dp))
                 Text(
-                    text = "立即登录",
+                    text = "重新登录",
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.Bold
                 )
@@ -433,7 +435,7 @@ fun LineSelectorSheet(
                         tint = MaterialTheme.colorScheme.primary
                     )
                     Text(
-                        text = "切换 CDN 线路",
+                        text = "播放线路",
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
@@ -467,7 +469,7 @@ fun LineSelectorSheet(
 
             if (lines.isEmpty()) {
                 Text(
-                    text = "当前仅有默认主干线路可用",
+                    text = "仅有默认线路",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(vertical = 12.dp)
@@ -544,18 +546,17 @@ fun LineSelectorSheet(
                                             MaterialTheme.colorScheme.onSurface
                                         }
                                     )
-                                    Text(
-                                        text = buildString {
-                                            append("节点标识: ")
-                                            append(line.cdnTag)
-                                            if (matchedFormat != null) {
-                                                append(" · ")
-                                                append(matchedFormat.name)
-                                            }
-                                        },
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
+                                    val detail = listOfNotNull(
+                                        line.cdnTag.takeIf { it.isNotBlank() && !line.name.equals(it, ignoreCase = true) },
+                                        matchedFormat?.name?.takeUnless { line.name.contains(it, ignoreCase = true) }
+                                    ).distinctBy { it.lowercase(Locale.ROOT) }.joinToString(" · ")
+                                    if (detail.isNotEmpty()) {
+                                        Text(
+                                            text = detail,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
                                 }
                                 if (isSelected) {
                                     Icon(
@@ -615,19 +616,14 @@ fun DanmakuConfigSheet(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                    Text(
-                        text = "120Hz 弹幕显示设置",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = "所有调节实时生效，无碰撞轨道排布",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+                Text(
+                    text = "弹幕设置",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
+                )
                 Switch(
+                    modifier = Modifier.semantics { contentDescription = "显示弹幕" },
                     checked = config.enabled,
                     onCheckedChange = { enabled ->
                         onUpdateConfig { it.copy(enabled = enabled) }
@@ -690,7 +686,7 @@ fun DanmakuConfigSheet(
 
             // 2. 不透明度 (Opacity): 10%–100% Slider
             DanmakuSliderRow(
-                title = "弹幕不透明度",
+                title = "不透明度",
                 formatValue = { "${(it * 100).roundToInt()}%" },
                 value = config.opacity.coerceIn(0.10f, 1.00f),
                 valueRange = 0.10f..1.00f,
@@ -701,7 +697,7 @@ fun DanmakuConfigSheet(
 
             // 3. 字号 (Font Size): 12sp–30sp
             DanmakuSliderRow(
-                title = "弹幕字号",
+                title = "字号",
                 formatValue = { "${it.roundToInt()} sp" },
                 value = config.fontSizeSp.coerceIn(12f, 30f),
                 valueRange = 12f..30f,
@@ -723,7 +719,7 @@ fun DanmakuConfigSheet(
 
             // 5. 描边粗细 (Stroke Width): 0.0dp–3.2dp
             DanmakuSliderRow(
-                title = "描边粗细",
+                title = "描边",
                 formatValue = { String.format(Locale.US, "%.1f dp", it) },
                 value = config.strokeWidthDp.coerceIn(0.0f, 3.2f),
                 valueRange = 0.0f..3.2f,
@@ -734,7 +730,7 @@ fun DanmakuConfigSheet(
 
             // 6. 同屏弹幕上限 (Max On Screen)
             DanmakuSliderRow(
-                title = "同屏数量上限",
+                title = "同屏上限",
                 formatValue = { "${it.roundToInt()} 条" },
                 value = config.maxOnScreen.toFloat().coerceIn(20f, 180f),
                 valueRange = 20f..180f,
@@ -746,7 +742,7 @@ fun DanmakuConfigSheet(
             // 7. 弹幕位置开关: 滚动 / 顶部 / 底部
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
-                    text = "弹幕类型开关",
+                    text = "显示类型",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -754,7 +750,7 @@ fun DanmakuConfigSheet(
                     FilterChip(
                         selected = config.showScroll,
                         onClick = { onUpdateConfig { it.copy(showScroll = !it.showScroll) } },
-                        label = { Text("滚动弹幕") }
+                        label = { Text("滚动") }
                     )
                     FilterChip(
                         selected = config.showTop,
@@ -776,7 +772,7 @@ fun DanmakuConfigSheet(
             ) {
                 Icon(Icons.Filled.RestartAlt, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("恢复默认弹幕设置")
+                Text("恢复默认设置")
             }
         }
     }
@@ -817,6 +813,12 @@ private fun DanmakuSliderRow(
         )
     }
 }
+
+internal val DecodeMode.menuLabel: String
+    get() = when (this) {
+        DecodeMode.HARDWARE_DEFAULT -> "硬解优先"
+        DecodeMode.SOFTWARE_ONLY -> "软解优先"
+    }
 
 /**
  * More Player Settings Bottom Sheet:
@@ -866,17 +868,17 @@ fun PlayerMoreSheet(
                 TextButton(enabled = liveState.canShowPlaybackDetails, onClick = onShowDetails) {
                     Icon(Icons.Filled.Analytics, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("详细信息")
+                    Text("播放详情")
                 }
             }
 
             Column {
                 if (liveState.canToggleListening) {
                     val listenHint = when {
-                        liveState.stream?.currentQuality?.isAudioOnly == true -> "正在使用独立音频流，关闭可恢复视频画质"
-                        liveState.videoTrackDisabled -> "已停用视频解码，仍接收原直播流"
-                        liveState.dedicatedAudio != null -> "优先使用独立音频流，减少流量消耗"
-                        else -> "停用视频解码，仍接收原直播流，不影响正在进行的录像"
+                        liveState.stream?.currentQuality?.isAudioOnly == true -> "已切换到音频流，关闭后恢复画面"
+                        liveState.videoTrackDisabled -> "已关闭画面，仍接收视频流"
+                        liveState.dedicatedAudio != null -> "优先使用音频流，节省流量"
+                        else -> "仍接收视频流，不影响当前录像"
                     }
                     SettingsSwitchRow(
                         title = "只听声音",
@@ -887,7 +889,7 @@ fun PlayerMoreSheet(
                 }
                 SettingsSwitchRow(
                     title = "后台播放",
-                    subtitle = "离开应用或锁屏后继续播放，适用于所有直播间",
+                    subtitle = "离开应用或锁屏后继续听，适用于所有直播间",
                     checked = backgroundPlay,
                     onCheckedChange = onSetBackgroundPlay
                 )
@@ -942,7 +944,7 @@ fun PlayerMoreSheet(
                             modifier = Modifier.size(18.dp)
                         )
                         Text(
-                            text = "视频解码引擎",
+                            text = "解码方式",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -956,24 +958,20 @@ fun PlayerMoreSheet(
                         DecodeMode.entries.forEach { mode ->
                             ExpressiveMorphChip(
                                 selected = liveState.decodeMode == mode,
-                                label = mode.displayName,
+                                label = mode.menuLabel,
                                 onClick = { onSelectDecodeMode(mode) }
                             )
                         }
                     }
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        val (vw, vh) = liveState.videoSize
-                        val resText = if (vw > 0 && vh > 0) "${vw}×${vh}" else "自适应"
-                        val decText = liveState.activeVideoDecoderName.ifBlank { liveState.decoderBadgeLabel }
+                    // Keep diagnostic details here only when the playback overlay is unavailable.
+                    if (!liveState.canShowPlaybackDetails) {
+                        val (width, height) = liveState.videoSize
+                        val decoder = liveState.activeVideoDecoderName.ifBlank { liveState.decoderBadgeLabel }
+                        val resolution = if (width > 0 && height > 0) "${width}×${height}" else null
                         Text(
-                            text = "当前解码器: $decText  ·  分辨率: $resText  ·  封装: ${liveState.stream?.format?.name ?: "AUTO"}",
+                            text = listOfNotNull(decoder, resolution, liveState.stream?.format?.name).joinToString(" · "),
                             style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
@@ -1000,7 +998,7 @@ fun PlayerMoreSheet(
                             modifier = Modifier.size(18.dp)
                         )
                         Text(
-                            text = "定时关闭播放",
+                            text = "定时关闭",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold
                         )

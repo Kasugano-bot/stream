@@ -69,7 +69,7 @@ class PureStreamApp : Application(), SingletonImageLoader.Factory {
         )
         return ImageLoader.Builder(context)
             .components {
-                add(OkHttpNetworkFetcherFactory(callFactory = { NetworkClientFactory.apiClient }))
+                add(OkHttpNetworkFetcherFactory(callFactory = { NetworkClientFactory.imageClient }))
             }
             .memoryCache {
                 MemoryCache.Builder()

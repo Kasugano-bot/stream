@@ -387,6 +387,12 @@ object AppLog {
         LogSanitizer.sanitize(environmentBannerLines.take(3).joinToString("\n")) + "\n" + text
     }
 
+    /** Public sharing is summary-only by default. An empty digest never falls back to raw logs. */
+    internal suspend fun onlineShareText(includeRecentLog: Boolean = false): String {
+        if (!includeRecentLog) return playbackDigest()
+        return withContext(Dispatchers.IO) { exportLogText(includeHeader = true) }
+    }
+
     /** Suggested default SAF export filename. */
     fun suggestedExportFileName(nowMs: Long = System.currentTimeMillis()): String {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(nowMs))

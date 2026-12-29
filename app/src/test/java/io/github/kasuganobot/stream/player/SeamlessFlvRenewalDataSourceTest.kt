@@ -13,6 +13,8 @@ import io.github.kasuganobot.stream.core.model.StreamCandidateUrl
 import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.model.StreamQuality
+import io.github.kasuganobot.stream.core.network.FlvRequestTrace
+import io.github.kasuganobot.stream.core.network.IllegalTlsHostnameException
 import io.github.kasuganobot.stream.core.network.NetworkClientFactory
 import io.github.kasuganobot.stream.core.platform.FlvTapBootstrap
 import io.github.kasuganobot.stream.recorder.LiveStreamRecorder
@@ -224,6 +226,212 @@ class SeamlessFlvRenewalDataSourceTest {
         assertTrue(headers.all { it.contentEquals(flvHeader()) })
         assertEquals(2, taps.size)
         assertTrue(taps.all { it.flvHeaderBytes == null })
+    }
+
+    @Test
+    fun reopeningPrefersActivatedRequestWithItsOwnHeadersAndKeepsAllCompatibleFallbacks() {
+        val a = "https://tx.example/live.flv"
+        val b = "https://al.example/live.flv"
+        val base = buildStream(Platform.HUYA, a, b, headers = mapOf("X-Shared" to "common"))
+        val primary = base.candidateUrls.first().copy(headers = mapOf("X-Line" to "tx", "X-Private" to "tx"))
+        val backup = base.candidateUrls.last().copy(headers = mapOf("X-Line" to "al"))
+        val stream = base.copy(candidateUrls = listOf(
+            primary,
+            backup.copy(url = "https://wrong.example/other.flv", line = backup.line.copy(videoCodec = "hevc")),
+            backup.copy(url = "https://wrong.example/manifest", format = StreamFormat.HLS),
+            backup
+        ))
+        val attempts = mutableListOf<Request>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            attempts += request
+            if (attempts.size == 1) throw IllegalTlsHostnameException("invalid_edge.example")
+            // The resolved edge and the original request are not interchangeable.
+            Response.Builder().protocol(Protocol.HTTP_1_1)
+                .request(request.newBuilder().url("https://redirect.example/temporary.flv").build())
+                .code(if (attempts.size == 4) 503 else 200).message("test")
+                .body(flvHeader().toResponseBody()).build()
+        }.build()
+        val activated = mutableListOf<String>()
+        val factory = SeamlessFlvRenewalDataSource.Factory(
+            callFactory = client, initialStream = stream,
+            onUpstreamActivated = { requested, _, _, _ -> activated += requested }
+        )
+        val source = factory.createDataSource()
+        for ((index, dataSource) in listOf(source, source, factory.createDataSource()).withIndex()) {
+            try {
+                dataSource.open(testDataSpec(mapOf("X-Open" to index.toString())))
+            } finally {
+                dataSource.close()
+            }
+        }
+        assertEquals(listOf(a, b, b, b, a), attempts.map { it.url.toString() })
+        assertEquals(listOf("tx", "al", "al", "al", "tx"), attempts.map { it.header("X-Line") })
+        assertEquals(listOf("0", "0", "1", "2", "2"), attempts.map { it.header("X-Open") })
+        assertTrue(attempts.all { it.header("X-Shared") == "common" })
+        assertTrue(attempts.filter { it.url.toString() == b }.all { it.header("X-Private") == null })
+        assertEquals(listOf(b, b, a), activated)
+        val traces = attempts.map { checkNotNull(it.tag(FlvRequestTrace::class.java)) }
+        assertEquals(listOf(1, 2, 1, 1, 2), traces.map { it.attempt })
+        assertEquals(3, traces.map { it.openId }.distinct().size)
+        assertEquals(traces[0].openId, traces[1].openId)
+        assertEquals(traces[3].openId, traces[4].openId)
+    }
+
+    @Test
+    fun onlyRepeatedInvalidTlsRedirectsDemoteAHostAndManualSelectionAlwaysGetsAnAttempt() {
+        var now = 1L
+        val health = FlvRouteHealth { now }
+        val a = "https://tx.example/live.flv"
+        val b = "https://al.example/live.flv"
+        val stream = buildStream(Platform.HUYA, a, b)
+        val requests = mutableListOf<String>()
+        var rejectA = true
+        var failB = false
+        var timeout = true
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            requests += request.url.host
+            if (request.url.host == "tx.example" && rejectA) {
+                if (timeout) throw SocketTimeoutException("test")
+                throw IllegalTlsHostnameException("invalid_edge.example")
+            }
+            Response.Builder().protocol(Protocol.HTTP_1_1).request(request)
+                .code(if (request.url.host == "al.example" && failB) 503 else 200)
+                .message("test").body(flvHeader().toResponseBody()).build()
+        }.build()
+        fun attempt(vararg hosts: String, manual: Boolean = false, source: PlayableStream = stream) {
+            requests.clear()
+            val dataSource = SeamlessFlvRenewalDataSource(
+                client, source, routes = FlvSourceRoutes(health, manual)
+            )
+            try {
+                dataSource.open(testDataSpec())
+            } finally {
+                dataSource.close()
+            }
+            assertEquals(hosts.toList(), requests)
+        }
+        repeat(2) { attempt("tx.example", "al.example") }
+        timeout = false
+        repeat(2) { attempt("tx.example", "al.example") }
+        attempt("al.example")
+        attempt("tx.example", "al.example", source = stream.copy(platform = Platform.DOUYIN))
+        attempt("tx.example", "al.example", manual = true)
+        now += 120_000L
+        repeat(2) { attempt("tx.example", "al.example") }
+        attempt("al.example")
+        val previous = health.network
+        health.networkChanged()
+        repeat(2) { health.rejected(previous, Platform.HUYA, "tx.example") }
+        repeat(2) { attempt("tx.example", "al.example") }
+        failB = true
+        rejectA = false
+        attempt("al.example", "tx.example")
+        attempt("tx.example")
+        repeat(2) { health.rejected(health.network, Platform.HUYA, "tx.example") }
+        attempt("tx.example", source = buildStream(Platform.HUYA, a))
+    }
+
+    @Test
+    fun explicitBackupDeadlinesHandleSecondsMillisecondsAndHexButIgnoreIssuanceTimes() {
+        val url = "https://backup.example/live.flv?"
+        val prior = 1_800_000_500L
+        for (platform in listOf(Platform.DOUYIN, Platform.KUAISHOU)) {
+            val stream = buildStream(platform, url, expiresAtEpochSec = prior)
+            for (field in listOf("expire", "expires")) {
+                assertEquals(1_800_000_000L, flvDeadline(stream, url + field + "=1800000000"))
+                assertEquals(1_800_000_000L, flvDeadline(stream, url + field + "=1800000000000"))
+                assertEquals(1_800_000_000L, flvDeadline(stream, url + field + "=" + 1_800_000_000L.toString(16)))
+            }
+            assertEquals(prior, flvDeadline(stream, url + "wsTime=1800000000"))
+        }
+    }
+
+    @Test
+    fun independentBackupExpiryAndSingleRefreshProtectFirstOpenEvenAcrossLoaderRetries() {
+        val expired = "https://primary.example/live.flv?expires=1799999999"
+        val valid = "https://backup.example/live.flv?expires=1800000100"
+        val stream = buildStream(Platform.BILIBILI, expired, valid, expiresAtEpochSec = 1_799_999_999L)
+        val stale = buildStream(Platform.BILIBILI, expired, expiresAtEpochSec = 1_799_999_999L)
+        val attempts = mutableListOf<String>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            attempts += request.url.toString()
+            Response.Builder().protocol(Protocol.HTTP_1_1).request(request)
+                .code(200).message("test").body(flvHeader().toResponseBody()).build()
+        }.build()
+        var renewals = 0
+        fun source(initial: PlayableStream, replacement: PlayableStream) = SeamlessFlvRenewalDataSource.Factory(
+            callFactory = client, initialStream = initial, clockMs = { 1_800_000_000_000L },
+            onRenewStream = { renewals++; replacement }
+        )
+        fun open(factory: SeamlessFlvRenewalDataSource.Factory) {
+            val dataSource = factory.createDataSource()
+            try {
+                dataSource.open(testDataSpec())
+            } finally {
+                dataSource.close()
+            }
+        }
+        open(source(stream, stale))
+        assertEquals(0, renewals)
+        assertEquals(listOf(valid), attempts)
+        val renewed = source(stale, stream)
+        repeat(2) { open(renewed) }
+        assertEquals(1, renewals)
+        assertEquals(listOf(valid, valid, valid), attempts)
+        val stillExpired = source(stale, stale)
+        repeat(2) {
+            try {
+                open(stillExpired)
+                fail("No expired request may reach the CDN")
+            } catch (_: java.io.IOException) {
+                // A Media3 retry cannot spend the same source's renewal again.
+            }
+        }
+        assertEquals(2, renewals)
+        assertEquals(3, attempts.size)
+    }
+
+    @Test
+    fun networkChangeClearsReopenPreferenceAndExpiredAddressesAreReplacedBeforeConnecting() {
+        var now = 1_800_000_000_000L
+        val health = FlvRouteHealth { now }
+        val a = "https://tx.example/main.flv"
+        val b = "https://al.example/backup.flv?expires=1800000030"
+        val c = "https://hs.example/fresh.flv"
+        val stream = buildStream(Platform.BILIBILI, a, b, expiresAtEpochSec = 1_800_000_100L)
+        val attempts = mutableListOf<String>()
+        var renewals = 0
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            attempts += request.url.toString()
+            Response.Builder().protocol(Protocol.HTTP_1_1).request(request)
+                .code(if (request.url.toString() == a && attempts.size <= 3) 503 else 200)
+                .message("test").body(flvHeader().toResponseBody()).build()
+        }.build()
+        val source = SeamlessFlvRenewalDataSource(
+            client, stream, clockMs = { now }, routes = FlvSourceRoutes(health),
+            onRenewStream = { renewals++; buildStream(Platform.BILIBILI, c) }
+        )
+        fun open() {
+            try {
+                source.open(testDataSpec())
+            } finally {
+                source.close()
+            }
+        }
+        open()
+        health.networkChanged()
+        open()
+        now += 31_000
+        open()
+        now += 70_000
+        open()
+        open()
+        assertEquals(listOf(a, b, a, b, a, c, c), attempts)
+        assertEquals(1, renewals)
     }
 
     @Test

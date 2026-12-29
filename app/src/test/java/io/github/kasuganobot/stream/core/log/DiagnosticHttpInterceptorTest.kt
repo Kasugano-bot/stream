@@ -1,5 +1,6 @@
 package io.github.kasuganobot.stream.core.log
 
+import io.github.kasuganobot.stream.core.network.FlvRequestTrace
 import io.github.kasuganobot.stream.core.network.IllegalTlsHostnameException
 import java.io.IOException
 import java.io.InterruptedIOException
@@ -339,6 +340,48 @@ class DiagnosticHttpInterceptorTest {
             assertEquals(DiagnosticHttpInterceptor.MAX_HLS_SAMPLE_BUCKETS, interceptor.trackedHlsBucketCountForTest())
         } finally {
             logger.close()
+        }
+    }
+
+    @Test
+    fun flvTraceCorrelatesFallbackWithoutHeadersOrSignedSecrets() {
+        RollingFileLogger(tempFolder.newFolder(), asyncDiskWrites = false).use { logger ->
+            val client = OkHttpClient.Builder()
+                .addInterceptor(DiagnosticHttpInterceptor(logger = logger))
+                .addInterceptor { chain ->
+                    val request = chain.request()
+                    assertTrue(request.headers.names().isEmpty())
+                    val attempt = request.tag(FlvRequestTrace::class.java)!!.attempt
+                    when (attempt) {
+                        1 -> throw IllegalTlsHostnameException("invalid_host.example")
+                        2 -> throw SocketTimeoutException("read timed out")
+                        3 -> throw IOException("Canceled")
+                        else -> Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                            .code(if (attempt == 4) 503 else 200).message("response")
+                            .body("".toResponseBody()).build()
+                    }
+                }.build()
+            for (attempt in 1..5) {
+                val request = Request.Builder().url("https://example.org/live.flv?sk=PrivateSession")
+                    .tag(FlvRequestTrace::class.java, FlvRequestTrace(71, attempt)).build()
+                try {
+                    client.newCall(request).execute().close()
+                } catch (e: IOException) {
+                    assertTrue(attempt <= 3)
+                }
+            }
+            val entries = logger.entries.value
+            assertEquals(5, entries.size)
+            entries.forEachIndexed { index, entry ->
+                assertTrue(entry.message.contains("openId=71 attempt=${index + 1}"))
+                assertFalse(entry.message.contains("PrivateSession"))
+            }
+            assertTrue(entries[0].message.contains("errorType=invalid_tls_hostname"))
+            assertTrue(entries[0].message.contains("IllegalTlsHostnameException"))
+            assertTrue(entries[1].message.contains("errorType=timeout"))
+            assertEquals(LogLevel.DEBUG, entries[2].level)
+            assertTrue(entries[3].message.contains("<-- 503"))
+            assertTrue(entries[4].message.contains("<-- 200 [STREAM]"))
         }
     }
 

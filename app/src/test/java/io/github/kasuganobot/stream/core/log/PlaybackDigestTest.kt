@@ -26,6 +26,83 @@ class PlaybackDigestTest {
         "2026-12-16 11:18:09.112 I/Watch$tag [main]: $content\n"
 
     @Test
+    fun tvVersionsKeepSessionAndWaitEventsTogetherWithoutCopyingEventText() {
+        val tv = "run=$id platform=twitch v=1.5.0-tv.1 "
+        val next = tv.replace("tv.1 ", "tv.12 ")
+        val digest = PlaybackDigest()
+        digest.collect(
+            record("Session", tv + "why=open pid=77") +
+                record("Event", tv + "event=player state=PLAYING atMs=50") +
+                record("Event", tv + "event=player state=BUFFERING atMs=100") +
+                record("Event", next + "event=player state=PLAYING atMs=2300") +
+                record("Event", tv + "event=player state=PLAYING atMs=2700 detail=PrivateRoom") +
+                record("Session", tv + "why=end pid=77 wallMs=6000 playMs=3000") +
+                record("Session", next.replace(id.toString(), (id + 1).toString()) + "why=open pid=78")
+        )
+        val text = digest.render()
+        assertTrue(text, tv + "why=end pid=77" in text)
+        assertTrue(text, "WatchVersion v=1.5.0-tv.1 runs=1 playedRuns=1" in text)
+        assertTrue(text, "WatchVersion v=1.5.0-tv.12 runs=1" in text)
+        assertTrue(text, "WatchRecentWait platform=twitch v=1.5.0-tv.1 run=$id startAtMs=100 waitMs=2600 result=resumed" in text)
+        assertFalse("PrivateRoom" in text)
+    }
+
+    @Test
+    fun tvExitLookupAcceptsOnlyBoundedOfficialReleaseVersions() {
+        fun session(version: String) = LogEntry(
+            0, 0, "", LogLevel.INFO, "WatchSession", "main", "run=$id platform=twitch v=$version why=open pid=77"
+        )
+        val pending = PlaybackDigest.unfinished(listOf(session("1.5.0-tv.12")))
+        assertEquals("run=$id platform=twitch v=1.5.0-tv.12 ", pending?.prefix)
+        for (version in listOf(
+            "1.5.0-tv", "1.5.0-tv.", "1.5.0-tv.0", "1.5.0-tv.01", "1.5.0-TV.1", "1.5.0-tv.１",
+            "1.5-tv.1", "1.5.0.2-tv.1", "1..0-tv.1", "1.5.0-tv.1.2", "1.5.0-tv.1+private",
+            "1.5.0-tv.1/PrivateRoom", "1.5.0-beta.1", "1.5.0-tv.1234567890", "1234567890.5.0-tv.1"
+        )) {
+            val entry = session(version)
+            assertNull(version, PlaybackDigest.unfinished(listOf(entry)))
+            val digest = PlaybackDigest()
+            digest.collect(record("Session", entry.message))
+            assertEquals(version, "", digest.render())
+        }
+    }
+
+    @Test
+    fun recentWaitIncludesOnlyObservedRecoveriesAndNeverCopiesFreeFormEvents() {
+        val digest = PlaybackDigest()
+        fun event(at: Long, phase: String) = record(
+            "Event", intro + "event=player state=$phase atMs=$at detail=PrivateRoom"
+        )
+        digest.collect(
+            record("Session", intro + "why=open pid=44") +
+                event(0, "BUFFERING") + event(3_000, "PLAYING") +
+                event(4_000, "BUFFERING") + event(5_999, "PLAYING")
+        )
+        assertFalse("WatchRecentWait " in digest.render())
+        digest.collect(
+            event(6_000, "BUFFERING") + event(7_000, "RECOVERING") +
+                event(8_000, "PREPARING") + event(8_160, "PLAYING") +
+                event(9_000, "BUFFERING") + event(10_000, "PLAYING")
+        )
+        val text = digest.render()
+        assertTrue(text, "WatchRecentWait platform=twitch v=1.3.1 run=$id startAtMs=6000 waitMs=2160 result=resumed" in text)
+        assertFalse("PrivateRoom" in text)
+        digest.collect(event(12_000, "BUFFERING") + event(14_000, "PAUSED") + event(15_000, "PLAYING"))
+        assertTrue("startAtMs=12000 waitMs=2000 result=paused" in digest.render())
+        digest.collect(
+            event(20_000, "BUFFERING") +
+                record("Event", intro + "gapMs=150000").replace(" I/WatchEvent", " W/WatchEvent") +
+                event(170_000, "PLAYING")
+        )
+        assertTrue("startAtMs=12000 waitMs=2000 result=paused" in digest.render())
+        digest.collect(
+            event(172_000, "BUFFERING") +
+                record("Session", intro + "why=end pid=44 wallMs=174123") + event(176_000, "PLAYING")
+        )
+        assertTrue("startAtMs=172000 waitMs=2123 result=ended" in digest.render())
+    }
+
+    @Test
     fun integratesTheRealPowerNetworkAndSessionFormatsAndKeepsLastOffSample() {
         val session = SessionHealth(0)
         val active = WatchState(phase = Phase.PLAYING, audio = true, video = true, mode = WatchMode.HW)
@@ -246,6 +323,96 @@ class PlaybackDigestTest {
         assertFalse(text.contains("deviceMw=3000"))
         assertFalse(text.contains("untrusted"))
         assertFalse(text.contains("secret"))
+    }
+
+    @Test
+    fun countsVersionsOncePerRunAndUsesTheNewerCheckpointWithoutMixingItIntoAnExplicitEnd() {
+        val digest = PlaybackDigest()
+        val first = "run=$id platform=huya v=1.4.9 "
+        val second = "run=${id + 1} platform=huya v=1.4.10 "
+        val third = "run=${id + 2} platform=douyin v=1.4.10 "
+        digest.collect(
+            record("Session", first + "why=open pid=77") +
+                record("Session", first + "why=started pid=77 wallMs=1123 playMs=39 rebuffer=0 rebufferMs=0") +
+                record("Sample", first + "why=minute atMs=60000 playMs=58916 rebuffer=0 rebufferMs=0") +
+                record("Sample", first + "why=minute atMs=120011 playMs=118927 rebuffer=0 rebufferMs=0") +
+                record("Exit", first + "previousSession=unfinished osExit=other reasonCode=13 exitHint=unclassified") +
+                record("Exit", first + "previousSession=unfinished osExit=other reasonCode=13 exitHint=unclassified") +
+                record("Session", second + "why=end pid=78 wallMs=7200 playMs=5000 rebuffer=1 rebufferMs=1000") +
+                record("Sample", second + "why=minute atMs=120011 playMs=999999 rebuffer=3 rebufferMs=3000") +
+                record("Session", third + "why=open pid=79")
+        )
+        val text = digest.render()
+        assertTrue(text, "WatchTotals runs=3 playedRuns=2 unfinished=1 playMs=123927 rebuffer=1 rebufferMs=1000" in text)
+        assertTrue(text, "WatchVersion v=1.4.9 runs=1 playedRuns=1 unfinished=1 playMs=118927" in text)
+        assertTrue(text, "WatchVersion v=1.4.10 runs=2 playedRuns=1 unfinished=0 playMs=5000" in text)
+        assertTrue(text, "WatchProgress atMs=120011 playMs=118927" in text)
+        assertTrue(text, "osExit=other reasonCode=13 exitHint=unclassified" in text)
+    }
+
+    @Test
+    fun prioritizesLongestRecoveryAndVideoRestoreAcrossShortVisitsAndKeepsTheAudioWhitelist() {
+        val digest = PlaybackDigest()
+        fun visit(index: Int) = "run=${id + index} platform=huya v=1.4.11 "
+        digest.collect(
+            record("Session", visit(0) + "why=end pid=77 playMs=99000") +
+                record("Session", visit(1) + "why=end pid=78 playMs=17000 maxRecoveryWaitMs=5300 " +
+                    "refresh=2 resumedAfterRefresh=1 keptSource=1") +
+                record("Session", visit(2) + "why=end pid=79 playMs=18000 videoRestores=2 restoreFrames=2 " +
+                    "restorePlaying=2 restoreFrameMs=745 restoreReadyMs=926 maxRestoreFrameMs=2243 restoreBufferMs=3668") +
+                record("Session", visit(3) + "why=started pid=80 playMs=2000 audioSinkErrors=0 underruns=0") +
+                record("Audio", visit(3) + "atMs=7500 issue=sink audioSinkErrors=1 underruns=0 " +
+                    "sinkAtMs=7500 sinkKind=write sinkCode=-6 sinkRecoverable=1 sinkAfter=pending sinkAfterMs=-") +
+                record("Audio", visit(3) + "atMs=8500 issue=sink sinkKind=secret audioSinkErrors=9") +
+                record("Sample", visit(3) + "why=minute atMs=61000 playMs=43000 sinkKind=write sinkAfter=advanced " +
+                    "sinkAfterMs=1920 underrunBytes=9600 underrunBufferMs=100 underrunFeedMs=200 underrunAfter=flat") +
+                record("Sample", visit(3) + "why=minute atMs=62000 sinkAfter=secret")
+        )
+        repeat(15) { digest.collect(record("Session", visit(4 + it) + "why=end pid=90 playMs=3500")) }
+        val text = digest.render()
+        assertTrue(text, "maxRecoveryWaitMs=5300" in text)
+        assertTrue(text, "restoreFrameMs=745 restoreReadyMs=926 maxRestoreFrameMs=2243" in text)
+        assertTrue(text, "WatchAudio atMs=7500 issue=sink audioSinkErrors=1" in text)
+        assertTrue(text, "sinkAfter=advanced sinkAfterMs=1920" in text)
+        assertFalse("secret" in text)
+        assertTrue(text.length <= 28_000)
+        assertTrue(text.lineSequence().count { it.startsWith("WatchSession ") } <= 10)
+    }
+
+    @Test
+    fun exitRetainsIndependentVisibilityServiceAndExplicitActionEvidenceAcrossSubsequentEvents() {
+        fun entry(tag: String, message: String) = LogEntry(0, 0, "", LogLevel.INFO, tag, "main", intro + message)
+        val lines = listOf(
+            entry("WatchSession", "why=started pid=22 wallMs=1500 host=active serviceEvent=serviceStarted"),
+            entry("WatchEvent", "event=sessionPause mediaAction=sessionPause mediaAtMs=1700 atMs=1700"),
+            entry("WatchEvent", "event=activityStop activityEvent=activityStop leaveHintAtMs=1800 atMs=1950"),
+            entry("WatchEvent", "event=BACKGROUND atMs=2000 fgs=1"),
+            entry("WatchSample", "why=BACKGROUND atMs=2030 fgs=1"),
+            entry("WatchEvent", "event=serviceRejected stopCause=promotionRejected stopAtMs=2050 atMs=2050 fgs=0"),
+            entry("WatchEvent", "event=trimMemory atMs=2100"),
+            entry("WatchEvent", "event=private mediaAction=private activityEvent=private stopCause=private")
+        )
+        val pending = requireNotNull(PlaybackDigest.unfinished(lines))
+        assertEquals(2_000L, pending.backgroundAtMs)
+        assertEquals(2_100L, pending.observedMs)
+        assertEquals(0L, pending.lastFgs)
+        assertEquals("trimMemory", pending.lastEvent)
+        assertTrue("host=BACKGROUND serviceEvent=serviceRejected" in pending.evidence)
+        assertTrue("activityEvent=activityStop leaveHintAtMs=1800" in pending.evidence)
+        assertTrue("mediaAction=sessionPause mediaAtMs=1700" in pending.evidence)
+        assertTrue("stopCause=promotionRejected stopAtMs=2050" in pending.evidence)
+        assertFalse("private" in pending.evidence)
+        val returned = requireNotNull(PlaybackDigest.unfinished(lines + entry("WatchEvent", "event=APP atMs=2200")))
+        assertNull(returned.backgroundAtMs)
+        val digest = PlaybackDigest()
+        digest.collect(record("Session", intro + "why=background pid=22 wallMs=2000"))
+        digest.collect(record("Exit", intro + "previousSession=unfinished osExit=other reasonCode=13 " +
+            "lastEvent=trimMemory afterObservedMs=25 afterBackgroundMs=125 ${pending.evidence}"))
+        digest.collect(record("Exit", intro + "previousSession=unfinished osExit=other stopCause=private"))
+        val rendered = digest.render()
+        assertTrue(rendered, "afterObservedMs=25 afterBackgroundMs=125" in rendered)
+        assertTrue(rendered, pending.evidence in rendered)
+        assertFalse("private" in rendered)
     }
 
     @Test

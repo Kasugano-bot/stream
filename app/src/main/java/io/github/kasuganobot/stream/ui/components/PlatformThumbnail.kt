@@ -1,5 +1,6 @@
 package io.github.kasuganobot.stream.ui.components
 
+import android.view.View
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -10,6 +11,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import coil3.compose.AsyncImage
 import coil3.network.NetworkHeaders
 import coil3.network.httpHeaders
@@ -32,6 +34,10 @@ internal fun PlatformThumbnail(
     fallback: @Composable () -> Unit
 ) {
     val context = LocalContext.current
+    // Firmware can disable window acceleration even though MediaCodec still renders
+    // to a SurfaceView. A software Canvas cannot draw Bitmap.Config.HARDWARE covers.
+    val host = LocalView.current
+    val hardware = host.isHardwareAccelerated && host.layerType != View.LAYER_TYPE_SOFTWARE
     val targetWidthPx = widthPx.coerceAtLeast(64)
     val targetHeightPx = heightPx.coerceAtLeast(64)
     val normalized = remember(url, targetWidthPx) {
@@ -41,7 +47,7 @@ internal fun PlatformThumbnail(
 
     Box(modifier = modifier) {
         if (normalized.isNotBlank() && !loadFailed) {
-            val request = remember(normalized, platform, targetWidthPx, targetHeightPx) {
+            val request = remember(context, normalized, platform, targetWidthPx, targetHeightPx, hardware) {
                 val headers = NetworkHeaders.Builder()
                     .set("User-Agent", NetworkClientFactory.DESKTOP_CHROME_UA)
                     .set("Referer", UiFormatters.platformReferer(platform))
@@ -51,7 +57,7 @@ internal fun PlatformThumbnail(
                     .httpHeaders(headers)
                     .size(targetWidthPx, targetHeightPx)
                     .precision(Precision.INEXACT)
-                    .allowHardware(true)
+                    .allowHardware(hardware)
                     .build()
             }
             AsyncImage(

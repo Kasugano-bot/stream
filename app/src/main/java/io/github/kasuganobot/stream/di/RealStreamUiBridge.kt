@@ -48,6 +48,7 @@ import io.github.kasuganobot.stream.core.model.PlayableStream
 import io.github.kasuganobot.stream.core.model.RecordedVideoItem
 import io.github.kasuganobot.stream.core.model.RecordingState
 import io.github.kasuganobot.stream.core.model.ReleaseUpdateInfo
+import io.github.kasuganobot.stream.core.model.StreamFormat
 import io.github.kasuganobot.stream.core.model.StreamLine
 import io.github.kasuganobot.stream.core.model.StreamQuality
 import io.github.kasuganobot.stream.core.model.VideoAspectMode
@@ -83,6 +84,7 @@ import io.github.kasuganobot.stream.player.diagnostics.MixedPower
 import io.github.kasuganobot.stream.player.diagnostics.PlaybackMonitor
 import io.github.kasuganobot.stream.player.diagnostics.Visibility
 import io.github.kasuganobot.stream.player.diagnostics.advertisedFrameRate
+import io.github.kasuganobot.stream.player.flvDeadline
 import io.github.kasuganobot.stream.recorder.LiveStreamRecorder
 import io.github.kasuganobot.stream.recorder.RecordingStopReason
 import io.github.kasuganobot.stream.ui.DisplayRefreshPolicy
@@ -145,6 +147,33 @@ internal fun lineExpiryEpochSec(
         else -> return previous
     }
     return resolved ?: LiveTextUtils.parseCdnExpiryEpochSec(url, nowSec)
+}
+
+/** Null means the explicit choice needs a fresh resolution, never a silent switch to another CDN. */
+internal fun PlayableStream.cachedLineForPlayback(
+    line: StreamLine, nowSec: Long = System.currentTimeMillis() / 1000L
+): PlayableStream? {
+    if (platform == Platform.DOUYU || platform == Platform.HUYA) return null
+    val candidate = candidateUrls.firstOrNull { it.line.id == line.id } ?: return null
+    if (candidate.url.isBlank()) return null
+    val expiry = when {
+        platform == Platform.BILIBILI -> flvDeadline(this, candidate.url).takeUnless { it == Long.MAX_VALUE }
+        else -> lineExpiryEpochSec(platform, candidate.url, expiresAtEpochSec, nowSec)
+    }
+    // Keep enough time for a connection. The FLV source rechecks just before opening.
+    if (expiry != null && expiry <= nowSec + 5L) return null
+    if (candidate.format == StreamFormat.FLV && flvDeadline(this, candidate.url) <= nowSec + 5L) return null
+    return copy(
+        currentLine = candidate.line,
+        url = candidate.url,
+        format = candidate.format,
+        // The FLV source applies per-line headers at open. Promoting them into shared headers
+        // here would send the selected CDN's headers to every other candidate on failover.
+        headers = if (candidate.format == StreamFormat.FLV) headers else headers + candidate.headers,
+        candidateUrls = listOf(candidate) + candidateUrls.filterNot { it.url.trim() == candidate.url.trim() },
+        expiresAtEpochSec = expiry,
+        hasExternalDemuxedAudio = candidate.hasExternalDemuxedAudio
+    )
 }
 
 internal fun playbackRefreshPolicy(
@@ -220,7 +249,7 @@ class RealStreamUiBridge(
     val douyuExtractor = DouyuExtractor(prefsRepo, NetworkClientFactory.apiClient)
     val douyinExtractor = DouyinExtractor(prefsRepo, NetworkClientFactory.apiClient)
     val kuaishouExtractor = KuaishouExtractor(prefsRepo, NetworkClientFactory.apiClient)
-    val twitchExtractor = TwitchExtractor(NetworkClientFactory.apiClient)
+    val twitchExtractor = TwitchExtractor(NetworkClientFactory.apiClient, networkPeriod = ::networkPeriod)
     val kickExtractor = KickExtractor(NetworkClientFactory.apiClient)
 
     val registry = LivePlatformRegistry(
@@ -247,6 +276,8 @@ class RealStreamUiBridge(
     private val recordingIndex = RecordingIndexWriter(libraryRepo::addRecording) { error ->
         notifyLibrarySaveError("录像已保存，未能更新录像列表", error)
     }
+    private fun networkPeriod(): Any? = playerController.validatedNetwork.value
+
     val playerController = StreamPlayerController(appContext, NetworkClientFactory.streamCallFactory)
     val streamRecorder = LiveStreamRecorder(
         context = appContext,
@@ -311,6 +342,12 @@ class RealStreamUiBridge(
     private val isDanmakuPausedFlow: Flow<Boolean> =
         _liveRoomState.map { !it.isPlaying }.distinctUntilChanged()
 
+    private val roomSessionTokenSeq = AtomicLong(0L)
+    @Volatile
+    internal var activeRoomSessionToken: Long = 0L
+        private set
+    private val playbackIntent = RoomPlaybackIntent()
+
     // The TV app pauses on Home and has no foreground service or notification controls.
     private val playbackServiceController = if (BuildConfig.IS_TV) null else LivePlaybackServiceController(
         context = appContext,
@@ -320,6 +357,8 @@ class RealStreamUiBridge(
         initialBackgroundPlay = prefsRepo.preferencesFlow.value.backgroundPlay,
         initialRoomActive = false,
         onCloseRoom = { dismissLiveRoomFromSystem("media_notification_close") },
+        roomSession = { activeRoomSessionToken },
+        reconcileBackgroundPlayback = ::reconcileBackgroundPlayback,
         scope = appScope
     )
 
@@ -364,11 +403,6 @@ class RealStreamUiBridge(
     @Volatile
     var onLaunchIntent: ((android.content.Intent) -> Unit)? = null
 
-    private val roomSessionTokenSeq = AtomicLong(0L)
-    @Volatile
-    internal var activeRoomSessionToken: Long = 0L
-        private set
-
     private val _isAppInForeground = MutableStateFlow(true)
     private val feedVisible = combine(_isAppInForeground, _liveRoomState) { foreground, state ->
         foreground && state.room == null && !state.isInPictureInPicture
@@ -377,7 +411,6 @@ class RealStreamUiBridge(
     private var danmakuSuspendedForPiP = false
     @Volatile
     private var danmakuSuspendedForBackground = false
-    private val playbackIntent = RoomPlaybackIntent()
 
     private val fallbackNanoOrigin = System.nanoTime()
 
@@ -992,6 +1025,30 @@ class RealStreamUiBridge(
         if (!keep) closeLiveRoom()
     }
 
+    /** Also run after a delayed foreground-service rejection, when Home has already returned. */
+    private fun reconcileBackgroundPlayback() {
+        if (playerController.isHostInForeground.value) return
+        // Foreground network failure or a rejected FGS start can leave the preference
+        // enabled without a service. Defer recovery until the activity is visible again.
+        if (!playbackIntent.mayPlayInBackground(
+                preferences.value.backgroundPlay, ownsBackgroundPlayback()
+            )
+        ) {
+            playbackIntent.pauseForBackground(
+                wantsPlayback = playerController.wantsActivePlayback.value,
+                awaitingNetwork = playerController.isAwaitingNetworkRestore.value
+            )
+            playerController.pause()
+        }
+        if (!playerController.wantsActivePlayback.value &&
+            !playerController.isAudioFocusInterrupted.value &&
+            !streamRecorder.isRecording &&
+            !ownsBackgroundPlayback()
+        ) {
+            playerController.suspendPausedPlayer("app_backgrounded_paused")
+        }
+    }
+
     override fun onAppBackgrounded(inPiP: Boolean) {
         playerController.setHostForegroundState(inForegroundOrPiP = inPiP)
         if (!inPiP) {
@@ -1001,25 +1058,7 @@ class RealStreamUiBridge(
             _isDanmakuActivelyAnimating.value = false
             (appContext as? PureStreamApp)?.trimImageMemoryCache(0L)
             feedCacheCoordinator.clearAll(cancelInFlight = true)
-            // Foreground network failure or a rejected FGS start can leave the preference
-            // enabled without a service. Defer recovery until the activity is visible again.
-            if (!playbackIntent.mayPlayInBackground(
-                    preferences.value.backgroundPlay, ownsBackgroundPlayback()
-                )
-            ) {
-                playbackIntent.pauseForBackground(
-                    wantsPlayback = playerController.wantsActivePlayback.value,
-                    awaitingNetwork = playerController.isAwaitingNetworkRestore.value
-                )
-                playerController.pause()
-            }
-            if (!playerController.wantsActivePlayback.value &&
-                !playerController.isAudioFocusInterrupted.value &&
-                !streamRecorder.isRecording &&
-                !ownsBackgroundPlayback()
-            ) {
-                playerController.suspendPausedPlayer("app_backgrounded_paused")
-            }
+            reconcileBackgroundPlayback()
             if (_liveRoomState.value.room != null && (activeDanmakuClient != null || danmakuSessionJob != null)) {
                 danmakuSuspendedForBackground = true
                 AppLog.i("Danmaku", "App backgrounded (non-PiP): suspending danmaku session")
@@ -1046,15 +1085,17 @@ class RealStreamUiBridge(
     override suspend fun loadExploreRoomPage(
         platform: Platform?,
         page: Int,
-        forceRefresh: Boolean
+        forceRefresh: Boolean,
+        onPreview: ((List<LiveRoom>) -> Unit)?
     ): Result<RoomPageResult> = loadVisibleFeed(feedVisible) {
         feedCacheCoordinator.loadExploreRoomPage(
             platform = platform,
             page = page,
             forceRefresh = forceRefresh,
-            annotator = ::annotateFollowState
-        ) {
-            registry.getAggregatedPopularRoomPage(platform = platform, page = page)
+            annotator = ::annotateFollowState,
+            onPreview = onPreview.takeIf { platform == null }
+        ) { publish ->
+            registry.getAggregatedPopularRoomPage(platform = platform, page = page, onPreview = publish)
         }
     }
 
@@ -1334,7 +1375,7 @@ class RealStreamUiBridge(
             if (token != activeRoomSessionToken) return@launch
             val extractor = registry.get(platform)
             val detailResult = openingLookup(token, OpeningNetworkWait.ROOM, eligible = !canFastStart) {
-                extractor.getRoomDetail(cleanId)
+                extractor.getRoomDetailForPlayback(cleanId)
             }
             if (token != activeRoomSessionToken) return@launch
 
@@ -1569,12 +1610,16 @@ class RealStreamUiBridge(
         preferredLineId: String?,
         applyRankPreference: Boolean = false,
         token: Long = activeRoomSessionToken,
-        requestingAudio: Boolean = false
+        requestingAudio: Boolean = false,
+        manualLineSelection: Boolean = false
     ) {
         if (token != activeRoomSessionToken || !_liveRoomState.value.canResumeRoom || !playbackIntent.requested) return
         streamResolveJob?.cancel()
         val retry = {
-            resolveAndPlayStream(room, preferredQualityId, preferredLineId, applyRankPreference, token, requestingAudio)
+            resolveAndPlayStream(
+                room, preferredQualityId, preferredLineId, applyRankPreference, token, requestingAudio,
+                manualLineSelection = manualLineSelection
+            )
         }
         fun canStart() = playbackIntent.canStart(
             hostVisible = playerController.isHostInForeground.value,
@@ -1704,6 +1749,7 @@ class RealStreamUiBridge(
                     }
                     playerController.playStream(
                         stream = playable,
+                        manualLineSelection = manualLineSelection,
                         onRenewStreamResult = {
                             val active = _liveRoomState.value.stream ?: playable
                             renewStreamForPlayback(
@@ -2002,6 +2048,7 @@ class RealStreamUiBridge(
         feedCacheCoordinator.clearAll()
         val _ = runCatching {
             NetworkClientFactory.apiClient.connectionPool.evictAll()
+            NetworkClientFactory.trimImageConnections()
         }
         @Suppress("DEPRECATION")
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
@@ -2145,31 +2192,13 @@ class RealStreamUiBridge(
         val currentRoom = _liveRoomState.value.room ?: return
         val currentStream = _liveRoomState.value.stream
         playbackIntent.request()
-        // Fast path: if candidateUrls already has a signed URL for this line at the current quality, switch directly or re-resolve
-        // (Douyu & Huya CDN tokens are short-lived / single-use per connection, so always mint fresh signatures via resolvePlayableStream)
-        val candidate = currentStream?.candidateUrls?.firstOrNull { it.line.id == line.id }
-        if (currentStream != null &&
-            candidate != null &&
-            currentRoom.platform != Platform.DOUYU &&
-            currentRoom.platform != Platform.HUYA &&
+        val updatedStream = currentStream?.takeIf { it.platform == currentRoom.platform }?.cachedLineForPlayback(line)
+        if (updatedStream != null &&
             (playerController.isHostInForeground.value ||
                 (preferences.value.backgroundPlay && ownsBackgroundPlayback()))
         ) {
             streamResolveJob?.cancel()
             streamResolveJob = null
-            val reorderedCandidates = listOf(candidate) + currentStream.candidateUrls.filterNot { it.line.id == line.id }
-            val updatedExpiresAt = lineExpiryEpochSec(
-                currentRoom.platform, candidate.url, currentStream.expiresAtEpochSec
-            )
-            val updatedStream = currentStream.copy(
-                currentLine = line,
-                url = candidate.url,
-                format = candidate.format,
-                headers = currentStream.headers + candidate.headers,
-                candidateUrls = reorderedCandidates,
-                expiresAtEpochSec = updatedExpiresAt,
-                hasExternalDemuxedAudio = candidate.hasExternalDemuxedAudio
-            )
             _liveRoomState.update {
                 it.copy(
                     stream = updatedStream,
@@ -2183,6 +2212,7 @@ class RealStreamUiBridge(
             val targetId = streamTargetRoomId(currentRoom)
             playerController.playStream(
                 stream = updatedStream,
+                manualLineSelection = true,
                 onRenewStreamResult = {
                     renewStreamForPlayback(
                         token = token,
@@ -2204,6 +2234,7 @@ class RealStreamUiBridge(
                 room = currentRoom,
                 preferredQualityId = currentStream?.currentQuality?.id,
                 preferredLineId = line.id,
+                manualLineSelection = true,
                 token = token
             )
         }

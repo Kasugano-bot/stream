@@ -17,6 +17,7 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -29,6 +30,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -55,8 +58,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,11 +72,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.kasuganobot.stream.core.model.LiveRoom
@@ -272,10 +281,18 @@ fun PlatformFilterRow(
     countsByPlatform: Map<Platform?, Int>? = null,
     contentPadding: PaddingValues = PaddingValues(horizontal = 16.dp)
 ) {
+    val scroll = rememberScrollState()
+    val selectedChip = remember { BringIntoViewRequester() }
+    var availableWidth by remember { mutableIntStateOf(0) }
+    // Late search results must not pull a manually scrolled row back to the selection.
+    LaunchedEffect(selectedPlatform, availableWidth) {
+        if (availableWidth > 0 && !scroll.isScrollInProgress) selectedChip.bringIntoView()
+    }
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .horizontalScroll(rememberScrollState())
+            .onSizeChanged { availableWidth = it.width }
+            .horizontalScroll(scroll)
             .padding(contentPadding),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -283,6 +300,7 @@ fun PlatformFilterRow(
         if (includeAggregated) {
             ExpressiveMorphChip(
                 selected = selectedPlatform == null,
+                modifier = if (selectedPlatform == null) Modifier.bringIntoViewRequester(selectedChip) else Modifier,
                 label = aggregatedLabel,
                 accentColor = MaterialTheme.colorScheme.primary,
                 leadingIcon = Icons.Default.AutoAwesome,
@@ -294,7 +312,8 @@ fun PlatformFilterRow(
             val brand = platform.adaptiveBrandColor()
             ExpressiveMorphChip(
                 selected = selectedPlatform == platform,
-                label = platform.displayName,
+                modifier = if (selectedPlatform == platform) Modifier.bringIntoViewRequester(selectedChip) else Modifier,
+                label = platform.shortName,
                 accentColor = brand,
                 leadingDotColor = brand,
                 trailingBadge = countsByPlatform?.get(platform)?.toString(),
@@ -344,7 +363,8 @@ fun PlatformBrandPill(
 fun LiveStatusBadge(
     status: LiveStatus,
     modifier: Modifier = Modifier,
-    isPinned: Boolean = false
+    isPinned: Boolean = false,
+    showStatus: Boolean = true
 ) {
     Row(
         modifier = modifier,
@@ -379,6 +399,7 @@ fun LiveStatusBadge(
             }
         }
 
+        if (!showStatus) return@Row
         val (bgColor, dotColor, label) = when (status) {
             LiveStatus.LIVE -> Triple(Color(0xCC0D1F18), Color(0xFF2EE59D), "直播中")
             LiveStatus.REPLAY -> Triple(Color(0xCC2A1F0A), Color(0xFFFFB74D), "轮播")
@@ -430,10 +451,14 @@ fun LiveRoomCard(
     onLongClick: () -> Unit,
     modifier: Modifier = Modifier,
     isFollowed: Boolean = room.isFollowed,
-    compact: Boolean = false
+    platformFilter: Platform? = null,
+    areaFilter: String? = null,
+    onlyLive: Boolean = false
 ) {
     val isAmoled = LocalIsAmoledTheme.current
-    val cardShape = RoundedCornerShape(if (compact) 14.dp else 18.dp)
+    val cardShape = RoundedCornerShape(18.dp)
+    val showPlatform = room.platform != platformFilter
+    val showStatus = !onlyLive || room.status != LiveStatus.LIVE
 
     val containerColor = if (isAmoled) {
         MaterialTheme.colorScheme.surfaceContainerLow
@@ -454,6 +479,14 @@ fun LiveRoomCard(
                 }
             )
             .clip(cardShape)
+            .semantics {
+                if (!showPlatform || !showStatus) {
+                    stateDescription = listOfNotNull(
+                        room.platform.shortName.takeUnless { showPlatform },
+                        "直播中".takeUnless { showStatus }
+                    ).joinToString("，")
+                }
+            }
             .combinedClickable(
                 onClick = onClick,
                 onLongClickLabel = "打开房间快捷菜单",
@@ -468,9 +501,9 @@ fun LiveRoomCard(
             ) {
                 PlatformAsyncImage(
                     url = room.coverUrl.ifBlank { room.streamerAvatar },
-                    contentDescription = room.title,
+                    contentDescription = null,
                     platform = room.platform,
-                    widthPx = if (compact) 360 else 560,
+                    widthPx = 560,
                     fallbackText = room.streamerName.ifBlank { room.platform.shortName },
                     modifier = Modifier.fillMaxSize()
                 )
@@ -489,22 +522,23 @@ fun LiveRoomCard(
                         )
                 )
 
-                LiveStatusBadge(
+                if (showStatus || room.isPinned) LiveStatusBadge(
                     status = room.status,
                     isPinned = room.isPinned,
+                    showStatus = showStatus,
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .padding(8.dp)
                 )
 
-                PlatformBrandPill(
+                if (showPlatform) PlatformBrandPill(
                     platform = room.platform,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(8.dp)
                 )
 
-                if (room.areaName.isNotBlank() && !compact) {
+                if (room.areaName.isNotBlank() && room.areaName != areaFilter) {
                     Text(
                         text = room.areaName,
                         style = MaterialTheme.typography.labelSmall,
@@ -551,23 +585,19 @@ fun LiveRoomCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(
-                        horizontal = if (compact) 8.dp else 10.dp,
-                        vertical = if (compact) 7.dp else 9.dp
-                    ),
+                    .padding(horizontal = 10.dp, vertical = 9.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                val avatarSize: Dp = if (compact) 26.dp else 34.dp
                 val adaptiveBrand = room.platform.adaptiveBrandColor()
                 PlatformAsyncImage(
                     url = room.streamerAvatar,
-                    contentDescription = room.streamerName,
+                    contentDescription = null,
                     platform = room.platform,
                     widthPx = 140,
                     heightPx = 140,
                     fallbackText = room.streamerName,
                     modifier = Modifier
-                        .size(avatarSize)
+                        .size(34.dp)
                         .clip(CircleShape)
                         .border(1.dp, adaptiveBrand.copy(alpha = 0.45f), CircleShape)
                 )
@@ -577,7 +607,7 @@ fun LiveRoomCard(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = room.title.ifBlank { "${room.streamerName} 的直播间" },
-                        style = if (compact) MaterialTheme.typography.labelLarge else MaterialTheme.typography.titleSmall,
+                        style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -619,7 +649,7 @@ fun RoomQuickActionsSheet(
     isFollowed: Boolean,
     isPinned: Boolean,
     onDismiss: () -> Unit,
-    onEnterRoom: () -> Unit,
+    onEnterRoom: (() -> Unit)?,
     onToggleFollow: () -> Unit,
     onTogglePin: () -> Unit,
     onSetGroups: (() -> Unit)? = null
@@ -649,12 +679,12 @@ fun RoomQuickActionsSheet(
             ) {
                 PlatformAsyncImage(
                     url = room.coverUrl.ifBlank { room.streamerAvatar },
-                    contentDescription = room.title,
+                    contentDescription = null,
                     platform = room.platform,
                     widthPx = 320,
                     fallbackText = room.streamerName,
                     modifier = Modifier
-                        .width(116.dp)
+                        .width(88.dp)
                         .aspectRatio(16f / 9f)
                         .clip(RoundedCornerShape(12.dp))
                 )
@@ -662,37 +692,32 @@ fun RoomQuickActionsSheet(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        PlatformBrandPill(platform = room.platform, useFullName = true)
-                        LiveStatusBadge(status = room.status, isPinned = isPinned)
+                    val topic = room.title.trim()
+                    val name = room.streamerName.trim().ifBlank { topic.ifBlank { room.roomId } }
+                    Text(
+                        text = name,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis
+                    )
+                    if (topic.isNotEmpty() && !topic.equals(name, ignoreCase = true) && room.status != LiveStatus.OFFLINE) {
+                        Text(topic, style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                     Text(
-                        text = room.title.ifBlank { "${room.streamerName} 的直播间" },
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = buildString {
-                            append(room.streamerName)
-                            append(" · 房间号 ")
-                            append(room.roomId)
-                            if (room.areaName.isNotBlank()) {
-                                append(" · ")
-                                append(room.areaName)
-                            }
-                        },
+                        text = buildList {
+                            add(if (name == room.roomId) room.platform.shortName else "${room.platform.shortName} #${room.roomId}")
+                            if (room.areaName.isNotBlank()) add(room.areaName)
+                            if (room.status == LiveStatus.LIVE && room.viewerCount > 0) add(room.onlineText)
+                        }.joinToString(" · "),
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis
                     )
                 }
             }
 
-            if (room.introduction.isNotBlank()) {
+            if (onEnterRoom != null && room.introduction.isNotBlank()) {
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = MaterialTheme.colorScheme.surfaceContainer
@@ -711,7 +736,7 @@ fun RoomQuickActionsSheet(
                 }
             }
 
-            Button(
+            if (onEnterRoom != null) Button(
                 onClick = {
                     onDismiss()
                     onEnterRoom()
@@ -723,17 +748,17 @@ fun RoomQuickActionsSheet(
             ) {
                 Icon(Icons.Filled.PlayArrow, contentDescription = null)
                 Spacer(Modifier.width(6.dp))
-                Text("立即进入直播间", style = MaterialTheme.typography.titleSmall)
+                Text("进入直播间", style = MaterialTheme.typography.titleSmall)
             }
 
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                maxItemsInEachRow = if (LocalDensity.current.fontScale > 1.25f) 1 else 2,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 FilledTonalButton(
-                    onClick = {
-                        onToggleFollow()
-                    },
+                    onClick = onToggleFollow,
                     shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.filledTonalButtonColors(
                         containerColor = if (isFollowed) {
@@ -765,7 +790,7 @@ fun RoomQuickActionsSheet(
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(Modifier.width(6.dp))
-                        Text(if (isPinned) "取消置顶" else "置顶主播")
+                        Text(if (isPinned) "取消置顶" else "置顶")
                     }
                 }
             }
@@ -778,7 +803,7 @@ fun RoomQuickActionsSheet(
                 ) {
                     Icon(Icons.Filled.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("设置关注分组")
+                    Text("设置分组")
                 }
             }
 
@@ -789,7 +814,7 @@ fun RoomQuickActionsSheet(
                         context = context,
                         label = "PureStream Room URL",
                         text = shareUrl,
-                        toastMsg = "已复制直播间链接：$shareUrl"
+                        toastMsg = "链接已复制"
                     )
                     onDismiss()
                 },
@@ -798,7 +823,7 @@ fun RoomQuickActionsSheet(
             ) {
                 Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("复制直播间链接 (${room.platform.shortName} #${room.roomId})")
+                Text("复制链接")
             }
         }
     }
