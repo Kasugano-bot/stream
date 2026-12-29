@@ -16,7 +16,8 @@ import java.io.IOException
 @OptIn(UnstableApi::class)
 internal class WatchMedia(
     private val health: SessionHealth,
-    private val codecChanged: (String?) -> Unit
+    private val codecChanged: (String?) -> Unit,
+    private val onAudioIssue: (Long, String) -> Unit
 ) : AnalyticsListener {
     val loads = HlsLoads()
     var isHls = false
@@ -88,10 +89,16 @@ internal class WatchMedia(
 
     override fun onAudioUnderrun(
         eventTime: AnalyticsListener.EventTime, bufferSize: Int, bufferSizeMs: Long, elapsedSinceLastFeedMs: Long
-    ) { health.underruns++ }
+    ) {
+        if (health.audio.underrun(eventTime.realtimeMs, audioOutput(), bufferSize, bufferSizeMs, elapsedSinceLastFeedMs)) {
+            onAudioIssue(eventTime.realtimeMs, "underrun")
+        }
+    }
 
     override fun onAudioSinkError(eventTime: AnalyticsListener.EventTime, audioSinkError: Exception) {
-        health.audioErrors++
+        if (health.audio.sinkError(eventTime.realtimeMs, audioOutput(), audioSinkError)) {
+            onAudioIssue(eventTime.realtimeMs, "sink")
+        }
     }
 
     override fun onVideoCodecError(eventTime: AnalyticsListener.EventTime, videoCodecError: Exception) {

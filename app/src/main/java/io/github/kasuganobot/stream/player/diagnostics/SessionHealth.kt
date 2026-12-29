@@ -99,12 +99,15 @@ internal class SessionHealth(private val startMs: Long) {
     private var lastErrorAt: Long? = null
     private var lastErrorResumeMs: Long? = null
     private var resumedAfterError = 0
-    var underruns = 0
-    var audioErrors = 0
+    val audio = AudioHealth(startMs)
+    val restore = VideoRestoreHealth()
     var videoErrors = 0
     var unexpectedEnds = 0
 
-    fun frame(now: Long) { if (firstFrame == null) firstFrame = (now - startMs).coerceAtLeast(0L) }
+    fun frame(now: Long) {
+        if (firstFrame == null) firstFrame = (now - startMs).coerceAtLeast(0L)
+        restore.frame(now, state)
+    }
 
     fun refresh() {
         refreshes++
@@ -118,10 +121,14 @@ internal class SessionHealth(private val startMs: Long) {
         lastErrorResumeMs = null
     }
 
-    fun resetAudio() { lastOutput = null }
+    fun resetAudio() {
+        lastOutput = null
+        audio.resetDecoder()
+    }
 
     /** A decoder output increment is evidence of audio progress, not of speaker audibility. */
     fun audioPulse(now: Long, output: Int?) {
+        audio.observe(now, output)
         val prior = lastOutput
         if (pulseOff && state.interactive == false && state.playing && now - lastPulseMs in 1_000..PowerWindows.MAX_SAMPLE_GAP_MS) {
             when {
@@ -142,6 +149,7 @@ internal class SessionHealth(private val startMs: Long) {
         last = maxOf(now, last)
         // The minute sampler deliberately sleeps during intentional pauses.
         val gap = before.phase != Phase.PAUSED && dt > PowerWindows.MAX_SAMPLE_GAP_MS
+        restore.update(now, dt, before, next, gap)
         if (gap) {
             gaps++
             gapMs += dt
@@ -233,7 +241,9 @@ internal class SessionHealth(private val startMs: Long) {
     fun checkpoint() = "playMs=$playedMs longestPlayMs=$longestMs rebuffer=$rebuffers rebufferMs=$bufferingMs" +
         " ${recoverySummary()}" +
         " offPlayMs=$offPlayedMs offListenMs=$offListenMs offInterrupt=$offInterruptions" +
-        " offAudioAdvanced=$offAudioAdvanced offAudioFlat=$offAudioFlat gaps=$gaps"
+        " offAudioAdvanced=$offAudioAdvanced offAudioFlat=$offAudioFlat gaps=$gaps" +
+        " refresh=$refreshes resumedAfterRefresh=$recovered" + restore.summary() +
+        if (audio.hasEvents) " ${audio.summary()}" else ""
 
     fun summary(): String = "wallMs=${last - startMs} playMs=$playedMs longestPlayMs=$longestMs" +
         " playHours=${playedMs / HOUR_MS} uninterruptedHours=${longestMs / HOUR_MS}" +
@@ -246,7 +256,7 @@ internal class SessionHealth(private val startMs: Long) {
         " refresh=$refreshes resumedAfterRefresh=$recovered errors=$errors unexpectedEnd=$unexpectedEnds" +
         " lastErrorCode=${lastErrorCode.value()} lastErrorAtMs=${lastErrorAt?.minus(startMs).value()}" +
         " resumedAfterError=$resumedAfterError lastErrorResumeMs=${lastErrorResumeMs.value()}" +
-        " underruns=$underruns audioSinkErrors=$audioErrors videoCodecErrors=$videoErrors" +
+        " ${audio.summary()} videoCodecErrors=$videoErrors" + restore.summary() +
         " bgPlayMs=$backgroundPlayedMs lockedPlayMs=$lockedPlayedMs offMs=$offMs offPlayMs=$offPlayedMs" +
         " offListenMs=$offListenMs offNoFgsPlayMs=$offWithoutServiceMs offInterrupt=$offInterruptions" +
         " offSaverMs=$offSaverMs offIdleMs=$offIdleMs offRestrictedMs=$offRestrictedMs" +

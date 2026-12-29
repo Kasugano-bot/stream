@@ -57,7 +57,7 @@ internal class PlaybackMonitor(
     private val connections = PlaybackNetwork.open(platform)
     private val health = SessionHealth(opened)
     private val power = PowerWindows()
-    private val media = WatchMedia(health, ::codec)
+    private val media = WatchMedia(health, ::codec, ::audioIssue)
     val hlsLoads get() = media.loads
     private var player: ExoPlayer? = null
     private var visible = Visibility.APP
@@ -88,6 +88,12 @@ internal class PlaybackMonitor(
     private var hlsEdgeRetries = 0
     private var lastHost = "active"
     private var lastService = "none"
+    private var lastActivity = "none"
+    private var lastLeaveHintMs: Long? = null
+    private var lastMediaAction = "none"
+    private var lastMediaAtMs: Long? = null
+    private var lastStopCause = "none"
+    private var lastStopAtMs: Long? = null
     private var lastTrim: Int? = null
     private var peakTemp: Int? = null
     private var peakThermal: Int? = null
@@ -103,6 +109,7 @@ internal class PlaybackMonitor(
                 Intent.ACTION_SCREEN_ON -> true
                 else -> health.state.interactive
             }
+            if (screen != null && screen != health.state.interactive) controller.onScreenInteractiveChanged(screen)
             if (isIdlePausedInBackground()) {
                 // Keep offMs / offPauseMs accounting accurate silently without waking DeviceSampler
                 // or flooding logs on every lockscreen notification/alarm bounce overnight.
@@ -173,6 +180,7 @@ internal class PlaybackMonitor(
 
     fun detach() {
         val old = player ?: return
+        health.restore.cancel()
         old.removeListener(this)
         old.removeAnalyticsListener(media)
         media.detach()
@@ -226,17 +234,39 @@ internal class PlaybackMonitor(
         AppLog.i("WatchEvent", "$prefix event=trimMemory trim=$level atMs=${SystemClock.elapsedRealtime() - opened}")
     }
 
-    fun service(why: String) {
+    fun activity(why: String) {
+        if (closed) return
+        val at = SystemClock.elapsedRealtime() - opened
+        lastActivity = why
+        if (why == "userLeaveHint") lastLeaveHintMs = at
+        if (why == "activityResume") lastLeaveHintMs = null
+        AppLog.i("WatchEvent", "$prefix event=$why activityEvent=$why leaveHintAtMs=${lastLeaveHintMs.value()} atMs=$at")
+    }
+
+    fun mediaControl(action: String) {
+        if (closed) return
+        lastMediaAction = action
+        lastMediaAtMs = SystemClock.elapsedRealtime() - opened
+        AppLog.i("WatchEvent", "$prefix event=$action mediaAction=$action mediaAtMs=$lastMediaAtMs atMs=$lastMediaAtMs")
+    }
+
+    fun service(why: String, stopCause: String? = null) {
+        if (closed) return
         lastService = why
+        val extra = if (stopCause != null) {
+            lastStopCause = stopCause
+            lastStopAtMs = SystemClock.elapsedRealtime() - opened
+            " stopCause=$lastStopCause stopAtMs=$lastStopAtMs"
+        } else ""
         when (why) {
             "serviceRejected", "serviceFailed" -> serviceFailures++
             "serviceTimeout" -> serviceTimeouts++
             "taskRemoved" -> taskRemoved = true
         }
         val before = health.state
-        transition(state(before.phase), why)
+        transition(state(before.phase), why, extra)
         if (before == health.state) {
-            AppLog.i("WatchEvent", "$prefix event=$why fgs=${LivePlaybackService.isForegroundActive.flag()} atMs=${SystemClock.elapsedRealtime() - opened}")
+            AppLog.i("WatchEvent", "$prefix event=$why fgs=${LivePlaybackService.isForegroundActive.flag()} atMs=${SystemClock.elapsedRealtime() - opened}$extra")
         }
     }
 
@@ -299,7 +329,27 @@ internal class PlaybackMonitor(
         AppLog.i("WatchEvent", "$prefix readyIntent=${playWhenReady.flag()} reason=$reason view=$visible")
     }
 
-    override fun onRenderedFirstFrame() { health.frame(SystemClock.elapsedRealtime()) }
+    private fun audioIssue(now: Long, kind: String) {
+        if (closed) return
+        AppLog.i("WatchAudio", "$prefix atMs=${(now - opened).coerceAtLeast(0L)} issue=$kind " +
+            "${health.audio.summary()} ${health.state.describe()}")
+    }
+
+    fun videoRestoreRequested() {
+        if (closed) return
+        val now = SystemClock.elapsedRealtime()
+        health.restore.request(now)
+        AppLog.i("WatchEvent", "$prefix event=videoRestoreRequested atMs=${now - opened}")
+    }
+
+    override fun onRenderedFirstFrame() {
+        val now = SystemClock.elapsedRealtime()
+        val restoring = health.restore.pending
+        health.frame(now)
+        if (restoring) {
+            AppLog.i("WatchEvent", "$prefix event=videoRestoreFrame atMs=${now - opened}${health.restore.summary()}")
+        }
+    }
 
     override fun onPlaybackStateChanged(playbackState: Int) {
         if (playbackState == Player.STATE_ENDED) health.unexpectedEnds++
@@ -380,7 +430,7 @@ internal class PlaybackMonitor(
         }
     }
 
-    private fun transition(next: WatchState, why: String) {
+    private fun transition(next: WatchState, why: String, extra: String = "") {
         val before = health.state
         if (before == next) return
         val now = SystemClock.elapsedRealtime()
@@ -389,7 +439,7 @@ internal class PlaybackMonitor(
         }
         advance(now, next)
         if (!before.keepsPowerWindow(next)) breakWindow()
-        AppLog.i("WatchEvent", "$prefix event=$why ${next.describe()} atMs=${now - opened}")
+        AppLog.i("WatchEvent", "$prefix event=$why ${next.describe()} atMs=${now - opened}$extra")
         if (next.playing && (!started || before.mode != next.mode || before.phase == Phase.PAUSED ||
                 before.phase == Phase.PREPARING || before.phase == Phase.SUPPRESSED)) {
             started = true
@@ -430,6 +480,9 @@ internal class PlaybackMonitor(
     private fun recordSample(why: String, r: DeviceReading) {
         val now = SystemClock.elapsedRealtime()
         syncState("recheck")
+        if (r.interactive != null && r.interactive != health.state.interactive) {
+            controller.onScreenInteractiveChanged(r.interactive)
+        }
         val next = state(health.state.phase).copy(
             interactive = r.interactive, keyguard = r.keyguard, saver = r.saver, idle = r.idle,
             restricted = r.restricted, lowPowerStandby = r.lowPowerStandby
@@ -463,7 +516,7 @@ internal class PlaybackMonitor(
             " ${r.power()} ${displayStatus()} cpuPermille=${cpu.value()} heapMiB=${r.heapMiB} nativeMiB=${r.nativeMiB}" +
             " rateMs=${rates?.elapsedMs.value()} renderFps=${fps.value()} mediaKbps=${kbps.value()}" +
             " netBytesPerSec=${rates?.networkBytesPerSec.value()}" +
-            " bufferMs=${bufferMs.value()}${hlsSample()} ${media.summary()} ${health.checkpoint()}")
+            " bufferMs=${bufferMs.value()}${hlsSample()} ${media.summary()} ${health.checkpoint()} keptSource=$keptOriginalStream")
         if (window != null) AppLog.i("WatchPower", "$prefix atMs=${now - opened} $window")
 
         val hours = health.playedMs / SessionHealth.HOUR_MS
@@ -487,6 +540,7 @@ internal class PlaybackMonitor(
         lastReport = now
         val r = lastReading
         val lastAge = r?.let { now - it.atMs }
+        if (health.audio.hasEvents) health.audio.observe(now, media.audioOutput())
         AppLog.i("WatchSession", "$prefix why=$why pid=${Process.myPid()}$extra ${health.summary()} ${media.summary()}" +
             " ${health.state.describe()} decoder=${currentCodec ?: "-"} samples=$samples sampleAgeMs=${lastAge.value()}" +
             " lastVideoBeforeError=${decoderBeforeError ?: "-"}" +
@@ -495,6 +549,9 @@ internal class PlaybackMonitor(
             " fgsFailures=$serviceFailures fgsTimeouts=$serviceTimeouts taskRemoved=${taskRemoved.flag()} keptSource=$keptOriginalStream" +
             " hlsEdgeSeeks=$hlsEdgeSeeks hlsEdgeRetries=$hlsEdgeRetries" +
             " host=$lastHost serviceEvent=$lastService trim=${lastTrim.value()}" +
+            " activityEvent=$lastActivity leaveHintAtMs=${lastLeaveHintMs.value()}" +
+            " mediaAction=$lastMediaAction mediaAtMs=${lastMediaAtMs.value()}" +
+            " stopCause=$lastStopCause stopAtMs=${lastStopAtMs.value()}" +
             " pctStart=${firstPct.value()} pctLast=${r?.batteryPct.value()} plugSeen=${pluggedSeen.flag()}" +
             " battStartDc=${firstTemp.value()} battLastDc=${r?.batteryDeciC.value()} peakDc=${peakTemp.value()}" +
             " thermalMax=${peakThermal.value()} ${power.summary()}")

@@ -276,6 +276,12 @@ class RealStreamUiBridge(
     private val isDanmakuPausedFlow: Flow<Boolean> =
         _liveRoomState.map { !it.isPlaying }.distinctUntilChanged()
 
+    private val roomSessionTokenSeq = AtomicLong(0L)
+    @Volatile
+    internal var activeRoomSessionToken: Long = 0L
+        private set
+    private val playbackIntent = RoomPlaybackIntent()
+
     val playbackServiceController = LivePlaybackServiceController(
         context = appContext,
         playerController = playerController,
@@ -284,6 +290,8 @@ class RealStreamUiBridge(
         initialBackgroundPlay = prefsRepo.preferencesFlow.value.backgroundPlay,
         initialRoomActive = false,
         onCloseRoom = { dismissLiveRoomFromSystem("media_notification_close") },
+        roomSession = { activeRoomSessionToken },
+        deferBackgroundPlayback = { wants, network -> playbackIntent.pauseForBackground(wants, network) },
         scope = appScope
     )
 
@@ -326,11 +334,6 @@ class RealStreamUiBridge(
     @Volatile
     var onLaunchIntent: ((android.content.Intent) -> Unit)? = null
 
-    private val roomSessionTokenSeq = AtomicLong(0L)
-    @Volatile
-    internal var activeRoomSessionToken: Long = 0L
-        private set
-
     private val _isAppInForeground = MutableStateFlow(true)
     private val feedVisible = combine(_isAppInForeground, _liveRoomState) { foreground, state ->
         foreground && state.room == null && !state.isInPictureInPicture
@@ -339,7 +342,6 @@ class RealStreamUiBridge(
     private var danmakuSuspendedForPiP = false
     @Volatile
     private var danmakuSuspendedForBackground = false
-    private val playbackIntent = RoomPlaybackIntent()
 
     private val fallbackNanoOrigin = System.nanoTime()
 
