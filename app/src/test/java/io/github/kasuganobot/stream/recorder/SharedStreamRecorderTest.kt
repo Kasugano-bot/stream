@@ -394,7 +394,14 @@ class SharedStreamRecorderTest {
         verifyInPlaceRenewal(replay = false, gap = true)
     }
 
-    private fun verifyInPlaceRenewal(replay: Boolean, gap: Boolean) {
+    @Test
+    fun playbackGapCompactionPreservesTheRecordingTapClockAndOutageReport() {
+        verifyInPlaceRenewal(replay = true, gap = true, compactPlaybackGaps = true)
+        verifyInPlaceRenewal(replay = false, gap = true, compactPlaybackGaps = true)
+        verifyInPlaceRenewal(replay = true, gap = false, compactPlaybackGaps = true)
+    }
+
+    private fun verifyInPlaceRenewal(replay: Boolean, gap: Boolean, compactPlaybackGaps: Boolean = false) {
         val header = makeFlvHeader(0x05)
         val seq = makeAvcSeqHeaderTag(0L, byteArrayOf(0x67, 0x42, 0, 31), byteArrayOf(0x68, 1))
         val audio = makeAacSeqHeaderTag(0L, byteArrayOf(0x12, 0x10))
@@ -410,11 +417,13 @@ class SharedStreamRecorderTest {
             makeAvcNaluTag(14_033, false, byteArrayOf(0x41, 0x21))
         val recorded = ByteArrayOutputStream()
         val playback = ByteArrayOutputStream()
+        val tapped = mutableListOf<Long>()
         val gaps = mutableListOf<Long>()
         val muxer = FlvRecordingMuxer { gaps.add(it) }
         val queue = FlvTapEventQueue()
         lateinit var splicer: FlvTagSplicer
         splicer = FlvTagSplicer(
+            compactPlaybackGaps = compactPlaybackGaps,
             onHeaderEmitted = { muxer.onFlvHeader(1L, it) },
             onTagEmitted = { tag ->
                 queue.onFlvTag(
@@ -422,6 +431,7 @@ class SharedStreamRecorderTest {
                     tag.isSequenceHeader, splicer.segmentIndex
                 )
                 val event = queue.channel.tryReceive().getOrThrow() as FlvTapEvent.Tag
+                if (!event.isSequenceHeader) tapped += event.timestampMs
                 muxer.onFlvTag(
                     event.sourceGeneration, event.raw, event.type, event.timestampMs, event.ptsMs,
                     event.isKeyframe, event.isSequenceHeader, recorded, event.segmentIndex
@@ -450,9 +460,10 @@ class SharedStreamRecorderTest {
         }
         val original = listOf(0L, 12L, 2000L, 2012L, 4000L, 4012L, 4033L)
         val smooth = listOf(4035L, 4066L, 6000L)
-        val played = original + if (gap) listOf(15144L, 15156L, 17144L) else smooth
+        val source = original + if (gap) listOf(15144L, 15156L, 17144L) else smooth
         val saved = original + if (gap) listOf(4066L, 4078L, 6066L) else smooth
-        assertEquals(played, times(playback).map { it - 10_000L })
+        assertEquals(source.map { it + 10_000L }, tapped)
+        assertEquals(if (compactPlaybackGaps) saved else source, times(playback).map { it - 10_000L })
         assertEquals(saved, times(recorded))
         assertEquals(saved.last(), muxer.outputDurationMs)
         assertEquals(if (gap) listOf(11_111L) else emptyList<Long>(), gaps)
