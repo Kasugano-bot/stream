@@ -2,7 +2,6 @@ package io.github.kasuganobot.stream.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -13,7 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -59,6 +58,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.kasuganobot.stream.core.model.LiveRoom
@@ -254,10 +254,8 @@ fun ExploreScreen(
             .background(MaterialTheme.colorScheme.background)
             .windowInsetsPadding(WindowInsets.statusBars)
     ) {
-        // Top Expressive Brand + Search & Direct-Jump Bar
         ExpressiveExploreTopBar(onOpenSearch = onOpenSearch)
 
-        // Platform Filter Row: 精选聚合 / 哔哩哔哩 / 虎牙直播 / 斗鱼直播 / 抖音直播 / 快手直播 / Twitch / Kick
         PlatformFilterRow(
             selectedPlatform = selectedPlatform,
             onSelectPlatform = { platform ->
@@ -265,7 +263,7 @@ fun ExploreScreen(
                 scope.launch { gridState.scrollToItem(0) }
             },
             includeAggregated = true,
-            aggregatedLabel = "精选聚合",
+            aggregatedLabel = "精选",
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp)
         )
 
@@ -290,17 +288,7 @@ fun ExploreScreen(
                         modifier = Modifier.fillMaxSize(),
                         contentAlignment = Alignment.Center
                     ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            LoadingIndicator()
-                            Text(
-                                text = if (selectedPlatform == null) "正在聚合全平台精选直播..." else "正在加载${selectedPlatform.displayName}热门直播...",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
+                        LoadingIndicator()
                     }
                 }
 
@@ -330,16 +318,14 @@ fun ExploreScreen(
                             when {
                                 bucket.isLoadingMore -> {
                                     LoadingIndicator()
-                                    Text(
-                                        text = "正在加载更多直播间...",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
                                 }
 
                                 bucket.appendError != null -> {
                                     Text(
                                         text = bucket.appendError,
+                                        maxLines = 3,
+                                        overflow = TextOverflow.Ellipsis,
+                                        textAlign = TextAlign.Center,
                                         style = MaterialTheme.typography.titleMedium,
                                         color = MaterialTheme.colorScheme.onSurface
                                     )
@@ -359,34 +345,31 @@ fun ExploreScreen(
                                                 )
                                             }
                                         ) {
-                                            Text("加载更多失败 · 点击重试")
+                                            Text("重试下一页")
                                         }
-                                        FilledTonalButton(
-                                            onClick = {
-                                                loadRefresh(
-                                                    key = currentKey,
-                                                    platform = selectedPlatform,
-                                                    forceRefresh = true
-                                                )
+                                        if (bucket.refreshError == null) {
+                                            FilledTonalButton(
+                                                onClick = {
+                                                    loadRefresh(
+                                                        key = currentKey,
+                                                        platform = selectedPlatform,
+                                                        forceRefresh = true
+                                                    )
+                                                }
+                                            ) {
+                                                Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                                Spacer(Modifier.width(6.dp))
+                                                Text("刷新")
                                             }
-                                        ) {
-                                            Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                                            Spacer(Modifier.width(6.dp))
-                                            Text("重新加载")
                                         }
                                     }
                                 }
 
                                 bucket.shouldShowManualLoadMoreAction -> {
                                     Text(
-                                        text = "当前页暂无可展示的直播间",
+                                        text = "本页暂无直播",
                                         style = MaterialTheme.typography.titleMedium,
                                         color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                    Text(
-                                        text = "可继续加载下一页或下拉刷新重试",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                     val nextPage = bucket.nextAppendPage
                                     val nextGeneration = bucket.refreshGeneration
@@ -406,18 +389,20 @@ fun ExploreScreen(
                                         ) {
                                             Text("加载更多")
                                         }
-                                        FilledTonalButton(
-                                            onClick = {
-                                                loadRefresh(
-                                                    key = currentKey,
-                                                    platform = selectedPlatform,
-                                                    forceRefresh = true
-                                                )
+                                        if (bucket.refreshError == null) {
+                                            FilledTonalButton(
+                                                onClick = {
+                                                    loadRefresh(
+                                                        key = currentKey,
+                                                        platform = selectedPlatform,
+                                                        forceRefresh = true
+                                                    )
+                                                }
+                                            ) {
+                                                Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                                Spacer(Modifier.width(6.dp))
+                                                Text("刷新")
                                             }
-                                        ) {
-                                            Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                                            Spacer(Modifier.width(6.dp))
-                                            Text("重新加载")
                                         }
                                     }
                                 }
@@ -456,14 +441,12 @@ fun ExploreScreen(
                                 }
                             }
                             Text(
-                                text = bucket.refreshError ?: "暂无直播房间数据",
+                                text = bucket.refreshError ?: "暂无直播",
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                                textAlign = TextAlign.Center,
                                 style = MaterialTheme.typography.titleMedium,
                                 color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = "下拉刷新或直接通过顶部搜索栏输入房间号直达",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             FilledTonalButton(
                                 onClick = {
@@ -476,7 +459,7 @@ fun ExploreScreen(
                             ) {
                                 Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("重新加载")
+                                Text(if (bucket.refreshError == null) "刷新" else "重试")
                             }
                         }
                     }
@@ -544,7 +527,7 @@ fun ExploreScreen(
                                         ) {
                                             LoadingIndicator(modifier = Modifier.size(28.dp))
                                             Text(
-                                                text = if (bucket.isInitialLoading) "正在补充其他平台..." else "正在加载更多直播间...",
+                                                text = if (bucket.isInitialLoading) "正在加载其他平台" else "加载中",
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )
@@ -571,7 +554,7 @@ fun ExploreScreen(
                                                 )
                                             }
                                         ) {
-                                            Text("加载更多失败 · 点击重试")
+                                            Text("加载失败，重试")
                                         }
                                     }
                                 }
@@ -675,138 +658,74 @@ internal fun FeedRefreshErrorBanner(
 private fun ExpressiveExploreTopBar(
     onOpenSearch: () -> Unit
 ) {
-    Column(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+            .padding(horizontal = 16.dp, vertical = 6.dp)
     ) {
+        val fontScale = LocalDensity.current.fontScale
+        val searchHint = when {
+            maxWidth.value >= 104f + 236f * fontScale -> "搜索主播、房间号或链接"
+            maxWidth.value >= 104f + 208f * fontScale -> "搜索主播或房间号"
+            else -> "搜索"
+        }
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(28.dp)
-                        .clip(RoundedCornerShape(9.dp))
-                        .background(
-                            Brush.linearGradient(
-                                colors = listOf(
-                                    MaterialTheme.colorScheme.primary,
-                                    MaterialTheme.colorScheme.secondary
-                                )
-                            )
-                        ),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Bolt,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onPrimary,
-                        modifier = Modifier.size(17.dp)
-                    )
-                }
-                Text(
-                    text = "流光直播",
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onBackground,
-                    maxLines = 1,
-                    softWrap = false
-                )
-            }
-
-            val fontScale = LocalDensity.current.fontScale
-            BoxWithConstraints(
-                modifier = Modifier.weight(1f),
-                contentAlignment = Alignment.CenterEnd
-            ) {
-                val badgeLabel = resolveExploreTopBadgeLabel(
-                    availableWidthDp = maxWidth.value,
-                    fontScale = fontScale
-                )
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
-                ) {
-                    Text(
-                        text = badgeLabel,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                    )
-                }
-            }
-        }
-
-        // Expressive Pill Search & Direct-Jump Trigger Bar
-        Surface(
-            shape = RoundedCornerShape(26.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            border = BorderStroke(
-                width = 1.dp,
-                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
-            ),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(48.dp)
-                .clip(RoundedCornerShape(26.dp))
-                .clickable(onClick = onOpenSearch)
-        ) {
-            Row(
+            Box(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    .size(28.dp)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(
+                        Brush.linearGradient(
+                            colors = listOf(MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.secondary)
+                        )
+                    ),
+                contentAlignment = Alignment.Center
             ) {
                 Icon(
-                    imageVector = Icons.Filled.Search,
-                    contentDescription = "搜索与房间号直达",
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(20.dp)
+                    imageVector = Icons.Filled.Bolt,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onPrimary,
+                    modifier = Modifier.size(17.dp)
                 )
-                Text(
-                    text = "搜索主播，或粘贴链接 / 房间号直达...",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer
+            }
+            Text(
+                text = "流光直播",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onBackground,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Surface(
+                onClick = onOpenSearch,
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = Modifier.heightIn(min = 48.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    Icon(
+                        imageVector = Icons.Filled.Search,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp)
+                    )
                     Text(
-                        text = "直达",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        text = searchHint,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1
                     )
                 }
             }
         }
-    }
-}
-
-internal fun resolveExploreTopBadgeLabel(
-    availableWidthDp: Float,
-    fontScale: Float = 1f
-): String {
-    val scale = fontScale.coerceAtLeast(0.85f)
-    return when {
-        availableWidthDp >= 276f * scale -> "B站 · 虎牙 · 斗鱼 · 抖音 · 快手 · Twitch · Kick"
-        availableWidthDp >= 226f * scale -> "B站·虎牙·斗鱼·抖音·快手·Twitch·Kick"
-        else -> "全网七大平台聚合"
     }
 }

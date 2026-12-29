@@ -17,15 +17,13 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -188,26 +186,36 @@ fun CategoriesScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                        .heightIn(min = 48.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "全网分区",
+                        text = "分区",
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onBackground
                     )
-                    IconButton(onClick = { fetchPlatformCategories(selectedPlatform, force = true) }) {
-                        Icon(
-                            imageVector = Icons.Filled.Refresh,
-                            contentDescription = "刷新分区",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                    // The empty state already has its own retry action.
+                    if (groups.isNotEmpty() && errorMsg == null) {
+                        IconButton(
+                            onClick = { fetchPlatformCategories(selectedPlatform, force = true) },
+                            enabled = !isLoading
+                        ) {
+                            if (isLoading) {
+                                LoadingIndicator(modifier = Modifier.size(24.dp))
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Filled.Refresh,
+                                    contentDescription = "刷新分区",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
                     }
                 }
 
-                // Platform Tabs: 哔哩哔哩 / 虎牙直播 / 斗鱼直播 / 抖音直播 / 快手直播 / Twitch / Kick
                 PlatformFilterRow(
                     selectedPlatform = selectedPlatform,
                     onSelectPlatform = { p ->
@@ -217,33 +225,19 @@ fun CategoriesScreen(
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)
                 )
 
-                // Pinned "收藏分区" Row
                 if (favoriteCategories.isNotEmpty()) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 8.dp, bottom = 4.dp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(start = 16.dp, top = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Star,
-                                contentDescription = null,
-                                tint = Color(0xFFFFB74D),
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Text(
-                                text = "收藏分区 (${favoriteCategories.size})",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-
+                        Text(
+                            text = "收藏",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                         LazyRow(
-                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(start = 12.dp, end = 16.dp, top = 4.dp, bottom = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             items(
@@ -268,17 +262,7 @@ fun CategoriesScreen(
                                 .weight(1f),
                             contentAlignment = Alignment.Center
                         ) {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                LoadingIndicator()
-                                Text(
-                                    text = "正在加载${selectedPlatform.displayName}全部分区...",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
+                            LoadingIndicator()
                         }
                     }
 
@@ -301,7 +285,9 @@ fun CategoriesScreen(
                                     modifier = Modifier.size(40.dp)
                                 )
                                 Text(
-                                    text = errorMsg ?: "暂未获取到${selectedPlatform.displayName}分区列表",
+                                    text = errorMsg ?: "暂无分区",
+                                    maxLines = 3,
+                                    overflow = TextOverflow.Ellipsis,
                                     style = MaterialTheme.typography.titleMedium,
                                     color = MaterialTheme.colorScheme.onSurface,
                                     textAlign = TextAlign.Center
@@ -309,29 +295,36 @@ fun CategoriesScreen(
                                 FilledTonalButton(
                                     onClick = { fetchPlatformCategories(selectedPlatform, force = true) }
                                 ) {
-                                    Text("重新加载")
+                                    Text(if (errorMsg == null) "刷新" else "重试")
                                 }
                             }
                         }
                     }
 
                     else -> {
-                        // Horizontally scrollable Parent Category Chips
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState())
-                                .padding(horizontal = 16.dp, vertical = 8.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            groups.forEach { group ->
-                                ExpressiveMorphChip(
-                                    selected = activeGroup?.id == group.id,
-                                    label = group.name,
-                                    accentColor = selectedPlatform.adaptiveBrandColor(),
-                                    trailingBadge = group.children.size.toString(),
-                                    onClick = { selectedGroupIdMap[selectedPlatform] = group.id }
-                                )
+                        if (errorMsg != null) {
+                            FeedRefreshErrorBanner(
+                                message = errorMsg,
+                                onRetry = { fetchPlatformCategories(selectedPlatform, force = true) },
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                            )
+                        }
+                        if (groups.size > 1) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                groups.forEach { group ->
+                                    ExpressiveMorphChip(
+                                        selected = activeGroup?.id == group.id,
+                                        label = group.name,
+                                        accentColor = selectedPlatform.adaptiveBrandColor(),
+                                        onClick = { selectedGroupIdMap[selectedPlatform] = group.id }
+                                    )
+                                }
                             }
                         }
 
@@ -480,7 +473,7 @@ private fun SubCategoryIconCard(
             ) {
                 PlatformAsyncImage(
                     url = category.iconUrl,
-                    contentDescription = category.name,
+                    contentDescription = null,
                     platform = category.platform,
                     widthPx = 160,
                     heightPx = 160,
@@ -676,43 +669,22 @@ fun CategoryRoomsScreen(
             IconButton(onClick = onBack) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回分区列表")
             }
-            Column(modifier = Modifier.weight(1f)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    PlatformBrandPill(platform = category.platform)
-                    Text(
-                        text = category.name,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                if (category.parentName.isNotBlank()) {
-                    Text(
-                        text = "${category.platform.displayName} · ${category.parentName}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-            FilledTonalButton(
-                onClick = onToggleFavorite,
-                shape = RoundedCornerShape(14.dp),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                modifier = Modifier.padding(end = 8.dp)
-            ) {
+            PlatformBrandPill(platform = category.platform)
+            Text(
+                text = category.name,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            IconButton(onClick = onToggleFavorite) {
                 Icon(
                     imageVector = if (isFavorited) Icons.Filled.Star else Icons.Outlined.StarOutline,
-                    contentDescription = null,
-                    tint = if (isFavorited) Color(0xFFFFB74D) else MaterialTheme.colorScheme.onSecondaryContainer,
-                    modifier = Modifier.size(16.dp)
+                    contentDescription = if (isFavorited) "取消收藏分区" else "收藏分区",
+                    tint = if (isFavorited) Color(0xFFFFB74D) else MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Spacer(Modifier.width(4.dp))
-                Text(if (isFavorited) "已收藏" else "收藏分区")
             }
         }
 
@@ -758,16 +730,14 @@ fun CategoryRoomsScreen(
                             when {
                                 feedState.isLoadingMore -> {
                                     LoadingIndicator()
-                                    Text(
-                                        text = "正在加载更多直播间...",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
                                 }
 
                                 feedState.appendError != null -> {
                                     Text(
                                         text = feedState.appendError!!,
+                                        maxLines = 3,
+                                        overflow = TextOverflow.Ellipsis,
+                                        textAlign = TextAlign.Center,
                                         style = MaterialTheme.typography.titleMedium,
                                         color = MaterialTheme.colorScheme.onSurface
                                     )
@@ -785,26 +755,23 @@ fun CategoryRoomsScreen(
                                                 )
                                             }
                                         ) {
-                                            Text("加载更多失败 · 点击重试")
+                                            Text("重试下一页")
                                         }
-                                        FilledTonalButton(
-                                            onClick = { loadRefresh(forceRefresh = true) }
-                                        ) {
-                                            Text("重新加载")
+                                        if (feedState.refreshError == null) {
+                                            FilledTonalButton(
+                                                onClick = { loadRefresh(forceRefresh = true) }
+                                            ) {
+                                                Text("刷新")
+                                            }
                                         }
                                     }
                                 }
 
                                 feedState.shouldShowManualLoadMoreAction -> {
                                     Text(
-                                        text = "当前页暂无可展示的直播间",
+                                        text = "本页暂无直播",
                                         style = MaterialTheme.typography.titleMedium,
                                         color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                    Text(
-                                        text = "可继续加载下一页或下拉刷新重试",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                     val nextPage = feedState.nextAppendPage
                                     val nextGeneration = feedState.refreshGeneration
@@ -822,10 +789,12 @@ fun CategoryRoomsScreen(
                                         ) {
                                             Text("加载更多")
                                         }
-                                        FilledTonalButton(
-                                            onClick = { loadRefresh(forceRefresh = true) }
-                                        ) {
-                                            Text("重新加载")
+                                        if (feedState.refreshError == null) {
+                                            FilledTonalButton(
+                                                onClick = { loadRefresh(forceRefresh = true) }
+                                            ) {
+                                                Text("刷新")
+                                            }
                                         }
                                     }
                                 }
@@ -850,14 +819,17 @@ fun CategoryRoomsScreen(
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             Text(
-                                text = feedState.refreshError ?: "该分区暂无正在直播的房间",
+                                text = feedState.refreshError ?: "该分区暂无直播",
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                                textAlign = TextAlign.Center,
                                 style = MaterialTheme.typography.titleMedium,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             FilledTonalButton(
                                 onClick = { loadRefresh(forceRefresh = true) }
                             ) {
-                                Text("重试")
+                                Text(if (feedState.refreshError == null) "刷新" else "重试")
                             }
                         }
                     }
@@ -929,7 +901,7 @@ fun CategoryRoomsScreen(
                                                 )
                                             }
                                         ) {
-                                            Text("加载更多失败 · 点击重试")
+                                            Text("加载失败，重试")
                                         }
                                     }
                                 }
