@@ -16,71 +16,80 @@ internal class NetworkRestoreGate<N : Any>(
     private val isPending: () -> Boolean,
     private val restore: () -> Unit
 ) {
-    private enum class Phase { IDLE, WAITING, FALLBACK_IN_FLIGHT }
+    private enum class Phase { IDLE, WAITING, IN_FLIGHT }
 
     private var network: N? = null
     private var validated = false
     private var phase = Phase.IDLE
+    private var readyDuringAttempt = false
     private var scheduled: Job? = null
 
     fun available(network: N) {
         if (network == this.network) return
-        reset()
+        clearRouteSignal()
         this.network = network
         validated = false
-        if (!isPending()) return
-        phase = Phase.WAITING
+        if (phase != Phase.IN_FLIGHT) {
+            phase = if (isPending()) Phase.WAITING else Phase.IDLE
+            if (phase == Phase.IDLE) return
+        }
         scheduled = scope.launch {
             delay(1_500L)
             scheduled = null
-            if (!validated && phase == Phase.WAITING && isPending()) {
-                phase = Phase.FALLBACK_IN_FLIGHT
-                restore()
-            }
+            routeReady()
         }
     }
 
     fun validationChanged(network: N, validated: Boolean) {
         if (network != this.network || validated == this.validated) return
         this.validated = validated
-        scheduled?.cancel()
-        scheduled = null
-        if (validated) tryValidatedRestore()
+        clearRouteSignal()
+        if (validated) routeReady()
     }
 
-    /** Called when playback enters the network wait, including after a failed fallback. */
+    /** Called when playback enters the network wait, including after a failed restore. */
     fun waiting() {
         if (!isPending()) return
-        val replay = phase == Phase.FALLBACK_IN_FLIGHT && validated
         phase = Phase.WAITING
-        if (replay) {
-            // A validation that arrived during the fallback is still useful. Let the
-            // terminal callback finish stopping the old player before starting again.
+        if (readyDuringAttempt) {
+            // Consume once. Let the terminal callback stop the old player before restarting.
+            readyDuringAttempt = false
             scheduled = scope.launch {
                 yield()
                 scheduled = null
-                tryValidatedRestore()
+                routeReady()
             }
         }
     }
 
-    private fun tryValidatedRestore() {
-        if (!validated || phase != Phase.WAITING || !isPending() || !scope.isActive) return
-        phase = Phase.IDLE
-        restore()
+    private fun routeReady() {
+        if (phase == Phase.IN_FLIGHT) {
+            // Validation may finish on this route or on a replacement before the old
+            // request fails. Keep only the newest signal and never start a parallel request.
+            readyDuringAttempt = true
+        } else if (phase == Phase.WAITING && isPending() && scope.isActive) {
+            phase = Phase.IN_FLIGHT
+            restore()
+        }
     }
 
     fun lost(network: N) {
         if (network != this.network) return
-        reset()
+        clearRouteSignal()
         this.network = null
         validated = false
     }
 
-    /** Invalidate work for this playback attempt without forgetting the current network. */
-    fun reset() {
+    // A network change invalidates the previous route, not a still-running player request.
+    private fun clearRouteSignal() {
         scheduled?.cancel()
         scheduled = null
+        readyDuringAttempt = false
+    }
+
+    /** Invalidate work for this playback attempt without forgetting the current network. */
+    fun reset() {
+        clearRouteSignal()
         phase = Phase.IDLE
     }
 }

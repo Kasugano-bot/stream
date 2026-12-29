@@ -130,6 +130,73 @@ class NetworkRestoreGateTest {
     }
 
     @Test
+    fun validatedReplacementWaitsForEitherKindOfAttemptToFailAndIsConsumedOnce() = runTest {
+        for (wasValidated in listOf(false, true)) {
+            for (lostFirst in listOf(false, true)) {
+                val player = Playback(this)
+                player.gate.available("wifi")
+                if (wasValidated) player.gate.validationChanged("wifi", true)
+                advanceTimeBy(1_500)
+                runCurrent()
+                assertEquals(1, player.attempts)
+                if (lostFirst) player.gate.lost("wifi")
+                player.gate.available("mobile")
+                if (!lostFirst) player.gate.lost("wifi")
+                player.gate.validationChanged("mobile", true)
+                player.gate.validationChanged("wifi", true)
+                advanceUntilIdle()
+                assertEquals(1, player.attempts)
+                player.fail()
+                player.gate.waiting()
+                assertEquals(1, player.attempts)
+                runCurrent()
+                assertEquals(2, player.attempts)
+                player.fail()
+                player.gate.validationChanged("mobile", true)
+                advanceUntilIdle()
+                assertEquals(2, player.attempts)
+            }
+        }
+    }
+
+    @Test
+    fun lostRouteAndResetCannotTransferAQueuedValidationToAnotherRequest() = runTest {
+        for (reset in listOf(false, true)) {
+            val player = Playback(this)
+            player.gate.available("wifi")
+            player.gate.validationChanged("wifi", true)
+            player.gate.available("mobile")
+            player.gate.validationChanged("mobile", true)
+            if (reset) player.gate.reset() else player.gate.lost("mobile")
+            player.fail()
+            advanceUntilIdle()
+            assertEquals(1, player.attempts)
+            player.gate.available("vpn")
+            player.gate.validationChanged("vpn", true)
+            assertEquals(2, player.attempts)
+        }
+    }
+
+    @Test
+    fun onlyTheLatestReplacementCanOfferOneUnvalidatedFallback() = runTest {
+        val player = Playback(this)
+        player.gate.available("wifi")
+        player.gate.validationChanged("wifi", true)
+        player.gate.available("mobile")
+        player.gate.validationChanged("mobile", true)
+        player.gate.available("vpn")
+        advanceTimeBy(1_501)
+        assertEquals(1, player.attempts)
+        player.fail()
+        runCurrent()
+        assertEquals(2, player.attempts)
+        player.fail()
+        player.gate.validationChanged("mobile", true)
+        advanceTimeBy(60_000)
+        assertEquals(2, player.attempts)
+    }
+
+    @Test
     fun healthyPlaybackManualRecoveryAndCancelledOwnerCannotBeRestarted() = runTest {
         val owner = Job()
         val player = Playback(CoroutineScope(coroutineContext + owner))
