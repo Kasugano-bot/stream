@@ -217,7 +217,7 @@ class LivePlaybackServiceController(
     private val onCloseRoom: () -> Unit = { playerController.stop() },
     scope: CoroutineScope? = null,
     private val roomSession: () -> Long = { 0L },
-    private val deferBackgroundPlayback: (Boolean, Boolean) -> Unit = { _, _ -> }
+    private val reconcileBackgroundPlayback: () -> Unit = { playerController.pause() }
 ) {
     private val appContext: Context = context.applicationContext ?: context
     private val ownsScope: Boolean = scope == null
@@ -315,8 +315,7 @@ class LivePlaybackServiceController(
         val latest = state()
         if (latest.shouldPauseOnRejection(requested, current)) {
             // Home may have trusted this start while Android was still creating the service.
-            deferBackgroundPlayback(latest.wantsPlay, latest.awaitingNetwork)
-            playerController.pause()
+            reconcileBackgroundPlayback()
         }
     }
 
@@ -416,6 +415,7 @@ class LivePlaybackService : Service() {
                 AppLog.w("LiveFGS", "Foreground promotion rejected")
                 // Stop only this launch. A room switch may already have queued a newer start.
                 stopSelf(startId)
+                releaseMediaSession()
                 if (intent?.action == ACTION_STOP_CLOSE_ROOM) {
                     controller?.playerController?.monitor?.mediaControl("notificationStop")
                     controller?.closeRoomFromMediaControl()
