@@ -975,9 +975,11 @@ class StreamPlayerController internal constructor(
         val currentLooper = runCatching { Looper.myLooper() }.getOrNull()
         if (mainLooper != null && currentLooper !== mainLooper) {
             controllerScope.launch {
+                networkRestoreGate.reset()
                 handleNetworkRestoredOnMain()
             }
         } else {
+            networkRestoreGate.reset()
             handleNetworkRestoredOnMain()
         }
     }
