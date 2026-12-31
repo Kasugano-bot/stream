@@ -15,12 +15,13 @@ enum Tab: String, CaseIterable, Identifiable {
     }
 }
 enum Panel: Identifiable {
-    case official(Service,URL), groups, login(Service), filters(Message?), comments, playback, details, history, recordings, updates, logs, keys, restore(Backup), accounts
+    case official(Service, URL), groups, login(Service), filters(Message?), comments, playback, details, history,
+        recordings, updates, logs, keys, restore(Backup), accounts
     var id: String {
         switch self {
-        case .official(let p,_): return p.short+"官方搜索"
+        case .official(let p, _): return p.short + "官方搜索"
         case .groups: return "管理分组"
-        case .login(let p): return p.short+"登录"
+        case .login(let p): return p.short + "登录"
         case .filters: return "弹幕屏蔽"
         case .comments: return "弹幕设置"
         case .playback: return "播放设置"
@@ -62,6 +63,9 @@ enum Panel: Identifiable {
     var pendingRoom: Room?
     var library = Library() {
         didSet {
+            if library.settings.owner != oldValue.settings.owner || library.settings.repo != oldValue.settings.repo {
+                updater.clear()
+            }
             if library.settings != oldValue.settings { player.config = library.settings }
             if ready { scheduleSave() }
         }
@@ -71,10 +75,10 @@ enum Panel: Identifiable {
     @ObservationIgnored private var started = false
     @ObservationIgnored private var readFailed = false
     @ObservationIgnored private var revision: UInt64 = 0
-    @ObservationIgnored private var saving: Task<Void,Never>?
-    @ObservationIgnored private var toastTask: Task<Void,Never>?
-    @ObservationIgnored private var jumpTask: Task<Void,Never>?
-    @ObservationIgnored private var refreshTask: Task<Void,Never>?
+    @ObservationIgnored private var saving: Task<Void, Never>?
+    @ObservationIgnored private var toastTask: Task<Void, Never>?
+    @ObservationIgnored private var jumpTask: Task<Void, Never>?
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var lastRefresh: Date?
     @ObservationIgnored private var refreshToken = UUID()
     @ObservationIgnored private var pendingLink: String?
@@ -92,8 +96,7 @@ enum Panel: Identifiable {
     func start() async {
         guard !started else { return }
         started = true
-        do { library = try await storage.load() }
-        catch {
+        do { library = try await storage.load() } catch {
             readFailed = true
             saveError = "无法读取资料库，已暂停保存以保护原文件。请在「我的」中恢复备份。"
         }
@@ -101,21 +104,20 @@ enum Panel: Identifiable {
         categories.service = library.settings.defaultPlatform
         ready = true
         guard !testing else { return }
-        let pressure = DispatchSource.makeMemoryPressureSource(eventMask:[.warning,.critical],queue:.main)
+        let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
         pressure.setEventHandler { [weak self] in self?.trim() }
         pressure.resume()
         memoryPressure = pressure
-        if let link = pendingLink { pendingLink = nil; openLink(link) }
-        else { discovery.show(in:self) }
+        if let link = pendingLink { pendingLink = nil; openLink(link) } else { discovery.show(in: self) }
         await RunLog.shared.add(.init("启动"))
         if library.settings.autoUpdate {
-            try? await Task.sleep(for:.seconds(2))
-            await updater.check(library.settings,automatic:true)
+            try? await Task.sleep(for: .seconds(2))
+            await updater.check(library.settings, automatic: true)
         }
     }
     func trim() {
         ArtCache.shared.clear()
-        player.chat.stage?.reset(clearCache:true)
+        player.chat.stage?.reset(clearCache: true)
         Task { await CatalogCache.shared.clear() }
         if !searching { results.clear() }
         if category == nil { categoryRooms.clear() }
@@ -126,18 +128,18 @@ enum Panel: Identifiable {
         toast = value
         toastTask?.cancel()
         toastTask = Task { [weak self] in
-            do { try await Task.sleep(for:.seconds(3)) } catch { return }
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
             self?.toast = ""
         }
     }
     func copy(_ text: String, success: String = "已复制") {
         NSPasteboard.general.clearContents()
-        if NSPasteboard.general.setString(text,forType:.string) { notify(success) }
+        if NSPasteboard.general.setString(text, forType: .string) { notify(success) }
     }
     func bringBack() {
         window?.deminiaturize(nil)
         window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps:true)
+        NSApp.activate(ignoringOtherApps: true)
     }
     func fullScreen() { window?.toggleFullScreen(nil) }
     private func leaveFullScreenIfNeeded() {
@@ -156,14 +158,15 @@ enum Panel: Identifiable {
         revision &+= 1
         saving?.cancel()
         saving = Task { [weak self] in
-            do { try await Task.sleep(for:.milliseconds(300)) } catch { return }
+            do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
             await self?.persist()
         }
     }
     func persist() async {
         guard ready && !readFailed, revision > 0 else { return }
-        do { try await storage.save(library,revision:revision); saveError = "" }
-        catch { saveError = "未能保存更改。"+error.localizedDescription }
+        do { try await storage.save(library, revision: revision); saveError = "" } catch {
+            saveError = "未能保存更改。" + error.localizedDescription
+        }
     }
     func shutdown() async {
         player.close()
@@ -171,7 +174,7 @@ enum Panel: Identifiable {
         refreshTask?.cancel()
         saving?.cancel()
         await persist()
-        while player.saving { try? await Task.sleep(for:.milliseconds(50)) }
+        while player.saving { try? await Task.sleep(for: .milliseconds(50)) }
     }
     func show(_ tab: Tab) {
         if player.locked { return }
@@ -183,10 +186,10 @@ enum Panel: Identifiable {
         if !ready || testing { return }
         switch tab {
         case .discover:
-            if discovery.items.isEmpty { discovery.show(in:self,service:selectedPlatform) }
+            if discovery.items.isEmpty { discovery.show(in: self, service: selectedPlatform) }
         case .categories:
-            if category == nil { categories.load(in:self) }
-        case .follows: refreshFollows(manual:false)
+            if category == nil { categories.load(in: self) }
+        case .follows: refreshFollows(manual: false)
         case .profile: break
         }
     }
@@ -194,11 +197,14 @@ enum Panel: Identifiable {
         if sheet != nil { sheet = nil; return }
         if player.locked { player.locked = false; return }
         if player.room != nil {
-            if player.theater { toggleTheater() }
-            else { player.close() }
-        } else if searching { searching = false; jumpTask?.cancel() }
-        else if activeTab == .categories && category != nil { category = nil; categoryRooms.clear() }
-        else { show(.discover) }
+            if player.theater { toggleTheater() } else { player.close() }
+        } else if searching {
+            searching = false; jumpTask?.cancel()
+        } else if activeTab == .categories && category != nil {
+            category = nil; categoryRooms.clear()
+        } else {
+            show(.discover)
+        }
     }
     func open(_ room: Room) {
         guard ready else { pendingLink = room.address; return }
@@ -213,8 +219,7 @@ enum Panel: Identifiable {
     }
     func openLink(_ link: String) {
         if !ready { pendingLink = link; return }
-        if let room = Room.jump(link) { open(room); bringBack() }
-        else { notify("无法识别这个直播间地址") }
+        if let room = Room.jump(link) { open(room); bringBack() } else { notify("无法识别这个直播间地址") }
     }
     func search() {
         guard !player.locked else { return }
@@ -232,47 +237,69 @@ enum Panel: Identifiable {
         jumpTask = Task { [weak self] in
             guard let self else { return }
             do {
-                if let room = try await Endpoint.resolveJump(value,fallback:direct ? service ?? library.settings.defaultPlatform : nil) {
+                if let room = try await Endpoint.resolveJump(
+                    value, fallback: direct ? service ?? library.settings.defaultPlatform : nil)
+                {
                     if !Task.isCancelled { open(room) }
                 } else if !Task.isCancelled {
-                    if direct { notify("未识别房间号，可用「平台名 房间号」直达") }
-                    else if value.contains("://") { notify("未识别此链接") }
-                    else { results.show(in:self,service:service,query:value,refresh:true) }
+                    if direct {
+                        notify("未识别房间号，可用「平台名 房间号」直达")
+                    } else if value.contains("://") {
+                        notify("未识别此链接")
+                    } else {
+                        results.show(in: self, service: service, query: value, refresh: true)
+                    }
                 }
             } catch { if !Task.isCancelled { notify(error.localizedDescription) } }
         }
     }
     func enter(_ value: Category) {
         category = value
-        categoryRooms.show(in:self,service:value.platform,category:value)
+        categoryRooms.show(in: self, service: value.platform, category: value)
     }
     func toggleFavorite(_ value: Category) {
         if library.favorites.contains(where: { $0.id == value.id }) {
             library.favorites.removeAll { $0.id == value.id }
             notify("已取消收藏分区")
-        } else { library.favorites.insert(value,at:0); notify("已收藏分区") }
+        } else {
+            library.favorites.insert(value, at: 0); notify("已收藏分区")
+        }
     }
     func pin(_ room: Room) {
-        if let i = library.follows.firstIndex(where:{ $0.matches(room) }) { library.follows[i].isPinned.toggle() }
+        if let i = library.follows.firstIndex(where: { $0.matches(room) }) { library.follows[i].isPinned.toggle() }
     }
     func assign(_ room: Room, _ groupID: String) {
-        guard let room = library.followed(room), let i = library.groups.firstIndex(where: { $0.id == groupID }) else { return }
-        if library.groups[i].keys.contains(room.id) { library.groups[i].keys.remove(room.id) }
-        else { library.groups[i].keys.insert(room.id) }
+        guard let room = library.followed(room), let i = library.groups.firstIndex(where: { $0.id == groupID }) else {
+            return
+        }
+        if library.groups[i].keys.contains(room.id) {
+            library.groups[i].keys.remove(room.id)
+        } else {
+            library.groups[i].keys.insert(room.id)
+        }
     }
     func refresh() {
-        if player.room != nil { player.reload() }
-        else if searching { if !searchText.trimmed.isEmpty { submit() } }
-        else if activeTab == .discover { discovery.show(in:self,service:selectedPlatform,refresh:true) }
-        else if activeTab == .follows { refreshFollows(manual:true) }
-        else if activeTab == .categories {
-            if let category { categoryRooms.show(in:self,service:category.platform,category:category,refresh:true) }
-            else { categories.load(in:self,refresh:true) }
-        } else { Task { await accounts.refresh() } }
+        if player.room != nil {
+            player.reload()
+        } else if searching {
+            if !searchText.trimmed.isEmpty { submit() }
+        } else if activeTab == .discover {
+            discovery.show(in: self, service: selectedPlatform, refresh: true)
+        } else if activeTab == .follows {
+            refreshFollows(manual: true)
+        } else if activeTab == .categories {
+            if let category {
+                categoryRooms.show(in: self, service: category.platform, category: category, refresh: true)
+            } else {
+                categories.load(in: self, refresh: true)
+            }
+        } else {
+            Task { await accounts.refresh() }
+        }
     }
     func refreshFollows(manual: Bool) {
         let rooms = library.follows
-        guard !refreshing,!rooms.isEmpty else { return }
+        guard !refreshing, !rooms.isEmpty else { return }
         let interval = library.settings.refreshInterval
         if !manual && (interval == 0 || (lastRefresh?.timeIntervalSinceNow ?? -1e10) > -Double(interval)) { return }
         refreshing = true
@@ -282,25 +309,25 @@ enum Panel: Identifiable {
             guard let self else { return }
             defer { if refreshToken == token { refreshing = false } }
             let auth = await accounts.endpoints(Set(rooms.map(\.platform)))
-            var changes = [String:Room]()
-            await withTaskGroup(of:(String,Room?).self) { group in
-                for (i,r) in rooms.enumerated() {
+            var changes = [String: Room]()
+            await withTaskGroup(of: (String, Room?).self) { group in
+                for (i, r) in rooms.enumerated() {
                     guard !Task.isCancelled else { group.cancelAll(); break }
-                    if i >= 5, let (key,value) = await group.next() { changes[key] = value }
+                    if i >= 5, let (key, value) = await group.next() { changes[key] = value }
                     group.addTask {
-                        guard !Task.isCancelled else { return (r.id,nil) }
-                        let updated = try? await auth[r.platform]?.broadcast(r,detailsOnly:true)
-                        return (r.id,updated?.room)
+                        guard !Task.isCancelled else { return (r.id, nil) }
+                        let updated = try? await auth[r.platform]?.broadcast(r, detailsOnly: true)
+                        return (r.id, updated?.room)
                     }
                 }
-                for await (key,value) in group { changes[key] = value }
+                for await (key, value) in group { changes[key] = value }
             }
             guard !Task.isCancelled && refreshToken == token else { return }
             var updated = library.follows
             for i in updated.indices {
                 if var fresh = changes[updated[i].id] {
                     fresh.isPinned = updated[i].isPinned
-                    updated[i] = updated[i].refreshed(by:fresh)
+                    updated[i] = updated[i].refreshed(by: fresh)
                 }
             }
             if updated != library.follows { library.follows = updated }
@@ -316,27 +343,28 @@ enum Panel: Identifiable {
         let snapshot = library
         Task {
             do {
-                try await Task.detached { try snapshot.export().write(to:url,options:.atomic) }.value
+                try await Task.detached { try snapshot.export().write(to: url, options: .atomic) }.value
                 notify("已导出备份，不含账号凭证")
             } catch { notify(error.localizedDescription) }
         }
     }
     func importBackup() {
         let chooser = NSOpenPanel()
-        chooser.allowedContentTypes = [.json,.plainText,.data]
+        chooser.allowedContentTypes = [.json, .plainText, .data]
         guard chooser.runModal() == .OK, let url = chooser.url else { return }
         Task {
-            do { let backup = try await Task.detached { try Backup.read(url) }.value; sheet = .restore(backup) }
-            catch { notify(error.localizedDescription) }
+            do { let backup = try await Task.detached { try Backup.read(url) }.value; sheet = .restore(backup) } catch {
+                notify(error.localizedDescription)
+            }
         }
     }
-    func restore(_ backup: Backup,merge: Bool) async throws {
-        let restored = try library.restoring(backup,merge:merge)
+    func restore(_ backup: Backup, merge: Bool) async throws {
+        let restored = try library.restoring(backup, merge: merge)
         refreshTask?.cancel()
         saving?.cancel()
         revision &+= 1
         let current = revision
-        try await storage.save(restored,revision:current)
+        try await storage.save(restored, revision: current)
         readFailed = false
         saveError = ""
         library = restored

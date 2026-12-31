@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "indentation": { "spaces": 4 },
+  "lineLength": 120,
+  "indentConditionalCompilationBlocks": false,
+  "prioritizeKeepingFunctionOutputTogether": true,
+  "lineBreakAroundMultilineExpressionChainComponents": true,
+  "rules": {
+    "UseSynthesizedInitializer": false
+  }
+}

@@ -33,7 +33,9 @@ build_mac() {
   plutil -lint "$contents/Info.plist"
   swift macos/Tools/AppIcon.swift "$staging/PureStream.iconset"
   iconutil -c icns "$staging/PureStream.iconset" -o "$contents/Resources/PureStream.icns"
-  cp app/src/phone/assets/{regions.psip,ip2region-LICENSE.txt} "$contents/Resources/"
+  xcrun swiftc -O -parse-as-library macos/Sources/Core/{Binary,Models,JSON}.swift macos/Tools/PackRegions.swift -o "$staging/PackRegions"
+  "$staging/PackRegions" app/src/phone/assets/regions.psip "$contents/Resources/regions.psip"
+  cp app/src/phone/assets/ip2region-LICENSE.txt "$contents/Resources/"
   cp LICENSE "$contents/Resources/"
   local identity=${PURESTREAM_MAC_IDENTITY:--}
   if [[ "$identity" == - ]]; then
@@ -62,7 +64,13 @@ build_mac() {
 case "$action" in
   compare-ui|profile)
     xcrun swiftc "${options[@]}" -Osize -whole-module-optimization -target "$host-apple-macosx14.0" -D TESTING "${sources[@]}" macos/Tests/*.swift -o "$build/Measure"
-    if [[ $action == profile ]]; then exec "$build/Measure" resources "$@"; fi
+    if [[ $action == profile ]]; then
+      if [[ ${1:-} == --fixture ]]; then
+        shift
+        exec python3 macos/Tests/stream_fixture.py --optimized "$@"
+      fi
+      exec "$build/Measure" resources "$@"
+    fi
     exec python3 macos/Benchmarks/ui.py "$build/Measure" "$@" ;;
   compare) exec python3 macos/Benchmarks/compare.py ;;
   test) test_mac "$@" ;;

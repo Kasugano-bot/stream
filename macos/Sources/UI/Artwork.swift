@@ -4,39 +4,47 @@ import ImageIO
 /// Do not retain full-resolution cover images or decode them on the UI thread.
 final class ArtCache: @unchecked Sendable {
     static let shared = ArtCache()
-    private let cache = NSCache<NSString,NSImage>()
+    private let cache = NSCache<NSString, NSImage>()
     private let workers = OperationQueue()
     init() {
         cache.countLimit = 180
-        cache.totalCostLimit = 26*1024*1024
+        cache.totalCostLimit = 26 * 1024 * 1024
         workers.name = "PureStream.thumbnails"
         workers.maxConcurrentOperationCount = 3
         workers.qualityOfService = .userInitiated
     }
     func clear() { cache.removeAllObjects() }
-    func get(_ key: String) -> NSImage? { cache.object(forKey:key as NSString) }
-    func image(for path: String,pixels: Int) async -> NSImage? {
-        let cacheKey = "\(pixels)|"+path
+    func get(_ key: String) -> NSImage? { cache.object(forKey: key as NSString) }
+    func image(for path: String, pixels: Int) async -> NSImage? {
+        let cacheKey = "\(pixels)|" + path
         if let image = get(cacheKey) { return image }
         guard let url = path.https, !Task.isCancelled else { return nil }
-        var headers = ["Accept":"image/webp,image/*"]
-        if let host = url.host,host.hasSuffix(".hdslb.com") { headers["Referer"] = Service.bilibili.root+"/" }
-        guard let reply = try? await HTTP.shared.fetch(url,headers:headers,timeout:7,limit:3*1024*1024), !Task.isCancelled else { return nil }
+        var headers = ["Accept": "image/webp,image/*"]
+        if let host = url.host, host.hasSuffix(".hdslb.com") { headers["Referer"] = Service.bilibili.root + "/" }
+        guard let reply = try? await HTTP.shared.fetch(url, headers: headers, timeout: 7, limit: 3 * 1024 * 1024),
+            !Task.isCancelled
+        else { return nil }
         return await withCheckedContinuation { continuation in
             workers.addOperation { [self] in
-                guard let source = CGImageSourceCreateWithData(reply.bytes as CFData,
-                    [kCGImageSourceShouldCache:false] as CFDictionary),
-                      let cg = CGImageSourceCreateThumbnailAtIndex(source,0,[
-                            kCGImageSourceCreateThumbnailFromImageAlways:true,
-                            kCGImageSourceThumbnailMaxPixelSize:pixels,
-                            kCGImageSourceCreateThumbnailWithTransform:true,
-                            kCGImageSourceShouldCacheImmediately:true] as CFDictionary) else {
-                    continuation.resume(returning:nil)
+                guard
+                    let source = CGImageSourceCreateWithData(
+                        reply.bytes as CFData,
+                        [kCGImageSourceShouldCache: false] as CFDictionary),
+                    let cg = CGImageSourceCreateThumbnailAtIndex(
+                        source, 0,
+                        [
+                            kCGImageSourceCreateThumbnailFromImageAlways: true,
+                            kCGImageSourceThumbnailMaxPixelSize: pixels,
+                            kCGImageSourceCreateThumbnailWithTransform: true,
+                            kCGImageSourceShouldCacheImmediately: true,
+                        ] as CFDictionary)
+                else {
+                    continuation.resume(returning: nil)
                     return
                 }
-                let result = NSImage(cgImage:cg,size:NSSize(width:cg.width,height:cg.height))
-                cache.setObject(result,forKey:cacheKey as NSString,cost:cg.bytesPerRow*cg.height)
-                continuation.resume(returning:result)
+                let result = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+                cache.setObject(result, forKey: cacheKey as NSString, cost: cg.bytesPerRow * cg.height)
+                continuation.resume(returning: result)
             }
         }
     }
@@ -47,7 +55,7 @@ struct Artwork: View {
     var pixels: Int = 480
     var symbol = "play.tv.fill"
     @LocalState private var image: NSImage?
-    init(_ path: String,pixels: Int = 480,symbol: String = "play.tv.fill") {
+    init(_ path: String, pixels: Int = 480, symbol: String = "play.tv.fill") {
         self.path = path
         self.pixels = pixels
         self.symbol = symbol
@@ -56,21 +64,24 @@ struct Artwork: View {
         ZStack {
             Color.secondary.opacity(0.09)
             if let image {
-                Color.clear.overlay {
-                    Image(nsImage:image).resizable().interpolation(.medium).scaledToFill()
-                }.clipped()
+                Color.clear
+                    .overlay {
+                        Image(nsImage: image).resizable().interpolation(.medium).scaledToFill()
+                    }
+                    .clipped()
             } else {
-                Image(systemName:symbol).resizable().scaledToFit()
-                    .frame(maxWidth:CGFloat(min(34,pixels/4)),maxHeight:CGFloat(min(34,pixels/4)))
+                Image(systemName: symbol).resizable().scaledToFit()
+                    .frame(maxWidth: CGFloat(min(34, pixels / 4)), maxHeight: CGFloat(min(34, pixels / 4)))
                     .foregroundStyle(.secondary.opacity(0.42))
             }
         }
-        .task(id:path) {
-            image = ArtCache.shared.get("\(pixels)|"+path)
+        .task(id: path) {
+            image = ArtCache.shared.get("\(pixels)|" + path)
             if image == nil, !path.isEmpty {
-                let loaded = await ArtCache.shared.image(for:path,pixels:pixels)
+                let loaded = await ArtCache.shared.image(for: path, pixels: pixels)
                 if !Task.isCancelled { image = loaded }
             }
-        }.accessibilityHidden(true)
+        }
+        .accessibilityHidden(true)
     }
 }

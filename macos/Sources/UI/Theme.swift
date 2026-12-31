@@ -6,25 +6,27 @@ typealias LocalState<Value> = SwiftUI.State<Value>
 
 extension Color {
     init(rgb: Int) {
-        self.init(.sRGB,red:Double((rgb >> 16) & 255)/255,green:Double((rgb >> 8) & 255)/255,blue:Double(rgb & 255)/255)
+        self.init(
+            .sRGB, red: Double((rgb >> 16) & 255) / 255, green: Double((rgb >> 8) & 255) / 255,
+            blue: Double(rgb & 255) / 255)
     }
 }
 struct Palette {
     let dark: Bool
     let black: Bool
     let dynamic: Bool
-    var accent: Color { dynamic ? Color(nsColor:.controlAccentColor) : Color(rgb:dark ? 0xbac3ff : 0x3e4ade) }
-    var accentText: Color { dynamic ? accent : Color(rgb:dark ? 0xe0e2ff : 0x050f5c) }
-    var selected: Color { dynamic ? accent.opacity(dark ? 0.23 : 0.16) : Color(rgb:dark ? 0x2734be : 0xe0e2ff) }
-    var background: Color { black ? .black : Color(rgb:dark ? 0x0e111a : 0xf8f9ff) }
-    var surface: Color { black ? Color(rgb:0x111111) : Color(rgb:dark ? 0x1a1e28 : 0xffffff) }
-    var inset: Color { black ? Color(rgb:0x1d1d1d) : Color(rgb:dark ? 0x232735 : 0xecedf8) }
-    var rail: Color { black ? .black : Color(rgb:dark ? 0x141721 : 0xf2f3fd) }
-    var secondary: Color { Color(rgb:dark ? 0xb4b9cd : 0x555a6b) }
+    var accent: Color { dynamic ? Color(nsColor: .controlAccentColor) : Color(rgb: dark ? 0xbac3ff : 0x3e4ade) }
+    var accentText: Color { dynamic ? accent : Color(rgb: dark ? 0xe0e2ff : 0x050f5c) }
+    var selected: Color { dynamic ? accent.opacity(dark ? 0.23 : 0.16) : Color(rgb: dark ? 0x2734be : 0xe0e2ff) }
+    var background: Color { black ? .black : Color(rgb: dark ? 0x0e111a : 0xf8f9ff) }
+    var surface: Color { black ? Color(rgb: 0x111111) : Color(rgb: dark ? 0x1a1e28 : 0xffffff) }
+    var inset: Color { black ? Color(rgb: 0x1d1d1d) : Color(rgb: dark ? 0x232735 : 0xecedf8) }
+    var rail: Color { black ? .black : Color(rgb: dark ? 0x141721 : 0xf2f3fd) }
+    var secondary: Color { Color(rgb: dark ? 0xb4b9cd : 0x555a6b) }
     var line: Color { Color.primary.opacity(dark ? 0.12 : 0.07) }
 }
 private struct PaletteKey: EnvironmentKey {
-    static let defaultValue = Palette(dark:false,black:false,dynamic:false)
+    static let defaultValue = Palette(dark: false, black: false, dynamic: false)
 }
 extension EnvironmentValues {
     var palette: Palette {
@@ -43,20 +45,21 @@ struct Glyph: View {
     let symbol: String
     let title: String
     var size: CGFloat
-    let action: ()->Void
+    let action: () -> Void
     @LocalState private var hover = false
-    init(_ symbol: String,_ title: String,size: CGFloat = 16,action: @escaping ()->Void) {
+    init(_ symbol: String, _ title: String, size: CGFloat = 16, action: @escaping () -> Void) {
         self.symbol = symbol
         self.title = title
         self.size = size
         self.action = action
     }
     var body: some View {
-        Button(action:action) {
-            Image(systemName:symbol).font(.system(size:size,weight:.medium))
-                .frame(width:size+18,height:size+18)
-                .background(.primary.opacity(hover ? 0.09 : 0),in:Circle())
-        }.buttonStyle(TapStyle()).onHover { hover = $0 }.accessibilityLabel(title).help(title)
+        Button(action: action) {
+            Image(systemName: symbol).font(.system(size: size, weight: .medium))
+                .frame(width: size + 18, height: size + 18)
+                .background(.primary.opacity(hover ? 0.09 : 0), in: Circle())
+        }
+        .buttonStyle(TapStyle()).onHover { hover = $0 }.accessibilityLabel(title).help(title)
     }
 }
 struct Chip: View {
@@ -64,43 +67,45 @@ struct Chip: View {
     let title: String
     var symbol = ""
     var active: Bool
-    let action: ()->Void
+    let action: () -> Void
     @LocalState private var over = false
-    init(_ title: String,symbol: String = "",active: Bool,action: @escaping ()->Void) {
+    init(_ title: String, symbol: String = "", active: Bool, action: @escaping () -> Void) {
         self.title = title
         self.symbol = symbol
         self.active = active
         self.action = action
     }
     var body: some View {
-        Button(action:action) {
-            HStack(spacing:5) {
-                if !symbol.isEmpty { Image(systemName:symbol).font(.system(size:12,weight:.medium)) }
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if !symbol.isEmpty { Image(systemName: symbol).font(.system(size: 12, weight: .medium)) }
                 Text(title).lineLimit(1)
             }
-            .font(.system(size:13,weight:active ? .semibold : .medium))
+            .font(.system(size: 13, weight: active ? .semibold : .medium))
             .foregroundStyle(active ? theme.accentText : over ? Color.primary : theme.secondary)
-            .padding(.horizontal,15).frame(height:32)
-            .background(active ? theme.selected : over ? theme.inset : theme.inset.opacity(0.65),in:Capsule())
-        }.buttonStyle(TapStyle()).fixedSize().onHover { over = $0 }
-            .accessibilityAddTraits(active ? .isSelected : [])
+            .padding(.horizontal, 15).frame(height: 32)
+            .background(active ? theme.selected : over ? theme.inset : theme.inset.opacity(0.65), in: Capsule())
+        }
+        .buttonStyle(TapStyle()).fixedSize().onHover { over = $0 }
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
 }
 struct ServicesBar: View {
     let selected: Service?
     var first: String? = "精选"
     var symbol = "sparkles"
-    let change: (Service?)->Void
+    let change: (Service?) -> Void
     var body: some View {
         ScrollViewReader { scroller in
-            ScrollView(.horizontal,showsIndicators:false) {
-                HStack(spacing:8) {
-                    if let first { Chip(first,symbol:symbol,active:selected == nil) { change(nil) }.id("") }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    if let first { Chip(first, symbol: symbol, active: selected == nil) { change(nil) }.id("") }
                     ForEach(Service.allCases) { item in
-                        Chip(item.short,active:selected == item) { change(item) }.id(item.id)
+                        Chip(item.short, active: selected == item) { change(item) }.id(item.id)
                     }
                 }
-            }.onChange(of:selected,initial:true) { _,p in scroller.scrollTo(p?.id ?? "") }
+            }
+            .onChange(of: selected, initial: true) { _, p in scroller.scrollTo(p?.id ?? "") }
         }
     }
 }
@@ -109,68 +114,79 @@ struct Placeholder: View {
     let title: String
     var detail = ""
     var label = ""
-    var action: (()->Void)?
+    var action: (() -> Void)?
     @Environment(\.palette) private var theme
     var body: some View {
-        VStack(spacing:14) {
-            Image(systemName:symbol).font(.system(size:36,weight:.light)).foregroundStyle(theme.accent)
-                .frame(width:74,height:74).background(theme.selected.opacity(0.7),in:Circle())
+        VStack(spacing: 14) {
+            Image(systemName: symbol).font(.system(size: 36, weight: .light)).foregroundStyle(theme.accent)
+                .frame(width: 74, height: 74).background(theme.selected.opacity(0.7), in: Circle())
             Text(title).font(.title3.bold())
-            if !detail.isEmpty { Text(detail).multilineTextAlignment(.center).foregroundStyle(.secondary).lineSpacing(3) }
-            if let action { Button(label,action:action).controlSize(.large).buttonStyle(.borderedProminent) }
-        }.padding(18).frame(maxWidth:.infinity,maxHeight:.infinity)
+            if !detail.isEmpty {
+                Text(detail).multilineTextAlignment(.center).foregroundStyle(.secondary).lineSpacing(3)
+            }
+            if let action { Button(label, action: action).controlSize(.large).buttonStyle(.borderedProminent) }
+        }
+        .padding(18).frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 struct SearchBar: View {
     @Environment(Store.self) private var store
     @Environment(\.palette) private var theme
     var body: some View {
-        Button(action:store.search) {
-            HStack(spacing:10) {
-                Image(systemName:"magnifyingglass").font(.system(size:15,weight:.medium))
+        Button(action: store.search) {
+            HStack(spacing: 10) {
+                Image(systemName: "magnifyingglass").font(.system(size: 15, weight: .medium))
                 Text("搜索主播、房间号或链接").lineLimit(1)
                 Spacer()
-                Text("⌘ K").font(.system(size:11,weight:.medium)).padding(.horizontal,6).padding(.vertical,3)
-                    .background(theme.surface,in:RoundedRectangle(cornerRadius:5))
-            }.padding(.horizontal,14).frame(height:38).foregroundStyle(theme.secondary)
-                .background(theme.inset,in:Capsule())
-        }.buttonStyle(TapStyle()).frame(maxWidth:400)
+                Text("⌘ K").font(.system(size: 11, weight: .medium)).padding(.horizontal, 6).padding(.vertical, 3)
+                    .background(theme.surface, in: RoundedRectangle(cornerRadius: 5))
+            }
+            .padding(.horizontal, 14).frame(height: 38).foregroundStyle(theme.secondary)
+            .background(theme.inset, in: Capsule())
+        }
+        .buttonStyle(TapStyle()).frame(maxWidth: 400)
     }
 }
-struct Header<Actions:View>: View {
+struct Header<Actions: View>: View {
     let title: String
-    var back: (()->Void)?
-    @ViewBuilder var actions: ()->Actions
+    var back: (() -> Void)?
+    @ViewBuilder var actions: () -> Actions
     var body: some View {
-        HStack(spacing:10) {
-            if let back { Glyph("chevron.backward","返回",action:back) }
-            Text(title).font(.system(size:23,weight:.bold)).lineLimit(1).layoutPriority(1)
-            Spacer(minLength:6)
+        HStack(spacing: 10) {
+            if let back { Glyph("chevron.backward", "返回", action: back) }
+            Text(title).font(.system(size: 23, weight: .bold)).lineLimit(1).layoutPriority(1)
+            Spacer(minLength: 6)
             actions()
-        }.frame(height:44)
+        }
+        .frame(height: 44)
     }
 }
 struct BrandMark: View {
     var size: CGFloat = 34
-    private static let icon = Bundle.main.url(forResource:"PureStream",withExtension:"icns").flatMap(NSImage.init(contentsOf:))
+    private static let icon = Bundle.main.url(forResource: "PureStream", withExtension: "icns")
+        .flatMap(NSImage.init(contentsOf:))
     var body: some View {
         Group {
             if let icon = Self.icon {
-                Image(nsImage:icon).resizable().scaledToFit().scaleEffect(1.16)
+                Image(nsImage: icon).resizable().scaledToFit().scaleEffect(1.16)
             } else {
                 ZStack {
-                    RoundedRectangle(cornerRadius:size*0.26).fill(Color(rgb:0x14203e))
-                    Image(systemName:"play.circle").font(.system(size:size*0.67,weight:.medium)).foregroundStyle(.cyan)
+                    RoundedRectangle(cornerRadius: size * 0.26).fill(Color(rgb: 0x14203e))
+                    Image(systemName: "play.circle").font(.system(size: size * 0.67, weight: .medium))
+                        .foregroundStyle(.cyan)
                 }
             }
-        }.frame(width:size,height:size).accessibilityHidden(true)
+        }
+        .frame(width: size, height: size).accessibilityHidden(true)
     }
 }
 struct SectionHeading: View {
     let title: String
     @Environment(\.palette) private var theme
     var body: some View {
-        HStack { Text(title).font(.system(size:15,weight:.semibold)).foregroundStyle(theme.accent); Spacer() }
+        HStack {
+            Text(title).font(.system(size: 15, weight: .semibold)).foregroundStyle(theme.accent); Spacer()
+        }
     }
 }
 struct Toast: View {
@@ -178,8 +194,8 @@ struct Toast: View {
     var body: some View {
         if !value.isEmpty {
             Text(value).foregroundStyle(.white).font(.callout.weight(.medium))
-                .padding(.vertical,11).padding(.horizontal,20).background(.black.opacity(0.84),in:Capsule())
-                .frame(maxWidth:560).padding(.bottom,20).allowsHitTesting(false)
+                .padding(.vertical, 11).padding(.horizontal, 20).background(.black.opacity(0.84), in: Capsule())
+                .frame(maxWidth: 560).padding(.bottom, 20).allowsHitTesting(false)
         }
     }
 }

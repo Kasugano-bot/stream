@@ -125,6 +125,20 @@ def origin(repo):
         require(value.returncode == 1, f"不允许自定义 {key}")
 
 
+def apk_signer(report, *, legacy):
+    # Build Tools 37 prints "V3.0 Signer:" where older tools use "Signer #1".
+    # Never confuse the public key fingerprint or SourceStamp with the certificate.
+    for scheme in ((1, 2, 3) if legacy else (3,)):
+        require(re.search(rf"^Verified using v{scheme} scheme .*: true$", report, re.MULTILINE),
+                f"缺少 APK V{scheme} 签名")
+    require("CN=Android Debug" not in report, "不允许 Android 调试签名")
+    require(re.findall(r"^Number of signers: (\d+)$", report, re.MULTILINE) == ["1"], "只接受单一签名者")
+    identities = re.findall(r"^(?:Signer #1|V3\.0 Signer:) certificate SHA-256 digest: ([0-9a-fA-F]{64})$",
+                            report, re.MULTILINE)
+    require(len(identities) == 1, "无法确定唯一的 APK 证书指纹")
+    return identities[0].lower()
+
+
 def local_checks(tag, code, folder):
     """Revalidate immutable staged bytes immediately before upload."""
     env = os.environ.copy()
@@ -142,11 +156,7 @@ def local_checks(tag, code, folder):
         run(tools / "zipalign", "-c", "-P", "16", "4", path)
         report = run(tools / "apksigner", "verify", "--verbose", "--print-certs", path,
                      env=env, stdout=subprocess.PIPE, text=True).stdout
-        require(re.search(r"Verified using v3 scheme .*: true", report), "缺少 APK V3 签名")
-        require("CN=Android Debug" not in report, "不允许 Android 调试签名")
-        identities = re.findall(r"^Signer #1 certificate SHA-256 digest: ([0-9a-fA-F]{64})$", report, re.MULTILINE)
-        require(len(identities) == 1, "APK 签名身份不唯一")
-        signers.append(identities[0])
+        signers.append(apk_signer(report, legacy=bool(suffix)))
     require(signers[0] == signers[1], "两个 Android 版本使用了不同签名")
     with tempfile.TemporaryDirectory(prefix="verify-", dir=folder) as directory:
         package = folder / products(tag)[-1]

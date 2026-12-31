@@ -79,6 +79,19 @@ class SuiteTests(TestCase):
         self.assertEqual(sum(n.endswith(".apk") for n in self.names), 2)
         self.assertEqual(sum(n.endswith(".sha256") for n in self.files), 3)
 
+    def test_apksigner_37_and_legacy(self):
+        report = "".join(f"Verified using v{n} scheme (test): true\n" for n in (1, 2, 3))
+        report += "Number of signers: 1\nV3.0 Signer: certificate SHA-256 digest: " + "B0" * 32
+        report += "\nV3.0 Signer: public key SHA-256 digest: " + "c" * 64 + "\n"
+        for style in (report, report.replace("V3.0 Signer:", "Signer #1")):
+            self.assertEqual(suite.apk_signer(style, legacy=True), "b0" * 32)
+        for bad in [report + report, report.replace("signers: 1", "signers: 2"),
+                    report.replace("certificate", "public key"), report + "CN=Android Debug",
+                    report.replace("v3 scheme", "v3.1 scheme"), report.replace("v1 scheme", "v9 scheme")]:
+            with self.assertRaises(suite.Failure):
+                suite.apk_signer(bad, legacy=True)
+        self.assertEqual(suite.apk_signer(report.replace("v1 scheme", "v9 scheme"), legacy=False), "b0" * 32)
+
     def test_bad_checksum(self):
         for name in self.names:
             path = self.folder / (name + ".sha256")

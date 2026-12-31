@@ -7,10 +7,12 @@ struct CaptureResult: Sendable {
     static func nextFile(_ room: Room, ext: String) throws -> URL {
         try Paths.make(Paths.movies)
         let formatter = DateFormatter()
-        formatter.locale = Locale(identifier:"en_US_POSIX")
+        formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd HH.mm.ss"
-        let clean = room.name.components(separatedBy:CharacterSet(charactersIn:"/:\\").union(.controlCharacters)).joined(separator:"-")
-        let name = "\(formatter.string(from:Date())) \(room.platform.short) \(clean.prefix(30)) \(UUID().uuidString.prefix(5))"
+        let clean = room.name.components(separatedBy: CharacterSet(charactersIn: "/:\\").union(.controlCharacters))
+            .joined(separator: "-")
+        let name =
+            "\(formatter.string(from:Date())) \(room.platform.short) \(clean.prefix(30)) \(UUID().uuidString.prefix(5))"
         return Paths.movies.appendingPathComponent(name).appendingPathExtension(ext)
     }
 }
@@ -18,7 +20,7 @@ struct CaptureResult: Sendable {
 /// Feed the original CoreMedia packets to an MP4 muxer. Writes never block the
 /// transport delegate. Backpressure is bounded by bytes AND number of frames.
 final class MovieCapture: @unchecked Sendable {
-    private let queue = DispatchQueue(label:"PureStream.recorder",qos:.utility)
+    private let queue = DispatchQueue(label: "PureStream.recorder", qos: .utility)
     private let lock = NSLock()
     private var pending = 0, pendingBytes = 0, closed = false, dropped = false, missingReference = false
     private let destination: URL
@@ -36,15 +38,15 @@ final class MovieCapture: @unchecked Sendable {
     private var startupBytes = 0
     private var failed = false
 
-    private let didWrite: @Sendable ()->Void
-    init(file: URL,didWrite: @escaping @Sendable ()->Void = {}) {
+    private let didWrite: @Sendable () -> Void
+    init(file: URL, didWrite: @escaping @Sendable () -> Void = {}) {
         destination = file
         self.didWrite = didWrite
     }
     func offer(_ frame: MediaFrame, audioHint: CMAudioFormatDescription?) {
         lock.withLock {
             guard !closed else { return }
-            if pending >= 480 || pendingBytes + frame.bytes > 12*1024*1024 {
+            if pending >= 480 || pendingBytes + frame.bytes > 12 * 1024 * 1024 {
                 dropped = true
                 if frame.video { missingReference = true }
                 return
@@ -56,8 +58,12 @@ final class MovieCapture: @unchecked Sendable {
             pending += 1
             pendingBytes += frame.bytes
             queue.async { [self] in
-                defer { lock.withLock { pending -= 1; pendingBytes -= frame.bytes } }
-                autoreleasepool { process(frame,audioHint:audioHint) }
+                defer {
+                    lock.withLock {
+                        pending -= 1; pendingBytes -= frame.bytes
+                    }
+                }
+                autoreleasepool { process(frame, audioHint: audioHint) }
             }
         }
     }
@@ -68,7 +74,7 @@ final class MovieCapture: @unchecked Sendable {
             // Some encoders place the AAC header immediately AFTER the first keyframe.
             queued.append(frame)
             startupBytes += frame.bytes
-            if audioHint == nil && queued.count < 90 && startupBytes < 6*1024*1024 { return }
+            if audioHint == nil && queued.count < 90 && startupBytes < 6 * 1024 * 1024 { return }
             start(audioHint)
             return
         }
@@ -78,16 +84,16 @@ final class MovieCapture: @unchecked Sendable {
         guard let first = queued.first, let desc = first.format else { return }
         defer { queued.removeAll(); startupBytes = 0 }
         do {
-            let output = try AVAssetWriter(outputURL:destination,fileType:.mp4)
-            output.movieFragmentInterval = CMTime(seconds:2,preferredTimescale:1000)
-            let v = AVAssetWriterInput(mediaType:.video,outputSettings:nil,sourceFormatHint:desc)
+            let output = try AVAssetWriter(outputURL: destination, fileType: .mp4)
+            output.movieFragmentInterval = CMTime(seconds: 2, preferredTimescale: 1000)
+            let v = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: desc)
             v.expectsMediaDataInRealTime = true
             guard output.canAdd(v) else { throw AppFailure("无法保存此视频格式") }
             output.add(v)
             video = v
             activeVideo = desc
             if let a = audioHint {
-                let input = AVAssetWriterInput(mediaType:.audio,outputSettings:nil,sourceFormatHint:a)
+                let input = AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: a)
                 input.expectsMediaDataInRealTime = true
                 guard output.canAdd(input) else { throw AppFailure("无法保存此音频格式") }
                 output.add(input)
@@ -95,7 +101,7 @@ final class MovieCapture: @unchecked Sendable {
                 activeAudio = a
             }
             guard output.startWriting() else { throw AppFailure("无法开始录像，请检查可用空间") }
-            output.startSession(atSourceTime:first.dts)
+            output.startSession(atSourceTime: first.dts)
             origin = first.dts
             writer = output
             for sample in queued { write(sample) }
@@ -119,7 +125,7 @@ final class MovieCapture: @unchecked Sendable {
             // Allow very short muxer stalls. The bounded queue isolates playback.
             for _ in 0..<20 {
                 if input.isReadyForMoreMediaData || writer.status != .writing { break }
-                Thread.sleep(forTimeInterval:0.002)
+                Thread.sleep(forTimeInterval: 0.002)
             }
         }
         guard input.isReadyForMoreMediaData && input.append(frame.sample) else {
@@ -131,8 +137,9 @@ final class MovieCapture: @unchecked Sendable {
             needsKey = false
             if !wroteVideo { wroteVideo = true; didWrite() }
             lastVideo = frame.dts
+        } else {
+            lastAudio = frame.dts
         }
-        else { lastAudio = frame.dts }
     }
     func finish(_ completion: @escaping (CaptureResult) -> Void) {
         lock.withLock {
@@ -143,20 +150,22 @@ final class MovieCapture: @unchecked Sendable {
                 if !queued.isEmpty && !failed { start(nil) }
                 guard let writer, wroteVideo else {
                     writer?.cancelWriting()
-                    completion(CaptureResult(file:nil,warning:warning ?? "尚未收到视频关键帧"))
+                    completion(CaptureResult(file: nil, warning: warning ?? "尚未收到视频关键帧"))
                     return
                 }
                 let problem = warning ?? (loss ? "写入队列已满，录像可能有缺口" : nil)
                 if writer.status != .writing {
-                    completion(CaptureResult(file:nil,warning:"磁盘写入失败，请检查录像文件夹中的片段"))
+                    completion(CaptureResult(file: nil, warning: "磁盘写入失败，请检查录像文件夹中的片段"))
                     return
                 }
                 video?.markAsFinished()
                 audio?.markAsFinished()
                 writer.finishWriting { [destination] in
                     let complete = writer.status == .completed
-                    completion(CaptureResult(file:complete ? destination : nil,
-                        warning:complete ? problem : "录像未正常完成，请检查录像文件夹中的片段"))
+                    completion(
+                        CaptureResult(
+                            file: complete ? destination : nil,
+                            warning: complete ? problem : "录像未正常完成，请检查录像文件夹中的片段"))
                 }
             }
         }

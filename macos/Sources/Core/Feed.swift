@@ -20,15 +20,15 @@ import Observation
     private(set) var request = Request()
     var working = false
     var more = false
-    var scopes = [Service:String]()
-    var failures = [Service:String]()
+    var scopes = [Service: String]()
+    var failures = [Service: String]()
     var version = UUID()
-    @ObservationIgnored private var sections = [Service:Section]()
+    @ObservationIgnored private var sections = [Service: Section]()
     @ObservationIgnored private var seen = Set<String>()
-    @ObservationIgnored private var task: Task<Void,Never>?
+    @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var token = UUID()
     var error: String {
-        Service.allCases.compactMap { p in failures[p].map { p.short+" · "+$0 } }.joined(separator:"\n")
+        Service.allCases.compactMap { p in failures[p].map { p.short + " · " + $0 } }.joined(separator: "\n")
     }
     func clear() {
         task?.cancel()
@@ -43,16 +43,31 @@ import Observation
         more = false
         working = false
     }
-    func show(in store: Store, service: Service? = nil,query: String = "",category: Category? = nil,refresh: Bool = false) {
+    // Match Android's platform order, alternating one card per platform.
+    // Only the current, still-loading page changes as slower responses arrive.
+    static func combine(_ pages: [Service: [Room]], search: Bool) -> [Room] {
+        let lists = Service.allCases.compactMap { pages[$0] }
+        var used = Set<String>(), result = [Room]()
+        for n in 0..<(lists.map(\.count).max() ?? 0) {
+            for list in lists where n < list.count {
+                let row = list[n]
+                if used.insert(row.id).inserted { result.append(row) }
+            }
+        }
+        return search ? result.sorted { $0.status.rank < $1.status.rank } : result
+    }
+    func show(
+        in store: Store, service: Service? = nil, query: String = "", category: Category? = nil, refresh: Bool = false
+    ) {
         clear()
-        request = Request(service:service,query:query,category:category)
+        request = Request(service: service, query: query, category: category)
         for p in service.map({ [$0] }) ?? Service.allCases { sections[p] = Section() }
-        load(in:store,refresh:refresh)
+        load(in: store, refresh: refresh)
     }
     func load(in store: Store, refresh: Bool = false, retry: Bool = false) {
         guard !working, items.count < 1200 else { return }
         let platforms = Service.allCases.filter { service in
-            guard let section = sections[service],section.canLoad else { return false }
+            guard let section = sections[service], section.canLoad else { return false }
             return retry ? !section.error.isEmpty : section.error.isEmpty
         }
         guard !platforms.isEmpty else { return }
@@ -64,10 +79,10 @@ import Observation
         task = Task { [weak self] in
             guard let self else { return }
             let endpoints = await store.accounts.endpoints(Set(platforms))
-            guard token == stamp,!Task.isCancelled else { return }
-            await withTaskGroup(of:(Service,Section).self) { group in
+            guard token == stamp, !Task.isCancelled else { return }
+            await withTaskGroup(of: (Service, Section).self) { group in
                 for p in platforms {
-                    guard let endpoint = endpoints[p],let current = self.sections[p] else { continue }
+                    guard let endpoint = endpoints[p], let current = self.sections[p] else { continue }
                     let existing = self.seen
                     group.addTask {
                         var part = current
@@ -76,10 +91,11 @@ import Observation
                             do {
                                 let page: Page
                                 if part.page == 1 && options.query.isEmpty && options.category == nil {
-                                    page = try await CatalogCache.shared.popular(endpoint,refresh:refresh)
+                                    page = try await CatalogCache.shared.popular(endpoint, refresh: refresh)
                                 } else {
-                                    page = try await endpoint.rooms(page:part.page,cursor:part.cursor,
-                                                                  category:options.category,search:options.query)
+                                    page = try await endpoint.rooms(
+                                        page: part.page, cursor: part.cursor,
+                                        category: options.category, search: options.query)
                                 }
                                 part.waiting = page.items.filter { !existing.contains($0.id) }
                                 part.page += 1
@@ -88,12 +104,15 @@ import Observation
                                 part.exhausted = page.exhausted || part.waiting.isEmpty
                             } catch { part.error = error.localizedDescription }
                         }
-                        return (p,part)
+                        return (p, part)
                     }
                 }
-                for await (p,section) in group {
+                let earlier = self.items
+                var pages = [Service: [Room]]()
+                var budget = 1200 - earlier.count
+                for await (p, section) in group {
                     guard stamp == self.token, !Task.isCancelled else { group.cancelAll(); return }
-                    let rows = Array(section.waiting.prefix(min(perPage,1200-self.items.count)))
+                    let rows = Array(section.waiting.prefix(min(perPage, budget)))
                     var next = section
                     next.waiting.removeFirst(rows.count)
                     self.sections[p] = next
@@ -101,12 +120,14 @@ import Observation
                     self.failures[p] = section.error.isEmpty ? nil : section.error
                     if !rows.isEmpty {
                         self.seen.formUnion(rows.map(\.id))
-                        self.items.append(contentsOf:rows)
+                        budget -= rows.count
+                        pages[p] = rows
+                        self.items = earlier + Self.combine(pages, search: !options.query.isEmpty)
                     }
                 }
             }
             if stamp == token {
-                more = items.count < 1200 && sections.values.contains(where:{ $0.canLoad && $0.error.isEmpty })
+                more = items.count < 1200 && sections.values.contains(where: { $0.canLoad && $0.error.isEmpty })
                 working = false
             }
         }
@@ -121,10 +142,10 @@ import Observation
     var filter = ""
     var working = false
     var error = ""
-    @ObservationIgnored private var task: Task<Void,Never>?
+    @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var loaded: Service?
-    func load(in store: Store,refresh: Bool = false) {
-        guard !favorites,loaded != service || refresh || !error.isEmpty else { return }
+    func load(in store: Store, refresh: Bool = false) {
+        guard !favorites, loaded != service || refresh || !error.isEmpty else { return }
         task?.cancel()
         let p = service
         loaded = service
@@ -136,8 +157,8 @@ import Observation
         task = Task { [weak self] in
             guard let self else { return }
             do {
-                let client = Endpoint(p,session:await store.accounts.access(p))
-                let response = try await CatalogCache.shared.categories(client,refresh:refresh)
+                let client = Endpoint(p, session: await store.accounts.access(p))
+                let response = try await CatalogCache.shared.categories(client, refresh: refresh)
                 try Task.checkCancellation()
                 list = response
                 parent = response.first?.parentName ?? ""

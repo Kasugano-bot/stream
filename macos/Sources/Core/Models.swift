@@ -85,9 +85,11 @@ struct Room: Identifiable, Hashable, Sendable {
     var subtitle: String { title.or(areaName).or(platform.title) }
     var address: String { platform.root + (platform == .kuaishou ? "/u/" : "/") + roomId }
     var keys: Set<String> {
-        var result = Set(aliases.union([realRoomId, roomId]).filter { !$0.isEmpty && $0 != "0" }.map {
-            "\(platform.id):\($0.lowercased())"
-        })
+        var result = Set(
+            aliases.union([realRoomId, roomId]).filter { !$0.isEmpty && $0 != "0" }
+                .map {
+                    "\(platform.id):\($0.lowercased())"
+                })
         result.insert(id)
         return result
     }
@@ -113,43 +115,62 @@ struct Room: Identifiable, Hashable, Sendable {
     static func jump(_ text: String, defaultPlatform: Service? = nil) -> Room? {
         let raw = text.trimmed
         if let prefix = raw.captures(#"^([a-zA-Z站虎牙斗鱼抖音快手哔]+)[\s:/：#-]+([a-zA-Z0-9_-]{1,64})$"#),
-           let platform = Service.named(prefix[0]), valid(prefix[1], platform) {
+            let platform = Service.named(prefix[0]), valid(prefix[1], platform)
+        {
             return Room(platform: platform, roomId: prefix[1])
         }
-        if let link = raw.captures(#"(?i)((?:https?://|purestream://)?(?:[\w-]+\.)*(?:bilibili\.com|huya\.com|douyu\.com|douyin\.com|amemv\.com|iesdouyin\.com|kuaishou\.com|gifshow\.com|twitch\.tv|kick\.com|room)/[a-zA-Z0-9/?&%=_+.#-]+)"#)?.first,
-           let url = URL(string: link.contains("://") ? link : "https://" + link),
-           let host = url.host?.lowercased() {
+        if let link = raw.captures(
+            #"(?i)((?:https?://|purestream://)?(?:[\w-]+\.)*(?:bilibili\.com|huya\.com|douyu\.com|douyin\.com|amemv\.com|iesdouyin\.com|kuaishou\.com|gifshow\.com|twitch\.tv|kick\.com|room)/[a-zA-Z0-9/?&%=_+.#-]+)"#
+        )?
+        .first,
+            let url = URL(string: link.contains("://") ? link : "https://" + link),
+            let host = url.host?.lowercased()
+        {
             var parts = url.path.split(separator: "/").map(String.init)
             let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
             func param(_ keys: String...) -> String? { query.first { keys.contains($0.name) }?.value }
             if url.scheme == "purestream", host == "room", parts.count == 2,
-               let p = Service.named(parts[0]), valid(parts[1], p) { return Room(platform: p, roomId: parts[1]) }
-            guard let p = Service.allCases.first(where: { $0.owns(host) }) ??
-                    (["webcast.amemv.com","www.iesdouyin.com","iesdouyin.com"].contains(host) ? .douyin :
-                        (host.hasSuffix(".gifshow.com") ? .kuaishou : nil)) else { return nil }
-            if ["v.douyin.com","v.kuaishou.com"].contains(host) ||
-                (p == .kuaishou && parts.first == "f") { return nil }
-            if let first = parts.first, ["h5","blanc","beta","popout","moderator","profile","u","live"].contains(first) {
+                let p = Service.named(parts[0]), valid(parts[1], p)
+            {
+                return Room(platform: p, roomId: parts[1])
+            }
+            guard
+                let p = Service.allCases.first(where: { $0.owns(host) })
+                    ?? (["webcast.amemv.com", "www.iesdouyin.com", "iesdouyin.com"].contains(host)
+                        ? .douyin : (host.hasSuffix(".gifshow.com") ? .kuaishou : nil))
+            else { return nil }
+            if ["v.douyin.com", "v.kuaishou.com"].contains(host) || (p == .kuaishou && parts.first == "f") {
+                return nil
+            }
+            if let first = parts.first,
+                ["h5", "blanc", "beta", "popout", "moderator", "profile", "u", "live"].contains(first)
+            {
                 parts.removeFirst()
             }
             var id = parts.first ?? ""
             switch p {
-            case .douyin: id = parts.last?.trimmingCharacters(in: CharacterSet(charactersIn:"+")) ?? ""
+            case .douyin: id = parts.last?.trimmingCharacters(in: CharacterSet(charactersIn: "+")) ?? ""
             case .douyu: id = param("rid") ?? id
             case .kuaishou: id = param("principalId", "userId", "eid") ?? parts.last ?? id
             case .twitch: id = param("channel") ?? id
             default: break
             }
-            if parts.dropFirst().contains(where: { ["clip","video","videos","clips"].contains($0) }) { return nil }
-            return valid(id,p) ? Room(platform: p, roomId: id) : nil
+            if parts.dropFirst().contains(where: { ["clip", "video", "videos", "clips"].contains($0) }) { return nil }
+            return valid(id, p) ? Room(platform: p, roomId: id) : nil
         }
-        if let p = defaultPlatform, valid(raw,p) { return Room(platform: p, roomId: raw) }
+        if let p = defaultPlatform, valid(raw, p) { return Room(platform: p, roomId: raw) }
         return nil
     }
     static func valid(_ value: String, _ p: Service) -> Bool {
-        guard !["directory","videos","video","login","search","browse","settings","clip","clips","p","g","l","u","category","categories","following","api","undefined","null","0"].contains(value.lowercased()) else { return false }
+        guard
+            ![
+                "directory", "videos", "video", "login", "search", "browse", "settings", "clip", "clips", "p", "g", "l",
+                "u", "category", "categories", "following", "api", "undefined", "null", "0",
+            ]
+            .contains(value.lowercased())
+        else { return false }
         switch p {
-        case .bilibili,.douyu,.douyin: return value.range(of: #"^[0-9]{1,24}$"#, options: .regularExpression) != nil
+        case .bilibili, .douyu, .douyin: return value.range(of: #"^[0-9]{1,24}$"#, options: .regularExpression) != nil
         default: return value.range(of: #"^[A-Za-z0-9_-]{1,64}$"#, options: .regularExpression) != nil
         }
     }
@@ -185,8 +206,8 @@ struct Source: Hashable, Identifiable, Sendable {
             guard let value = pair.value else { continue }
             let n: Int?
             switch pair.name.lowercased() {
-            case "wstime","txtime": n = Int(value,radix:16)
-            case "expires","expire","deadline": n = Int(value)
+            case "wstime", "txtime": n = Int(value, radix: 16)
+            case "expires", "expire", "deadline": n = Int(value)
             default: continue
             }
             if let n, n > 1_500_000_000 { return Date(timeIntervalSince1970: TimeInterval(n)) }
@@ -199,7 +220,7 @@ struct Broadcast: Sendable {
     var room: Room
     var sources: [Source] = []
     var qualities: [String] = []
-    var chat = [String:String]()
+    var chat = [String: String]()
     var qualityNames: [String] { (qualities + sources.filter { !$0.audioOnly }.map(\.quality)).unique() }
 }
 
@@ -214,20 +235,23 @@ extension String {
     func or(_ other: @autoclosure () -> String) -> String { isEmpty ? other() : self }
     func captures(_ pattern: String) -> [String]? {
         guard let regex = try? NSRegularExpression(pattern: pattern),
-              let match = regex.firstMatch(in:self,range:NSRange(startIndex...,in:self)) else { return nil }
-        return (1..<match.numberOfRanges).map { index in
-            Range(match.range(at:index), in:self).map { String(self[$0]) } ?? ""
-        }
+            let match = regex.firstMatch(in: self, range: NSRange(startIndex..., in: self))
+        else { return nil }
+        return (1..<match.numberOfRanges)
+            .map { index in
+                Range(match.range(at: index), in: self).map { String(self[$0]) } ?? ""
+            }
     }
     var plain: String {
-        replacingOccurrences(of: #"<[^>]{1,100}>"#, with: "", options:.regularExpression)
-            .replacingOccurrences(of:"&amp;",with:"&").replacingOccurrences(of:"&lt;",with:"<")
-            .replacingOccurrences(of:"&gt;",with:">").replacingOccurrences(of:"&quot;",with:"\"").trimmed
+        replacingOccurrences(of: #"<[^>]{1,100}>"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: "&amp;", with: "&").replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">").replacingOccurrences(of: "&quot;", with: "\"").trimmed
     }
     var https: URL? {
         let path = hasPrefix("//") ? "https:" + self : self
-        guard var c = URLComponents(string:path), ["http","https"].contains(c.scheme?.lowercased()),
-              let h = c.host, !h.isEmpty, c.user == nil, c.password == nil else { return nil }
+        guard var c = URLComponents(string: path), ["http", "https"].contains(c.scheme?.lowercased()),
+            let h = c.host, !h.isEmpty, c.user == nil, c.password == nil
+        else { return nil }
         c.scheme = "https"
         return c.url
     }
@@ -243,12 +267,12 @@ extension Array where Element: Hashable {
 }
 extension Int {
     var viewers: String {
-        if self >= 100_000_000 { return String(format:"%.1f亿",Double(self)/1e8) }
-        if self >= 10_000 { return String(format:"%.1f万",Double(self)/1e4) }
+        if self >= 100_000_000 { return String(format: "%.1f亿", Double(self) / 1e8) }
+        if self >= 10_000 { return String(format: "%.1f万", Double(self) / 1e4) }
         return self > 0 ? String(self) : ""
     }
-    var duration: String { String(format: "%02d:%02d:%02d", self/3600, self/60 % 60, self%60) }
+    var duration: String { String(format: "%02d:%02d:%02d", self / 3600, self / 60 % 60, self % 60) }
 }
 extension Comparable {
-    func clipped(_ range: ClosedRange<Self>) -> Self { min(max(self,range.lowerBound),range.upperBound) }
+    func clipped(_ range: ClosedRange<Self>) -> Self { min(max(self, range.lowerBound), range.upperBound) }
 }

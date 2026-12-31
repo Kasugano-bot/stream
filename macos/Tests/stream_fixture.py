@@ -33,12 +33,13 @@ def main():
     parser.add_argument("--preload", type=float, default=0.3)
     parser.add_argument("--seconds", type=int, default=10)
     parser.add_argument("--flags", nargs="*", default=[])
+    parser.add_argument("--optimized", action="store_true")
     args = parser.parse_args()
     if args.burst <= 0 or args.preload < 0:
         parser.error("invalid delay")
     if subprocess.check_output(["osascript", "-e", "output muted of (get volume settings)"]).strip() != b"true":
         parser.error("mute the host before running renderer tests")
-    binary = pathlib.Path("macos/.build/Tests")
+    binary = pathlib.Path("macos/.build/Measure" if args.optimized else "macos/.build/Tests")
     if not binary.is_file():
         parser.error("run ./scripts/local-ci.sh test --macos first")
     if not args.file.is_file():
