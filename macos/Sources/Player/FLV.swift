@@ -1,7 +1,9 @@
 import AVFoundation
 import AudioToolbox
 
-struct MediaFrame {
+// The demuxer finishes all attachment changes before publishing a sample.
+// Both consumers only read the immutable compressed sample and its metadata.
+struct MediaFrame: @unchecked Sendable {
     let sample: CMSampleBuffer
     let video: Bool
     let key: Bool
@@ -30,10 +32,62 @@ final class FLVDemux {
     private var prior: Int64?
     private var discontinuity: Int64 = 0
     private var last: [UInt8: Int64] = [:]
+    private var pictureStep: Int64 = 33
+    private var audioPackets: Int64 = 0
     private var waitForKey = true
-    private var base: Int64
+    private let base: Int64
+    private var lastPicturePTS: Int64?
+    private var priorPictureEnd: Int64?
+    private var adjustment: (start: Int64, overlap: Int64)?
+
     init(baseTimeMS: Int64 = 0) { base = baseTimeMS }
+    init(replacing previous: FLVDemux) {
+        base = previous.continuationMS
+        priorPictureEnd = previous.lastPicturePTS.map { $0 + previous.pictureStep } ?? previous.priorPictureEnd
+    }
+
+    // A connection can end with a future reference picture while its B
+    // pictures are still in transit. Preserve presentation order across the
+    // new keyframe, then ease just the overlapping PTS back to the audio
+    // timeline. Apply the same monotone mapping to out-of-order B pictures.
+    private func presentationTime(_ value: Int64) -> Int64 {
+        if let floor = priorPictureEnd {
+            priorPictureEnd = nil
+            let offset = floor - value
+            if offset > 0 && offset < 2_000 { adjustment = (value, offset) }
+        }
+        var result = value
+        if let correction = adjustment {
+            let elapsed = max(0, value - correction.start)
+            result += max(0, correction.overlap - elapsed / 8)
+            if elapsed > correction.overlap * 8 + 2_000 { adjustment = nil }
+        }
+        lastPicturePTS = max(lastPicturePTS ?? result, result)
+        return result
+    }
     var retainedBytes: Int { partial.count }
+
+    // A future reference picture can have a PTS far beyond the last decoded
+    // sample. Basing the next GOP on it adds a gap on every renewal. Use the
+    // next decode boundary, always strictly after both tracks' previous DTS.
+    var continuationMS: Int64 {
+        guard let newest = last.values.max() else { return base }
+        // A passthrough MP4 audio track advances by decoded sample count.
+        // Track its exact duration instead of adding a rounded AAC frame per
+        // connection. Fall back to live DTS for missing or gapped audio.
+        if audioPackets > 0, sampleRate > 0 {
+            let hz = Int64(sampleRate)
+            let end = base + (audioPackets * 1_024_000 + hz / 2) / hz
+            if abs(end - newest) <= 80 { return max(newest + 1, end) }
+        }
+        var next = Int64.max
+        if let dts = last[9], dts + pictureStep > newest { next = dts + pictureStep }
+        if let dts = last[8], sampleRate > 0 {
+            let duration = Int64((1_024_000 + sampleRate / 2) / sampleRate)
+            if dts + duration > newest { next = min(next, dts + duration) }
+        }
+        return next == Int64.max ? newest + 1 : next
+    }
     var dimensions: CMVideoDimensions {
         guard let format = videoFormat else { return CMVideoDimensions(width: 0, height: 0) }
         return CMVideoFormatDescriptionGetDimensions(format)
@@ -106,6 +160,8 @@ final class FLVDemux {
                 waitForKey = true
             } else if result <= old {
                 return nil
+            } else if type == 9 && gap <= 100 {
+                pictureStep = gap
             }
         }
         if result < 0 { return nil }
@@ -164,6 +220,7 @@ final class FLVDemux {
             format = desc
         }
         guard offset < end, let ms = time(timestamp, type: type) else { return nil }
+        if !video { audioPackets += 1 }
         if video && discardVideoPayload { waitForKey = true; return nil }
         if video && waitForKey {
             if !key { return nil }
@@ -183,7 +240,7 @@ final class FLVDemux {
         else { throw AppFailure("视频缓冲区分配失败") }
         var info = CMSampleTimingInfo(
             duration: video ? .invalid : CMTime(value: 1024, timescale: Int32(sampleRate)),
-            presentationTimeStamp: CMTime(value: ms + Int64(cts), timescale: 1000),
+            presentationTimeStamp: CMTime(value: video ? presentationTime(ms + Int64(cts)) : ms, timescale: 1000),
             decodeTimeStamp: CMTime(value: ms, timescale: 1000))
         var sample: CMSampleBuffer?
         let status = CMSampleBufferCreateReady(

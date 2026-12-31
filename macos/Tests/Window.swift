@@ -41,6 +41,39 @@ extension Checks {
         }
         store.library.settings.theme = .light
         store.library.settings.dynamic = false
+        if args.contains("layouts") {
+            let p = store.player
+            let room = Room(
+                platform: .bilibili, roomId: "613", title: "超长标题与窄窗口中的播放控制，切换画质与线路",
+                streamerName: "测试直播间", areaName: "分类", viewerCount: 129083)
+            p.room = room
+            let sources = [1, 2]
+                .map { n in
+                    Source(
+                        url: URL(string: "https://example.invalid/\(n)")!, quality: "原画 1080p60",
+                        line: "线路 \(n)", format: .hls)
+                }
+            p.broadcast = Broadcast(room: room, sources: sources)
+            p.selected = sources[0]
+            p.canPiP = true
+            p.phase = .playing
+            window.setContentSize(CGSize(width: 520, height: 405))
+            try await shot("small-video")
+            p.listening = true
+            try await shot("small-audio")
+            p.listening = false
+            p.phase = .failed("平台没有提供可用线路，可在官方页面查看")
+            try await shot("small-failure")
+            p.phase = .stopped
+            try await shot("small-stopped")
+            store.back()
+            store.show(.profile)
+            try await shot("small-profile")
+            store.search()
+            try await shot("small-search")
+            await store.shutdown()
+            return
+        }
         if !args.contains("player") {
             store.discovery.show(in: store)
             for _ in 0..<90 {

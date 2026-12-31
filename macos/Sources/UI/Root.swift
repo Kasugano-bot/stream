@@ -26,7 +26,7 @@ struct Root: View {
                                 }
                                 switch (store.searching, store.activeTab) {
                                 case (true, _): SearchView()
-                                case (false, .discover): DiscoverView()
+                                case (false, .discover): DiscoverView(compact: !rail)
                                 case (false, .follows): FollowsView()
                                 case (false, .categories): CategoryView()
                                 case (false, .profile): ProfileView()
@@ -116,7 +116,6 @@ struct PanelContainer: View {
         case .login, .official: desired = (1000, 740)
         case .groups, .recordings, .history, .logs: desired = (760, 610)
         case .restore: desired = (540, 300)
-        case .accounts: desired = (600, 535)
         case .updates: desired = (570, 490)
         case .keys: desired = (520, 620)
         default: desired = (560, 618)
@@ -144,7 +143,6 @@ struct PanelContainer: View {
         case .filters(let message): FiltersView(message: message)
         case .playback: PlaybackSettings()
         case .details: DetailsView()
-        case .accounts: AccountList()
         case .history: HistoryView()
         case .recordings: RecordingsView()
         case .updates: UpdateView()

@@ -1,11 +1,13 @@
 import Foundation
 import AppKit
+import os
 
 @main enum Checks {
-    static var count = 0
+    private static let total = OSAllocatedUnfairLock(initialState: 0)
+    static var count: Int { total.withLock { $0 } }
     static func expect(_ ok: Bool, _ detail: String = #function, line: Int = #line) throws {
         if !ok { throw AppFailure("失败 \(detail) 第 \(line) 行") }
-        count += 1
+        total.withLock { $0 += 1 }
     }
     @MainActor static func main() async {
         defer { try? FileManager.default.removeItem(at: Paths.sandbox) }
@@ -13,6 +15,9 @@ import AppKit
             let flags = Array(CommandLine.arguments.dropFirst())
             if let action = flags.first {
                 switch action {
+                case "navigation": try await navigation()
+                case "splice": try await splice(Array(flags.dropFirst()))
+                case "reconnect": try await reconnect(Array(flags.dropFirst()))
                 case "update": try await verifyPublishedVersion(Array(flags.dropFirst()))
                 case "resources": try await resources(Array(flags.dropFirst()))
                 case "benchmark": try await benchmarkChat(Array(flags.dropFirst()))
@@ -21,8 +26,13 @@ import AppKit
                 case "interop": try await interop(Array(flags.dropFirst()))
                 case "chat": try await chat(Array(flags.dropFirst()))
                 case "hls": try await hls(Array(flags.dropFirst()))
-                case "play": try await play(Array(flags.dropFirst()))
-                case "media": try await media(URL(fileURLWithPath: flags[1]))
+                case "play", "media":
+                    guard flags.count >= 2 else { throw AppFailure("缺少直播间或素材路径") }
+                    if action == "play" {
+                        try await play(Array(flags.dropFirst()))
+                    } else {
+                        try await media(URL(fileURLWithPath: flags[1]))
+                    }
                 case "resolve": try await resolve(Array(flags.dropFirst()))
                 case "catalog", "browse": try await catalog(Array(flags.dropFirst()), more: action == "browse")
                 default: throw AppFailure("未知测试选项")
@@ -35,7 +45,10 @@ import AppKit
                 try await application()
                 print("PureStream · \(count) 项离线检查通过")
             }
-        } catch { fputs("❌ \(error.localizedDescription)\n", stderr); exit(1) }
+        } catch {
+            FileHandle.standardError.write(Data("❌ \(error.localizedDescription)\n".utf8))
+            exit(1)
+        }
     }
 
     static func core() async throws {

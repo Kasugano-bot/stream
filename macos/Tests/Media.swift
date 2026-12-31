@@ -32,6 +32,64 @@ extension Checks {
         try expect(variants.count == 2 && variants[0].height == 1080 && variants[0].url.path == "/full/index.m3u8")
         try expect(variants[1].audioOnly)
     }
+    /// Feed multiple short-lived connections into the same recorder. Reset FLV
+    /// timestamps on each leg and split some of the groups of pictures early.
+    static func splice(_ args: [String]) async throws {
+        guard let path = args.first else { throw AppFailure("需要包含视频与 AAC 音轨的合成 FLV") }
+        let segments = args.dropFirst().first.flatMap(Int.init) ?? 12
+        try expect((2...60).contains(segments))
+        let folder = URL(fileURLWithPath: "macos/.build", isDirectory: true)
+        let file = folder.appendingPathComponent("splice-" + UUID().uuidString + ".mp4")
+        let recorder = MovieCapture(file: file)
+        var base: Int64 = 0, picture = CMTime.invalid, sound = CMTime.invalid
+        var frames = 0, audio = 0
+        var source = FLVDemux()
+        var latestPTS = CMTime.invalid
+        for index in 0..<segments {
+            if index > 0 { source = FLVDemux(replacing: source) }
+            let input = try FileHandle(forReadingFrom: URL(fileURLWithPath: path))
+            defer { try? input.close() }
+            let cut = base + 3_800 + Int64((index * 733) % 5_300)
+            let prior = frames
+            while source.continuationMS < cut {
+                guard let bytes = try input.read(upToCount: 48 * 1024), !bytes.isEmpty else { break }
+                try source.append(bytes) { frame in
+                    if frame.video {
+                        try expect(!picture.isValid || frame.dts > picture)
+                        if frames == prior {
+                            try expect(frame.key && (!latestPTS.isValid || frame.pts > latestPTS))
+                        }
+                        if !latestPTS.isValid || latestPTS < frame.pts { latestPTS = frame.pts }
+                        picture = frame.dts
+                        frames += 1
+                    } else {
+                        try expect(!sound.isValid || frame.dts > sound)
+                        sound = frame.dts
+                        audio += 1
+                    }
+                    recorder.offer(frame, audioHint: source.audioFormat)
+                }
+                try await Task.sleep(for: .milliseconds(2))
+            }
+            try expect(frames > prior && source.continuationMS > base)
+            base = source.continuationMS
+        }
+        let result = await withCheckedContinuation { continuation in
+            recorder.finish { continuation.resume(returning: $0) }
+        }
+        try expect(result.file != nil && result.warning == nil, result.warning ?? "多次续录")
+        print("Capture \(file.lastPathComponent) OK")
+        let asset = AVURLAsset(url: file)
+        let tracks = try await asset.load(.tracks)
+        guard let v = tracks.first(where: { $0.mediaType == .video }),
+            let a = tracks.first(where: { $0.mediaType == .audio })
+        else { throw AppFailure("续录丢失音视频轨道") }
+        let videoEnd = try await v.load(.timeRange).end.seconds
+        let audioEnd = try await a.load(.timeRange).end.seconds
+        print("连续 \(segments) 段，视频 \(frames) 帧 / \(videoEnd) 秒，音频 \(audio) 包 / \(audioEnd) 秒")
+        try expect(abs(videoEnd - audioEnd) < 0.15, "续录后音视频时差过大")
+    }
+
     static func media(_ file: URL) async throws {
         let bytes = try Data(contentsOf: file)
         let output = file.deletingPathExtension().appendingPathExtension(UUID().uuidString + ".mp4")
@@ -59,6 +117,9 @@ extension Checks {
             index += 1
             if index % 8 == 0 { try await Task.sleep(for: .milliseconds(2)) }
         }
+        let lastMS = Int64((max(v.seconds, a.seconds) * 1000).rounded())
+        try expect(demux.continuationMS > lastMS && demux.continuationMS - lastMS <= 100)
+        try expect(FLVDemux(baseTimeMS: demux.continuationMS).continuationMS == demux.continuationMS)
         let listening = FLVDemux()
         listening.discardVideoPayload = true
         var heard = 0

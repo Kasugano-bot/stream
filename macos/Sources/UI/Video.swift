@@ -145,14 +145,16 @@ struct RoomView: View {
             let side = proxy.size.width >= 850
             let expanded = !player.theater && player.chatVisible
             let drawer = (proxy.size.width * 0.265).clipped(278...386)
+            let short = !player.theater && proxy.size.height < (side || !expanded ? 470 : 620)
             HStack(spacing: 0) {
                 VStack(spacing: 0) {
-                    if !player.theater, let room = player.room { RoomHeader(room: room) }
-                    Cinema(player: player)
+                    if !player.theater, let room = player.room { RoomHeader(room: room, short: short) }
+                    Cinema(player: player, short: short)
                     if !player.theater, let room = player.room {
-                        RoomFooter(room: room)
+                        RoomFooter(room: room, short: short)
                         if !side && expanded {
-                            ChatPanel(feed: player.chat).frame(height: min(232, proxy.size.height * 0.28))
+                            ChatPanel(feed: player.chat, compact: short)
+                                .frame(height: min(232, proxy.size.height * 0.28))
                         }
                     }
                 }
@@ -168,6 +170,7 @@ struct RoomView: View {
 
 struct RoomHeader: View {
     let room: Room
+    let short: Bool
     @Environment(Store.self) private var store
     @Environment(\.palette) private var theme
     var body: some View {
@@ -200,11 +203,12 @@ struct RoomHeader: View {
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
             }
         }
-        .padding(.horizontal, 14).frame(height: 62)
+        .padding(.horizontal, 14).frame(height: short ? 48 : 62)
     }
 }
 struct RoomFooter: View {
     let room: Room
+    let short: Bool
     @Environment(Store.self) private var store
     @Environment(\.palette) private var theme
     var body: some View {
@@ -235,13 +239,14 @@ struct RoomFooter: View {
             }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
         }
-        .padding(.horizontal, 18).frame(height: 71).disabled(store.player.locked)
+        .padding(.horizontal, 18).frame(height: short ? 52 : 71).disabled(store.player.locked)
     }
 }
 
 struct Cinema: View {
     @Environment(Store.self) private var store
     let player: Player
+    let short: Bool
     @LocalState private var showing = true
     @LocalState private var pointerOnControls = false
     @LocalState private var hide: Task<Void, Never>?
@@ -331,9 +336,12 @@ struct Cinema: View {
             .allowsHitTesting(false)
         case .playing:
             if player.listening {
-                VStack(spacing: 15) {
-                    Artwork(player.room?.streamerAvatar ?? "", pixels: 240, symbol: "headphones")
-                        .frame(width: 94, height: 94).clipShape(Circle())
+                let layout = short ? AnyLayout(HStackLayout(spacing: 13)) : AnyLayout(VStackLayout(spacing: 15))
+                layout {
+                    if !short {
+                        Artwork(player.room?.streamerAvatar ?? "", pixels: 240, symbol: "headphones")
+                            .frame(width: 94, height: 94).clipShape(Circle())
+                    }
                     Label(player.selected?.audioOnly == true ? "只听声音 · 独立音频" : "只听声音 · 原线路", systemImage: "waveform")
                     Button("恢复画面") { player.listen(false) }.controlSize(.large)
                 }
@@ -341,24 +349,25 @@ struct Cinema: View {
             }
         case .stopped:
             Button(action: player.toggle) {
-                VStack(spacing: 14) {
-                    Image(systemName: "play.circle.fill").font(.system(size: 54))
+                let layout = short ? AnyLayout(HStackLayout(spacing: 10)) : AnyLayout(VStackLayout(spacing: 14))
+                layout {
+                    Image(systemName: "play.circle.fill").font(.system(size: short ? 30 : 54))
                     Text("已停止播放，点击恢复").font(.callout)
                 }
             }
             .buttonStyle(TapStyle()).disabled(player.locked)
         case .failed(let issue):
-            VStack(spacing: 16) {
-                Image(systemName: "play.slash").font(.system(size: 34))
-                Text(issue).multilineTextAlignment(.center).lineLimit(3)
+            VStack(spacing: short ? 7 : 16) {
+                if !short { Image(systemName: "play.slash").font(.system(size: 34)) }
+                Text(issue).multilineTextAlignment(.center).lineLimit(short ? 1 : 3).help(issue)
                 HStack {
                     Button("刷新重连", systemImage: "arrow.clockwise", action: player.reload)
                     if let p = player.room?.platform, p.supportsLogin { Button("重新登录") { store.sheet = .login(p) } }
                     if let url = player.room?.address.https { Button("官方页面") { NSWorkspace.shared.open(url) } }
                 }
-                .controlSize(.large)
+                .controlSize(short ? .regular : .large)
             }
-            .padding(16).disabled(player.locked)
+            .padding(.horizontal, 16).disabled(player.locked)
         }
     }
 }

@@ -36,6 +36,33 @@ extension Checks {
         let pages: [Service: [Room]] = [.huya: [one, three, three], .douyu: [four], .bilibili: [two]]
         try expect(Feed.combine(pages, search: false) == [two, one, four, three])
         try expect(Feed.combine(pages, search: true).last == two)
+        try expect(store.discovery.needsInitialLoad)
+        store.testing = false
+        store.player.room = one
+        store.ensureDiscovery()
+        try expect(!store.discovery.working)
+        store.player.room = nil
+        store.ensureDiscovery()
+        let first = store.discovery.version
+        try expect(store.discovery.working && !store.discovery.needsInitialLoad)
+        store.ensureDiscovery()
+        try expect(store.discovery.version == first)
+        store.testing = true
+        store.discovery.position.offset = 50
+        store.discovery.clear()
+        try expect(store.discovery.needsInitialLoad && store.discovery.position.offset == 0)
+        store.followsPosition.offset = 50
+        store.followState = .live
+        try expect(store.followsPosition.offset == 0)
+        store.followsPosition.offset = 50
+        store.groupID = "-"
+        try expect(store.followsPosition.offset == 0)
+        store.followState = nil
+        store.groupID = ""
+        store.library.settings.defaultPlatform = .huya
+        try expect(store.categories.service == .huya)
+        store.library.settings.defaultPlatform = .bilibili
+        try expect(store.categories.service == .bilibili)
         store.library.toggle(one)
         store.library.visit(one)
         let group = FollowGroup(name: "音乐")

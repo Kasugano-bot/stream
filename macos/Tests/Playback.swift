@@ -3,9 +3,10 @@ import AVFoundation
 
 final class SampleLog: @unchecked Sendable {
     private let lock = NSLock()
-    private var snapshots = [PlaybackStats]()
-    func append(_ stats: PlaybackStats) { lock.withLock { snapshots.append(stats) } }
-    func read() -> [PlaybackStats] { lock.withLock { snapshots } }
+    // Don't keep the full per-frame trace in memory during long runs.
+    private var latest: PlaybackStats?
+    func append(_ stats: PlaybackStats) { lock.withLock { latest = stats } }
+    func read() -> PlaybackStats? { lock.withLock { latest } }
 }
 
 extension Checks {
@@ -40,7 +41,13 @@ extension Checks {
         layer.frame = view.bounds
         view.layer?.addSublayer(layer)
         window.contentView = view
-        window.orderBack(nil)
+        if args.contains("visible") {
+            window.setFrameOrigin(NSPoint(x: 760, y: 320))
+            window.ignoresMouseEvents = true
+            window.orderFront(nil)
+        } else {
+            window.orderBack(nil)
+        }
         let report = SampleLog()
         let player = FLVPlayback(
             layer: layer, software: args.contains("software"), volume: 0,
@@ -53,16 +60,17 @@ extension Checks {
         let length = args.compactMap { Int($0) }.first.map { $0.clipped(1...7200) } ?? 12
         let cpu = processCPU(), start = ProcessInfo.processInfo.systemUptime
         var footprint = [UInt64](), resident = [UInt64]()
-        var activeCount = 0
+        var activeCount = 0, visibleSamples = 0
         for i in 0..<length {
             try await Task.sleep(for: .seconds(1))
+            if window.occlusionState.contains(.visible) { visibleSamples += 1 }
             let sample = memory()
             footprint.append(sample.footprint)
             resident.append(sample.resident)
-            if let latest = report.read().last {
+            if let latest = report.read() {
                 if latest.playing { activeCount += 1 }
                 print(
-                    "\(args[0]) \(i) \(latest.size) \(latest.codec) \(latest.audio) \(latest.speed) fps=\(Int(latest.fps)) v=\(latest.videoFrames) a=\(latest.audioFrames) drop=\(latest.dropped)/\(latest.reportedFrames) shown=\(latest.displayed) delay=\(String(format:"%.4f",latest.frameDelay)) rate=\(latest.rate) first=\(String(format:"%.3f",latest.firstFrame)) ready=\(ready()) playing=\(latest.playing) buffer=\(String(format:"%.2f",latest.buffer))"
+                    "\(args[0]) \(i) \(latest.size) \(latest.codec) \(latest.audio) \(latest.speed) fps=\(Int(latest.fps)) v=\(latest.videoFrames) a=\(latest.audioFrames) drop=\(latest.dropped)/\(latest.reportedFrames) shown=\(latest.displayed) delay=\(String(format:"%.4f",latest.frameDelay)) rate=\(latest.rate) first=\(String(format:"%.3f",latest.firstFrame)) ready=\(ready()) playing=\(latest.playing) footprint=\(sample.footprint) buffer=\(String(format:"%.2f",latest.buffer))"
                 )
                 fflush(stdout)
                 if let err = latest.error { throw AppFailure(err) }
@@ -81,15 +89,19 @@ extension Checks {
             try expect(result.file != nil && result.warning == nil)
         }
         let elapsed = ProcessInfo.processInfo.systemUptime - start
-        let samples = report.read()
+        let last = report.read()
         var info: [String: Any] = [
-            "seconds": elapsed, "active_samples": activeCount, "samples": length,
+            "seconds": elapsed, "active_samples": activeCount, "visible_samples": visibleSamples, "samples": length,
             "cpu_one_core_percent": (processCPU() - cpu) / elapsed / 10,
             "footprint_bytes": footprint.sorted()[footprint.count / 2],
             "last_footprint_bytes": footprint.last ?? 0, "max_footprint_bytes": footprint.max() ?? 0,
             "rss_bytes": resident.sorted()[resident.count / 2],
         ]
-        if let latest = samples.last {
+        if length >= 120 {
+            info["first_minute_bytes"] = footprint.prefix(60).sorted()[30]
+            info["last_minute_bytes"] = footprint.suffix(60).sorted()[30]
+        }
+        if let latest = last {
             info["frame_count"] = latest.reportedFrames
             info["drops"] = latest.dropped
             info["size"] = latest.size
@@ -97,7 +109,9 @@ extension Checks {
             info["decoder"] = latest.decoder
         }
         print(String(decoding: try JSONSerialization.data(withJSONObject: info, options: .sortedKeys), as: UTF8.self))
-        let active = report.read().filter { $0.playing && $0.videoFrames > 0 }
-        try expect(!active.isEmpty && (active.last?.audioFrames ?? 0) > 0 && ready())
+        try expect(activeCount > 0 && (last?.videoFrames ?? 0) > 0 && (last?.audioFrames ?? 0) > 0 && ready())
+        if args.contains("continuous") {
+            try expect(activeCount == length && last?.playing == true, "连续播放发生中断")
+        }
     }
 }

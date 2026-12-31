@@ -58,9 +58,13 @@ import AVKit
                 width: min(1150, (NSScreen.main?.visibleFrame.width ?? 1280) - 48),
                 height: min(748, (NSScreen.main?.visibleFrame.height ?? 900) - 94)))
         window.center()
-        window.setFrameAutosaveName("PureStream.Main")
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        if store.testing {
+            window.orderBack(nil)
+        } else {
+            window.setFrameAutosaveName("PureStream.Main")
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             if let self, self.handle(event) { return nil }
             return event

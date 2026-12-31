@@ -16,7 +16,7 @@ enum Tab: String, CaseIterable, Identifiable {
 }
 enum Panel: Identifiable {
     case official(Service, URL), groups, login(Service), filters(Message?), comments, playback, details, history,
-        recordings, updates, logs, keys, restore(Backup), accounts
+        recordings, updates, logs, keys, restore(Backup)
     var id: String {
         switch self {
         case .official(let p, _): return p.short + "官方搜索"
@@ -32,7 +32,6 @@ enum Panel: Identifiable {
         case .logs: return "运行日志"
         case .keys: return "键盘快捷键"
         case .restore: return "恢复备份"
-        case .accounts: return "平台账号"
         }
     }
 }
@@ -52,8 +51,9 @@ enum Panel: Identifiable {
     var searchFocus = 0
     var searchService: Service?
     var liveOnly = false
-    var groupID = ""
-    var followState: LiveState?
+    private(set) var followsPosition = RoomPosition()
+    var groupID = "" { didSet { if groupID != oldValue { followsPosition = RoomPosition() } } }
+    var followState: LiveState? { didSet { if followState != oldValue { followsPosition = RoomPosition() } } }
     var refreshing = false
     var category: Category?
     var selectedPlatform: Service?
@@ -65,6 +65,13 @@ enum Panel: Identifiable {
         didSet {
             if library.settings.owner != oldValue.settings.owner || library.settings.repo != oldValue.settings.repo {
                 updater.clear()
+            }
+            if library.settings.defaultPlatform != oldValue.settings.defaultPlatform {
+                category = nil
+                categoryRooms.clear()
+                categories.favorites = false
+                categories.service = library.settings.defaultPlatform
+                if ready && activeTab == .categories && !testing { categories.load(in: self) }
             }
             if library.settings != oldValue.settings { player.config = library.settings }
             if ready { scheduleSave() }
@@ -79,6 +86,7 @@ enum Panel: Identifiable {
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var jumpTask: Task<Void, Never>?
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var artworkTrim: Task<Void, Never>?
     @ObservationIgnored private var lastRefresh: Date?
     @ObservationIgnored private var refreshToken = UUID()
     @ObservationIgnored private var pendingLink: String?
@@ -91,7 +99,11 @@ enum Panel: Identifiable {
         player.onReport = { [weak self] text in self?.notify(text) }
         player.onReturn = { [weak self] in self?.bringBack() }
         player.sessionFor = { [weak self] p in await self?.accounts.access(p) ?? "" }
-        player.onClose = { [weak self] in self?.leaveFullScreenIfNeeded() }
+        player.onClose = { [weak self] in
+            self?.artworkTrim?.cancel()
+            self?.artworkTrim = nil
+            self?.leaveFullScreenIfNeeded()
+        }
     }
     func start() async {
         guard !started else { return }
@@ -108,7 +120,8 @@ enum Panel: Identifiable {
         pressure.setEventHandler { [weak self] in self?.trim() }
         pressure.resume()
         memoryPressure = pressure
-        if let link = pendingLink { pendingLink = nil; openLink(link) } else { discovery.show(in: self) }
+        if let link = pendingLink { pendingLink = nil; openLink(link) }
+        ensureDiscovery()
         await RunLog.shared.add(.init("启动"))
         if library.settings.autoUpdate {
             try? await Task.sleep(for: .seconds(2))
@@ -176,9 +189,17 @@ enum Panel: Identifiable {
         await persist()
         while player.saving { try? await Task.sleep(for: .milliseconds(50)) }
     }
+    // Starting from a room link skips the landing feed until the user returns.
+    func ensureDiscovery() {
+        guard ready, !testing, player.room == nil, activeTab == .discover, !searching, discovery.needsInitialLoad else {
+            return
+        }
+        discovery.show(in: self, service: selectedPlatform)
+    }
     func show(_ tab: Tab) {
         if player.locked { return }
         if player.room != nil { player.close() }
+        jumpTask?.cancel()
         sheet = nil
         searching = false
         if activeTab == tab { category = nil }
@@ -186,7 +207,7 @@ enum Panel: Identifiable {
         if !ready || testing { return }
         switch tab {
         case .discover:
-            if discovery.items.isEmpty { discovery.show(in: self, service: selectedPlatform) }
+            if !discovery.working && discovery.items.isEmpty { discovery.show(in: self, service: selectedPlatform) }
         case .categories:
             if category == nil { categories.load(in: self) }
         case .follows: refreshFollows(manual: false)
@@ -214,6 +235,12 @@ enum Panel: Identifiable {
         sheet = nil
         toast = ""
         player.open(room)
+        // Keep instant return during quick channel checks. Long viewing
+        // sessions do not need decoded cover images from the discovery grid.
+        artworkTrim = Task {
+            do { try await Task.sleep(for: .seconds(12)) } catch { return }
+            ArtCache.shared.releaseThumbnails()
+        }
         player.theater = window?.styleMask.contains(.fullScreen) == true
         player.chatVisibilityChanged()
     }

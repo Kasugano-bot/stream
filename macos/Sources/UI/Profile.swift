@@ -57,10 +57,7 @@ struct ProfileView: View {
     @Environment(Store.self) private var store
     @Environment(\.palette) private var theme
     @LocalState private var count = 0
-    private var logins: String {
-        let names = Service.allCases.filter { store.accounts.active.contains($0) }.map(\.short)
-        return names.isEmpty ? "部分原画需登录" : names.joined(separator: "、")
-    }
+    @LocalState private var logSize = 0
     var body: some View {
         @Bindable var store = store
         let settings = $store.library.settings
@@ -71,33 +68,48 @@ struct ProfileView: View {
             }
             ScrollView {
                 VStack(spacing: 22) {
-                    HStack(spacing: 15) {
-                        BrandMark(size: 54)
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("流光直播").font(.system(size: 20, weight: .bold))
-                            Text("PureStream  \(About.version)    ·    Apple Silicon").font(.callout)
-                                .foregroundStyle(theme.secondary)
-                        }
-                        Spacer()
-                        Button("项目主页", systemImage: "arrow.up.right") { NSWorkspace.shared.open(About.homepage) }
-                    }
-                    .padding(.horizontal, 6).padding(.vertical, 6)
                     GroupCard(title: "") {
-                        SettingLink(symbol: "video", title: "直播录像", value: "\(count) 个") { store.sheet = .recordings }
-                        Divider()
-                        SettingLink(
-                            symbol: "clock.arrow.circlepath", title: "观看历史", value: "\(store.library.history.count) 条"
-                        ) { store.sheet = .history }
-                        Divider()
-                        SettingLink(symbol: "person.crop.circle", title: "平台账号", value: logins) {
-                            store.sheet = .accounts
+                        HStack(spacing: 14) {
+                            BrandMark(size: 47)
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("流光直播").font(.system(size: 20, weight: .bold))
+                                Text("PureStream  ·  Apple Silicon").font(.callout)
+                                    .foregroundStyle(theme.secondary)
+                            }
+                            Spacer()
+                            Button("项目主页", systemImage: "arrow.up.right") { NSWorkspace.shared.open(About.homepage) }
                         }
-                        Divider()
-                        SettingLink(
-                            symbol: "arrow.down.circle", title: "版本更新",
-                            value: store.updater.available?.tag ?? About.version
-                        ) { store.sheet = .updates }
+                        .padding(.top, 9).padding(.bottom, 16)
+                        HStack(spacing: 8) {
+                            ProfileAction(
+                                symbol: "play.rectangle.on.rectangle.fill", title: "直播录像", detail: "\(count) 个"
+                            ) {
+                                store.sheet = .recordings
+                            }
+                            ProfileAction(
+                                symbol: "clock.arrow.circlepath", title: "观看历史",
+                                detail: "\(store.library.history.count) 条"
+                            ) {
+                                store.sheet = .history
+                            }
+                            ProfileAction(
+                                symbol: "arrow.down.square", title: "版本更新",
+                                detail: store.updater.available?.tag ?? About.version
+                            ) {
+                                store.sheet = .updates
+                            }
+                            ProfileAction(
+                                symbol: "ladybug.fill", title: "运行日志",
+                                detail: logSize == 0
+                                    ? "0 KB"
+                                    : ByteCountFormatter.string(fromByteCount: Int64(logSize), countStyle: .file)
+                            ) {
+                                store.sheet = .logs
+                            }
+                        }
+                        .padding(.bottom, 10)
                     }
+                    AccountList()
                     GroupCard(title: "外观") {
                         Setting(symbol: "circle.lefthalf.filled", title: "主题模式") {
                             Picker("主题", selection: settings.theme) {
@@ -173,11 +185,7 @@ struct ProfileView: View {
                             symbol: "square.and.arrow.down", title: "恢复备份", detail: "支持手机端 JSON，可先预览再合并或覆盖",
                             action: store.importBackup)
                     }
-                    GroupCard(title: "诊断") {
-                        SettingLink(symbol: "doc.text.magnifyingglass", title: "运行日志", detail: "最多保留 3 MiB，循环覆盖") {
-                            store.sheet = .logs
-                        }
-                        Divider()
+                    GroupCard(title: "缓存") {
                         SettingLink(symbol: "trash", title: "释放内存缓存") {
                             store.trim(); store.notify("已释放图片和列表缓存")
                         }
@@ -188,37 +196,74 @@ struct ProfileView: View {
             }
         }
         .task(id: store.sheet?.id) {
-            if store.sheet == nil && !store.testing { count = await Recording.list().count }
+            if store.sheet == nil && !store.testing {
+                count = await Recording.list().count
+                logSize = await RunLog.shared.bytes()
+            }
         }
     }
 }
 
-struct AccountList: View {
+private struct ProfileAction: View {
+    let symbol: String
+    let title: String
+    let detail: String
+    var action: () -> Void
+    @Environment(\.palette) private var theme
+    @LocalState private var hovered = false
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 7) {
+                Image(systemName: symbol).font(.system(size: 17, weight: .medium)).foregroundStyle(theme.accent)
+                    .frame(height: 21)
+                Text(title).font(.system(size: 14, weight: .semibold))
+                Text(detail).font(.callout).foregroundStyle(theme.secondary)
+            }
+            .lineLimit(1).frame(maxWidth: .infinity).padding(.vertical, 12)
+            .background(hovered ? theme.selected : theme.inset.opacity(0.76), in: RoundedRectangle(cornerRadius: 14))
+        }
+        .buttonStyle(TapStyle()).onHover { hovered = $0 }
+    }
+}
+
+private struct AccountList: View {
     @Environment(Store.self) private var store
+    @Environment(\.palette) private var theme
     @LocalState private var removing: Service?
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack {
-                Text("在官方页面扫码或网页登录，使用平台允许的清晰度。").foregroundStyle(.secondary)
-                Spacer()
-                Button("检查状态", systemImage: "arrow.clockwise") { Task { await store.accounts.refresh() } }
-                    .disabled(store.accounts.busy)
-            }
-            GroupCard(title: "") {
-                ForEach(Service.allCases.filter(\.supportsLogin)) { service in
-                    Setting(symbol: "person.crop.circle", title: service.title, detail: store.accounts.label(service)) {
-                        if store.accounts.active.contains(service) { Button("退出登录") { removing = service } }
-                        Button(store.accounts.active.contains(service) ? "重新登录" : "登录") {
-                            store.sheet = .login(service)
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
-                    if service != .kuaishou { Divider() }
+        GroupCard(title: "") {
+            Setting(symbol: "person.crop.circle.fill", title: "平台账号", detail: "部分原画需登录") {
+                Button(store.accounts.busy ? "正在检查" : "检查状态", systemImage: "arrow.clockwise") {
+                    Task { await store.accounts.refresh() }
                 }
+                .disabled(store.accounts.busy)
             }
-            Text("Twitch 和 Kick 无需登录。各平台使用独立的网站数据，退出登录会清除本机该平台的数据。")
-                .font(.callout).foregroundStyle(.secondary)
-            Spacer()
+            ForEach(Service.allCases.filter(\.supportsLogin)) { service in
+                Divider()
+                HStack(spacing: 12) {
+                    ServiceDot(service: service, diameter: 10).frame(width: 24)
+                    Text(service.title).font(.system(size: 14, weight: .medium))
+                    let signedIn = store.accounts.active.contains(service)
+                    if signedIn {
+                        Text(store.accounts.expired.contains(service) ? "登录已过期" : "已保存登录信息")
+                            .font(.callout).foregroundStyle(theme.secondary)
+                    }
+                    Spacer(minLength: 4)
+                    if signedIn { Button("退出登录") { removing = service } }
+                    Button {
+                        store.sheet = .login(service)
+                    } label: {
+                        Label(signedIn ? "重新登录" : "登录", systemImage: "rectangle.portrait.and.arrow.right")
+                            .foregroundStyle(theme.accentText).padding(.horizontal, 14).frame(height: 28)
+                            .background(theme.selected, in: Capsule())
+                    }
+                    .buttonStyle(TapStyle())
+                }
+                .padding(.vertical, 9)
+            }
+            Divider()
+            Text("Twitch 和 Kick 无需登录。各平台单独存储，退出登录会清除本机该平台的登录数据。")
+                .font(.callout).foregroundStyle(theme.secondary).padding(.vertical, 10)
         }
         .confirmationDialog(
             "退出\(removing?.short ?? "")登录？",

@@ -61,8 +61,11 @@ struct FollowsView: View {
                     store.followState = nil; store.groupID = ""
                 }
             } else {
-                ScrollView { RoomGrid(items: items, compact: compact).padding(.bottom, 20) }
-                    .id(store.groupID + (store.followState?.rawValue ?? ""))
+                ScrollView {
+                    RoomGrid(items: items, compact: compact).padding(.bottom, 20)
+                        .background(ScrollBookmark(position: store.followsPosition))
+                }
+                .id(store.groupID + (store.followState?.rawValue ?? ""))
             }
         }
         .task(id: store.library.settings.refreshInterval) {

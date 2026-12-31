@@ -141,7 +141,7 @@ final class MovieCapture: @unchecked Sendable {
             lastAudio = frame.dts
         }
     }
-    func finish(_ completion: @escaping (CaptureResult) -> Void) {
+    func finish(_ completion: @escaping @Sendable (CaptureResult) -> Void) {
         lock.withLock {
             guard !closed else { return }
             closed = true
@@ -160,12 +160,16 @@ final class MovieCapture: @unchecked Sendable {
                 }
                 video?.markAsFinished()
                 audio?.markAsFinished()
-                writer.finishWriting { [destination] in
-                    let complete = writer.status == .completed
-                    completion(
-                        CaptureResult(
-                            file: complete ? destination : nil,
-                            warning: complete ? problem : "录像未正常完成，请检查录像文件夹中的片段"))
+                writer.finishWriting { [self] in
+                    // Return to the serial owner before reading final writer state.
+                    self.queue.async {
+                        let complete = self.writer?.status == .completed
+                        self.writer = nil
+                        completion(
+                            CaptureResult(
+                                file: complete ? self.destination : nil,
+                                warning: complete ? problem : "录像未正常完成，请检查录像文件夹中的片段"))
+                    }
                 }
             }
         }

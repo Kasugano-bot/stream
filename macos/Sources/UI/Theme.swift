@@ -62,28 +62,45 @@ struct Glyph: View {
         .buttonStyle(TapStyle()).onHover { hover = $0 }.accessibilityLabel(title).help(title)
     }
 }
+struct ServiceDot: View {
+    let service: Service
+    var diameter: CGFloat = 8
+    var body: some View {
+        Circle().fill(Color(rgb: service.brand)).frame(width: diameter, height: diameter)
+            .overlay { Circle().strokeBorder(.primary.opacity(0.10), lineWidth: 0.6) }
+            .accessibilityHidden(true)
+    }
+}
 struct Chip: View {
     @Environment(\.palette) private var theme
     let title: String
     var symbol = ""
+    var platform: Service?
     var active: Bool
+    var dense = false
     let action: () -> Void
     @LocalState private var over = false
-    init(_ title: String, symbol: String = "", active: Bool, action: @escaping () -> Void) {
+    init(
+        _ title: String, symbol: String = "", platform: Service? = nil, active: Bool, dense: Bool = false,
+        action: @escaping () -> Void
+    ) {
         self.title = title
         self.symbol = symbol
+        self.platform = platform
         self.active = active
+        self.dense = dense
         self.action = action
     }
     var body: some View {
         Button(action: action) {
             HStack(spacing: 5) {
+                if let platform { ServiceDot(service: platform) }
                 if !symbol.isEmpty { Image(systemName: symbol).font(.system(size: 12, weight: .medium)) }
                 Text(title).lineLimit(1)
             }
             .font(.system(size: 13, weight: active ? .semibold : .medium))
             .foregroundStyle(active ? theme.accentText : over ? Color.primary : theme.secondary)
-            .padding(.horizontal, 15).frame(height: 32)
+            .padding(.horizontal, dense ? 6 : platform == nil ? 14 : 11).frame(height: 32)
             .background(active ? theme.selected : over ? theme.inset : theme.inset.opacity(0.65), in: Capsule())
         }
         .buttonStyle(TapStyle()).fixedSize().onHover { over = $0 }
@@ -96,17 +113,29 @@ struct ServicesBar: View {
     var symbol = "sparkles"
     let change: (Service?) -> Void
     var body: some View {
-        ScrollViewReader { scroller in
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    if let first { Chip(first, symbol: symbol, active: selected == nil) { change(nil) }.id("") }
-                    ForEach(Service.allCases) { item in
-                        Chip(item.short, active: selected == item) { change(item) }.id(item.id)
-                    }
+        ViewThatFits(in: .horizontal) {
+            chips(dense: false, showDots: true)
+            chips(dense: true, showDots: true)
+            chips(dense: true, showDots: false)
+            Menu(selected?.title ?? first ?? "选择平台") {
+                if let first { Button(first) { change(nil) } }
+                ForEach(Service.allCases) { item in Button(item.title) { change(item) } }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+    private func chips(dense: Bool, showDots: Bool) -> some View {
+        HStack(spacing: dense ? 4 : 8) {
+            if let first {
+                Chip(first, symbol: dense ? "" : symbol, active: selected == nil, dense: dense) { change(nil) }
+            }
+            ForEach(Service.allCases) { item in
+                Chip(item.short, platform: showDots ? item : nil, active: selected == item, dense: dense) {
+                    change(item)
                 }
             }
-            .onChange(of: selected, initial: true) { _, p in scroller.scrollTo(p?.id ?? "") }
         }
+        .fixedSize()
     }
 }
 struct Placeholder: View {
@@ -150,10 +179,12 @@ struct SearchBar: View {
 struct Header<Actions: View>: View {
     let title: String
     var back: (() -> Void)?
+    var mark = false
     @ViewBuilder var actions: () -> Actions
     var body: some View {
         HStack(spacing: 10) {
             if let back { Glyph("chevron.backward", "返回", action: back) }
+            if mark { BrandMark(size: 32) }
             Text(title).font(.system(size: 23, weight: .bold)).lineLimit(1).layoutPriority(1)
             Spacer(minLength: 6)
             actions()

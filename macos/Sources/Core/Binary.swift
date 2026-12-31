@@ -113,7 +113,7 @@ enum OfflineRegion {
             }
             var label = [CChar](repeating: 0, count: Int(NI_MAXHOST))
             if getnameinfo(address, entry.ai_addrlen, &label, socklen_t(label.count), nil, 0, NI_NUMERICHOST) == 0 {
-                return String(cString: label)
+                return String(decoding: label.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }, as: UTF8.self)
             }
         }
         return nil

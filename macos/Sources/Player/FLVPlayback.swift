@@ -32,7 +32,9 @@ struct PlaybackStats: Equatable, Sendable {
 
 /// A small presentation queue for streams with decode-order B frames.
 /// VideoToolbox returns IOSurfaces. No pixel readback or format conversion.
-private final class OrderedVideo {
+// All calls are confined to FLVPlayback's serial queue. The decoder is
+// synchronous (no temporal/asynchronous flags), including its output callback.
+private final class OrderedVideo: @unchecked Sendable {
     private let software: Bool
     private var buffered = [(time: CMTime, sample: CMSampleBuffer)]()
     private var depth = 8
@@ -146,12 +148,10 @@ final class FLVPlayback: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private var primed = false, suspended = false
     private var received = 0, submitted = 0
     private var maxPTS = 0.0, lastTick = ProcessInfo.processInfo.systemUptime
-    private var firstPacket: Double?
     private var startTime = ProcessInfo.processInfo.systemUptime
     private var suppressUntilKey = true
     private var tickTimer: DispatchSourceTimer?
     private var lastVideo = 0.0, lastBytes = 0.0
-    private var retries = 0
     private var lastMetrics: (frames: Int, drops: Int, time: Double)?
     private var measuring = false
     private var observedDrops = 0
@@ -170,7 +170,7 @@ final class FLVPlayback: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private var onStats: @Sendable (PlaybackStats) -> Void
     private var onRenew: @Sendable () -> Void
 
-    init(
+    @MainActor init(
         layer: AVSampleBufferDisplayLayer, software: Bool, volume: Float,
         onStats: @escaping @Sendable (PlaybackStats) -> Void,
         onRenew: @escaping @Sendable () -> Void
@@ -218,8 +218,13 @@ final class FLVPlayback: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         task?.cancel()
         task = nil
         if resume {
-            retries += 1
-            parser = FLVDemux(baseTimeMS: Int64(maxPTS * 1000) + 30)
+            parser = FLVDemux(replacing: parser)
+            // Do not count an old visible frame as a successful reconnection.
+            // A healthy, still-buffered renderer may keep draining in place.
+            displayGeneration += 1
+            visibleFrame = false
+            primed = false
+            stats.playing = false
             if !running || clock.currentTime().seconds - maxPTS > 0.25 { resetTimeline() }
         }
         refreshing = false
@@ -280,7 +285,7 @@ final class FLVPlayback: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             }
         }
     }
-    func stopRecording(_ done: @escaping (CaptureResult) -> Void) {
+    func stopRecording(_ done: @escaping @Sendable (CaptureResult) -> Void) {
         queue.async { [self] in
             guard let current = recorder else { done(CaptureResult(file: nil, warning: "没有正在进行的录像")); return }
             recorder = nil
@@ -341,7 +346,6 @@ final class FLVPlayback: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         running = false
         primed = false
         suppressUntilKey = true
-        firstPacket = nil
         stats.playing = false
         if suspended { task?.resume(); suspended = false }
     }
@@ -359,6 +363,13 @@ final class FLVPlayback: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         if frame.video { lastVideo = ProcessInfo.processInfo.systemUptime }
         if paused { return }
         if frame.video && !videoEnabled { return }
+        if waiting && (frame.video || !videoEnabled) {
+            // The first response may arrive long after connect(). Re-anchor
+            // late media on arrival rather than submitting a whole stream
+            // behind the playback clock. The recorder keeps its own timeline.
+            if running && frame.dts.seconds - clock.currentTime().seconds < 0.12 { resetTimeline() }
+            waiting = false
+        }
         if frame.video && suppressUntilKey {
             guard frame.key else { return }
             suppressUntilKey = false
@@ -369,7 +380,6 @@ final class FLVPlayback: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             let at = CMTimeAdd(now, CMTime(value: 350, timescale: 1000))
             clock.setRate(1, time: frame.dts, atHostTime: at)
             running = true
-            firstPacket = frame.pts.seconds
         }
         if pending.isEmpty && ready(frame) { try render(frame); return }
         guard pending.count < 960 && pendingBytes + frame.bytes <= 12 * 1024 * 1024 else {
@@ -391,10 +401,12 @@ final class FLVPlayback: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private func awaitReady() {
         guard let first = pending.first else { return }
         draining = true
-        let renderer: AVQueuedSampleBufferRendering = first.video ? video : audio
-        renderer.requestMediaDataWhenReady(on: queue) { [weak self, weak renderer] in
-            renderer?.stopRequestingMediaData()
-            self?.drain()
+        let waitingForVideo = first.video
+        let renderer: AVQueuedSampleBufferRendering = waitingForVideo ? video : audio
+        renderer.requestMediaDataWhenReady(on: queue) { [weak self] in
+            guard let self else { return }
+            if waitingForVideo { self.video.stopRequestingMediaData() } else { self.audio.stopRequestingMediaData() }
+            self.drain()
         }
     }
     private func drain() {
@@ -437,10 +449,9 @@ final class FLVPlayback: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             audio.enqueue(frame.sample)
             stats.audioFrames += 1
         }
-        if !primed && (frame.video || !videoEnabled) {
+        if !primed && !waiting && (frame.video || !videoEnabled) {
             primed = true
             if frame.video { observeFirstImage(displayGeneration) }
-            waiting = false
             stats.size = "\(parser.dimensions.width) × \(parser.dimensions.height)"
             stats.codec = parser.codec
             stats.decoder = software ? "软件兼容 · VideoToolbox" : "系统优先 · AVFoundation"
@@ -463,7 +474,7 @@ final class FLVPlayback: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             if audio.status == .failed { fail("音频解码中断，请切换线路"); return }
             if #unavailable(macOS 14.4) { visibleFrame = video.status == .rendering && stats.videoFrames > 0 }
             if (visibleFrame || !videoEnabled) && stats.firstFrame == 0 { stats.firstFrame = now - startTime }
-            stats.playing = primed && available > -0.35 && (visibleFrame || !videoEnabled)
+            stats.playing = !waiting && primed && available > -0.35 && (visibleFrame || !videoEnabled)
             if catchUp && available > 1.65 && clock.rate == 1 { clock.rate = 1.04 }
             if available < 0.65 && clock.rate > 1 { clock.rate = 1 }
             stats.rate = Double(clock.rate)

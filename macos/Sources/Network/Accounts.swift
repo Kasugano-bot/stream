@@ -98,11 +98,6 @@ extension Service {
         await data.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
         await CatalogCache.shared.clear()
     }
-    func label(_ p: Service) -> String {
-        if expired.contains(p) { return "登录已过期 · 点击重新登录" }
-        if active.contains(p) { return "已保存登录信息" }
-        return "未登录"
-    }
 }
 
 struct LoginPage: NSViewRepresentable {
@@ -119,7 +114,7 @@ struct LoginPage: NSViewRepresentable {
         init(_ parent: LoginPage) { self.parent = parent }
         func webView(
             _ view: WKWebView, decidePolicyFor action: WKNavigationAction,
-            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+            decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
         ) {
             if action.targetFrame?.isMainFrame == false { decisionHandler(.allow); return }
             guard let url = action.request.url, url.scheme == "https", parent.platform.owns(url.host) else {

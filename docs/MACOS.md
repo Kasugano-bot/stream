@@ -12,7 +12,7 @@ shasum -a 256 -c PureStream-v1.5.0-macos-arm64.zip.sha256
 
 在手机的「我的」中导出 JSON，传到 Mac，在 Mac 的「我的 → 恢复备份」选择文件。预览后选择「合并」或「覆盖」。合并保留 Mac 的偏好，再按房间别名、分组和规则去重。覆盖会替换备份中列明的数据，空列表也会生效。反向迁移时在 Mac 选择「导出备份」。登录凭据、直播录像、运行日志和更新用的只读令牌不随备份迁移。
 
-四个入口的顺序与手机相同。宽窗口用侧栏，小于 680 点时切到底栏。窗口宽度达到 850 点后聊天放到视频右侧，较窄时放在下方。右键直播卡片可以关注、置顶和分组，右键一条聊天消息可以复制或按昵称、关键词屏蔽。触控板捏合可放大视频至 4 倍，放大后可拖动。
+四个入口的顺序与手机相同。宽窗口用侧栏，小于 680 点时切到底栏。窗口宽度达到 850 点后聊天放到视频右侧，较窄时放在下方。切页或退房时会记住房间列表的滚动位置。右键直播卡片可以关注、置顶和分组，右键一条聊天消息可以复制或按昵称、关键词屏蔽。触控板捏合可放大视频至 4 倍，放大后可拖动。
 
 | 入口 | 使用方法 |
 | --- | --- |
@@ -52,7 +52,7 @@ shasum -a 256 -c PureStream-v1.5.0-macos-arm64.zip.sha256
 
 ## 为什么选 Swift
 
-应用界面、业务和媒体管线都在本机 Swift 进程中运行。SwiftUI 负责页面，AppKit 负责窗口、键盘与聊天的增量排版，Core Animation 只在弹幕移动时驱动动画。FLV 的 AVC、HEVC 和 AAC 保持压缩状态送入系统渲染器，软件兼容模式使用 VideoToolbox。HLS 由 AVPlayer 处理，回环地址上的临时转发器只服务当前直播的播放清单和分片。播放与录制复用同一份数据，不启动常驻后台服务。应用包不包含 JVM、浏览器内核、FFmpeg 或第三方播放器。
+应用界面、业务和媒体管线都在本机 Swift 进程中运行，构建使用 Swift 6 语言模式。SwiftUI 负责页面，AppKit 负责窗口、键盘与聊天的增量排版，Core Animation 只在弹幕移动时驱动动画。FLV 的 AVC、HEVC 和 AAC 保持压缩状态送入系统渲染器，软件兼容模式使用 VideoToolbox。HLS 由 AVPlayer 处理，回环地址上的临时转发器只服务当前直播的播放清单和分片。播放与录制复用同一份数据，不启动常驻后台服务。应用包不包含 JVM、浏览器内核、FFmpeg 或第三方播放器。
 
 以下结果来自一台 Apple Silicon M6 Mac mini，macOS 27.3。数字用于该应用的选型，不能推广到所有语言、设备或直播源。
 
@@ -73,7 +73,13 @@ shasum -a 256 -c PureStream-v1.5.0-macos-arm64.zip.sha256
 
 在优化构建的 1140 × 744 点窗口中，单次 1080p AVC 实播采样 147.7 秒，平均单核 CPU 占用约 7.9%，物理内存占用中位数 86.2 MiB。145 次采样均为播放状态，系统报告丢帧数和线路恢复次数均为 0。此轮窗口被遮挡并进入后台听播后约为 2.35% 单核 CPU。测试进程静音，使用测试资料库。CPU 统计不包含 WindowServer 和独立系统媒体进程，内存取进程的 `phys_footprint`，与上表的峰值 RSS 口径不同。
 
+发现页的封面在后台队列缩放。快速切换房间时可复用已解码缩略图。进入直播 12 秒后释放这些缩略图，只保留一小批压缩图像，缓存成本限额为 3 MiB。一次回测中，20 张已加载封面在进房 4 秒时均可复用，15 秒时解码缓存归零。返回列表后约 79 ms 检测到至少 8 张封面就绪，2 秒后共有 12 张。收到内存压力通知时同时清理压缩图像和解码缓存。
+
 另用 1920 × 1080、60 fps、带 B 帧的 AVC 与 48 kHz 立体声 AAC 合成流单独测量播放与录制管线。连续采样 180 秒，系统共报告 10,940 帧、0 丢帧，平均单核 CPU 5.93%，测试进程物理内存中位数 18.7 MiB。录制从播放后的首个可用关键帧起算，文件实测视频 179.75 秒、音频 179.73 秒，两轨均能完整解码，解码时间戳单调递增。此项使用本机回环网络及小窗口，不含发现页、聊天、弹幕或远端网络开销。
+
+另用 HEVC 合成流（60 fps、48 kHz 立体声静音 AAC）各取 66 次采样。1440p、2160p 每组均报告 3,980 帧、0 丢帧。录像解码得到 3,809、3,801 个视频包，两轨解码时间戳均单调递增。视频由系统解码并缩放到测试窗口，未测量外接 4K 显示器的扫描输出。
+
+续录回归使用同一段合成素材，每段都从零开始，依次拼接 24 段。含 B 帧的 AVC 与 HEVC 样本均检查了相邻段的解码时间、首帧和上一段末帧的显示顺序。另用 FFmpeg 完整解码，得到 9,070 帧和 8,993 帧，音视频包的解码时间均严格递增。按 AVFoundation 的轨道结束时间计算，两组音视频差值约为 87 ms 和 39 ms。真实平台发生中断时仍可能丢失断连期间的内容。
 
 离线属地数据由手机端的同一份 IPv4、IPv6 索引构建。打包时每四块合为一页，使用系统 Compression 框架的 LZMA 编码，逐块解压核对 448 个原始数据块。资源由 3,095,719 字节缩到 2,506,596 字节。打开详情查询时按需映射文件，每页最大 128 KiB，不在启动时整库解压。
 
@@ -96,16 +102,22 @@ shasum -a 256 -c PureStream-v1.5.0-macos-arm64.zip.sha256
 
 ```bash
 ./scripts/local-ci.sh test --macos catalog
+macos/.build/Tests navigation
+macos/.build/Tests ui layouts
 macos/.build/Tests browse
 macos/.build/Tests ui player huya:798 pip
 macos/.build/Tests ui player twitch:stylishnoob4 pip-controls
+macos/.build/Tests resources artwork huya:798
 macos/.build/Tests resources cycles huya:798 twitch:stylishnoob4 10
 macos/.build/Tests media /path/to/fixture.flv
+macos/.build/Tests splice /path/to/continuous60.flv 24
 macos/.build/Tests hls /path/to/test.m3u8 record 6
 ./scripts/local-ci.sh profile --macos huya:798 145
 ./scripts/local-ci.sh profile --macos --fixture /path/to/continuous60.flv --seconds 180 --flags record
+PURESTREAM_TEST_VISIBLE=1 python3 macos/Tests/stream_fixture.py /path/to/continuous60.flv --seconds 25 --interrupt 9 --backup-delay 1.2
+./scripts/local-ci.sh profile --macos --fixture /path/to/hevc60.flv --loop --seconds 1920 --flags record continuous
 ./scripts/local-ci.sh compare-ui --macos
 ./scripts/local-ci.sh compare --macos
 ```
 
-语言对照还需安装 Rust 编译器。对照程序和测试素材不随应用分发。
+测试进程默认将视频窗口置后。比较可见窗口的帧数时，给续录测试设置 `PURESTREAM_TEST_VISIBLE=1`，或给合成流性能测试的 `--flags` 添加 `visible`，同时避免其他窗口遮挡测试窗口。`--loop` 需要测试机上的 FFmpeg 循环封装合成素材。一场 32 分钟约 19 Mbit/s 的录像需预留 5 GB 空间。语言对照还需安装 Rust 编译器。对照程序和测试素材不随应用分发。

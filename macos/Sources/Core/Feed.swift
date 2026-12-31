@@ -1,6 +1,13 @@
 import Foundation
 import Observation
 
+/// Keep a lightweight position, never retain the feed's view or its thumbnails.
+@MainActor final class RoomPosition {
+    var offset: CGFloat = 0
+    var height: CGFloat = 0
+    var width: CGFloat = 0
+}
+
 @MainActor @Observable final class Feed {
     struct Request: Equatable {
         var service: Service?
@@ -16,6 +23,8 @@ import Observation
         var scope = ""
         var canLoad: Bool { !waiting.isEmpty || !exhausted }
     }
+    private(set) var position = RoomPosition()
+    var needsInitialLoad: Bool { sections.isEmpty && items.isEmpty && !working }
     var items = [Room]()
     private(set) var request = Request()
     var working = false
@@ -37,6 +46,7 @@ import Observation
         items.removeAll()
         seen.removeAll()
         sections.removeAll()
+        position = RoomPosition()
         failures.removeAll()
         scopes.removeAll()
         request = Request()

@@ -5,13 +5,6 @@ enum About {
     static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "开发版"
     static let homepage = URL(string: "https://github.com/Kasugano-bot/stream")!
     static let device = ProcessInfo.processInfo.operatingSystemVersionString
-    static var recordingCount: Int {
-        (try? FileManager.default.contentsOfDirectory(at: Paths.movies, includingPropertiesForKeys: nil)
-            .filter {
-                ["mp4", "ts", "m4v", "mov"].contains($0.pathExtension.lowercased())
-            }
-            .count) ?? 0
-    }
 }
 
 actor RunLog {
@@ -34,6 +27,12 @@ actor RunLog {
             self.format = format
             self.stats = stats
         }
+    }
+    func bytes() -> Int {
+        [current, previous]
+            .reduce(0) { sum, url in
+                sum + ((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+            }
     }
     func add(_ e: Event) {
         var line = "\(formatter.string(from:Date())) [\(e.platform?.short ?? "应用")] \(e.action) \(e.format)"

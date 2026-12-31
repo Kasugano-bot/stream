@@ -11,7 +11,7 @@ version=$(sed -n 's/.*versionName *= *.*?: *"\([^"]*\)".*/\1/p' app/build.gradle
 number=$(sed -n 's/^[[:space:]]*versionCode *= *.*?: *\([0-9][0-9]*\) *$/\1/p' app/build.gradle.kts | head -1)
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$number" =~ ^[1-9][0-9]*$ ]]
 sources=(macos/Sources/*/*.swift)
-options=(-parse-as-library -swift-version 5 -module-name PureStream -sdk "$(xcrun --sdk macosx --show-sdk-path)" -Xlinker -dead_strip)
+options=(-parse-as-library -swift-version 6 -module-name PureStream -sdk "$(xcrun --sdk macosx --show-sdk-path)" -Xlinker -dead_strip)
 host=$(uname -m)
 test_mac() {
   xcrun swiftc "${options[@]}" -whole-module-optimization -target "$host-apple-macosx14.0" -D TESTING -g "${sources[@]}" macos/Tests/*.swift -o "$build/Tests"

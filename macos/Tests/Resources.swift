@@ -124,6 +124,45 @@ extension Checks {
         }
         try expect(store.discovery.items.count > 6)
         try await Task.sleep(for: .seconds(4))
+        if args.contains("artwork") {
+            let covers = store.discovery.items.map { "480|" + $0.coverUrl.or($0.streamerAvatar) }.unique()
+            func thumbnails() -> Int { covers.filter { ArtCache.shared.get($0) != nil }.count }
+            let loaded = thumbnails()
+            try expect(loaded >= 4, "封面未能加载")
+            store.open(room)
+            try await Task.sleep(for: .seconds(4))
+            try expect(player.phase == .playing && player.muted && player.volumeLevel == 0)
+            let short = thumbnails()
+            try expect(short > 0, "快速选台期间过早释放了封面")
+            let before = memory().footprint
+            try await Task.sleep(for: .seconds(11))
+            let long = thumbnails()
+            let after = memory().footprint
+            try expect(long == 0, "观看期间仍缓存了已解码封面")
+            let start = ArtCache.shared.sample
+            let clock = ProcessInfo.processInfo.systemUptime
+            store.back()
+            for _ in 0..<100 {
+                if thumbnails() >= min(loaded, 8) { break }
+                try await Task.sleep(for: .milliseconds(40))
+            }
+            let elapsed = ProcessInfo.processInfo.systemUptime - clock
+            try await Task.sleep(for: .seconds(2))
+            let end = ArtCache.shared.sample
+            let restored = thumbnails()
+            let data: [String: Any] = [
+                "covers_loaded": loaded, "short_stay": short, "long_stay": long, "restored": restored,
+                "bytes_before": before, "bytes_after": after, "visible_seconds": elapsed,
+                "reused_images": end.hits - start.hits, "image_requests": end.fetched - start.fetched,
+            ]
+            print(
+                String(decoding: try JSONSerialization.data(withJSONObject: data, options: .sortedKeys), as: UTF8.self))
+            try expect(restored >= min(loaded, 8) && end.hits > start.hits)
+            store.trim()
+            try expect(thumbnails() == 0)
+            await store.shutdown()
+            return
+        }
         try await report("discovery", seconds: 12)
         let opening = ProcessInfo.processInfo.systemUptime
         store.open(room)

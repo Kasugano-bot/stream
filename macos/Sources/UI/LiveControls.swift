@@ -120,6 +120,7 @@ struct ControlBar: View {
 
 struct ChatPanel: View {
     let feed: ChatFeed
+    var compact = false
     @Environment(Store.self) private var store
     @Environment(\.palette) private var theme
     @LocalState private var info = false
@@ -131,9 +132,10 @@ struct ChatPanel: View {
                 Chip("聊天", active: !info) { info = false }
                 Chip("简介", active: info) { info = true }
                 Spacer()
+                if compact && !feed.messages.isEmpty { status }
                 Glyph("text.badge.xmark", "弹幕屏蔽", size: 15) { store.sheet = .filters(nil) }
             }
-            .padding(.horizontal, 14).frame(height: 60)
+            .padding(.horizontal, 14).frame(height: compact ? 42 : 60)
             Divider()
             if info, let room = store.player.room {
                 ScrollView {
@@ -152,7 +154,9 @@ struct ChatPanel: View {
                         rows: feed.messages, theme: theme, scroll: jump, onPosition: { atEnd = $0 },
                         onMenu: { store.sheet = .filters($0) })
                     if feed.messages.isEmpty {
-                        VStack(spacing: 10) {
+                        let layout =
+                            compact ? AnyLayout(HStackLayout(spacing: 8)) : AnyLayout(VStackLayout(spacing: 10))
+                        layout {
                             Text(feed.status.or("正在接入实时弹幕…")).font(.callout).multilineTextAlignment(.center)
                                 .foregroundStyle(theme.secondary)
                             if (feed.status.contains("暂") || feed.status.contains("重试")), let room = store.player.room {
@@ -162,19 +166,25 @@ struct ChatPanel: View {
                                 if let url = room.address.https { Link("官方直播间", destination: url) }
                             }
                         }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity).padding(16)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity).padding(compact ? 8 : 16)
                     }
                     if !atEnd { Button("回到底部", systemImage: "arrow.down") { jump += 1 }.padding(.bottom, 9) }
                 }
-                HStack(spacing: 7) {
-                    Circle().fill(feed.status.contains("已连接") ? Color.green : .secondary).frame(width: 6, height: 6)
-                    Text(feed.status.or("暂无实时弹幕")).font(.caption).lineLimit(1).foregroundStyle(theme.secondary)
-                    Spacer()
+                if !compact {
+                    HStack {
+                        status; Spacer()
+                    }
+                    .padding(.horizontal, 14).frame(height: 34).background(theme.rail)
                 }
-                .padding(.horizontal, 14).frame(height: 34).background(theme.rail)
             }
         }
         .disabled(store.player.locked)
+    }
+    private var status: some View {
+        HStack(spacing: 7) {
+            Circle().fill(feed.status.contains("已连接") ? Color.green : .secondary).frame(width: 6, height: 6)
+            Text(feed.status.or("暂无实时弹幕")).font(.caption).lineLimit(1).foregroundStyle(theme.secondary)
+        }
     }
 }
 

@@ -33,16 +33,28 @@ struct RoomActions: View {
 }
 struct RoomTag: View {
     let room: Room
+    var compact = false
     var body: some View {
         HStack(spacing: 4) {
-            if room.isPinned { Image(systemName: "pin.fill") }
-            if room.status == .live {
-                Image(systemName: "waveform").foregroundStyle(Color(rgb: 0x62edeb))
+            HStack(spacing: 4) {
+                if room.isPinned { Image(systemName: "pin.fill") }
+                Circle().fill(room.status == .live ? Color(rgb: 0x61e3a5) : room.status == .replay ? .orange : .gray)
+                    .frame(width: 6, height: 6)
+                Text(room.status.title)
             }
-            Text(room.status == .live ? room.platform.short : room.status.title)
+            .padding(.horizontal, 7).padding(.vertical, 4)
+            .background(.black.opacity(0.64), in: Capsule())
+            if !compact {
+                Spacer(minLength: 0)
+                HStack(spacing: 4) {
+                    ServiceDot(service: room.platform)
+                    Text(room.platform.short)
+                }
+                .padding(.horizontal, 7).padding(.vertical, 4)
+                .background(.black.opacity(0.64), in: Capsule())
+            }
         }
-        .font(.system(size: 11, weight: .semibold)).foregroundStyle(.white)
-        .padding(.horizontal, 8).padding(.vertical, 4).background(.black.opacity(0.57), in: Capsule())
+        .font(.system(size: 11, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
     }
 }
 struct RoomCard: View {
@@ -75,9 +87,11 @@ struct RoomCard: View {
         HStack(spacing: 14) {
             Artwork(room.coverUrl.or(room.streamerAvatar), pixels: 248).frame(width: 118, height: 66)
                 .clipShape(RoundedRectangle(cornerRadius: 10))
-                .overlay(alignment: .topLeading) { RoomTag(room: room).padding(5) }
+                .overlay(alignment: .topLeading) { RoomTag(room: room, compact: true).padding(5) }
             VStack(alignment: .leading, spacing: 6) {
-                Text(room.name).font(.headline)
+                HStack(spacing: 6) {
+                    ServiceDot(service: room.platform); Text(room.name).font(.headline)
+                }
                 Text(room.subtitle).foregroundStyle(theme.secondary)
             }
             Spacer()
@@ -103,7 +117,12 @@ struct RoomCard: View {
                         Text(room.areaName.or(room.platform.short)).lineLimit(1)
                         Spacer()
                         if room.viewerCount > 0 && room.status != .offline {
-                            Label(room.viewerCount.viewers, systemImage: "person.2.fill").fixedSize()
+                            HStack(spacing: 4) {
+                                Image(systemName: "flame.fill").foregroundStyle(Color(rgb: 0xffa466))
+                                Text(room.viewerCount.viewers)
+                            }
+                            .padding(.horizontal, 6).padding(.vertical, 3)
+                            .background(.black.opacity(0.45), in: Capsule()).fixedSize()
                         }
                     }
                     .font(.system(size: 11, weight: .medium)).foregroundStyle(.white)
@@ -159,7 +178,7 @@ struct FeedView: View {
                     detail: feed.error, label: "重新加载", action: store.refresh)
             } else {
                 ScrollView {
-                    RoomGrid(items: rows)
+                    RoomGrid(items: rows).background(ScrollBookmark(position: feed.position))
                     HStack {
                         if feed.working {
                             ProgressView().controlSize(.small); Text("正在加载其他平台").foregroundStyle(.secondary)
@@ -182,10 +201,11 @@ struct FeedView: View {
     }
 }
 struct DiscoverView: View {
+    var compact = false
     @Environment(Store.self) private var store
     var body: some View {
         VStack(spacing: 16) {
-            Header(title: "流光直播") {
+            Header(title: "流光直播", mark: compact) {
                 SearchBar()
                 Glyph("arrow.clockwise", "刷新   ⌘R", action: store.refresh)
             }
@@ -194,7 +214,7 @@ struct DiscoverView: View {
                 store.selectedPlatform = p
                 store.discovery.show(in: store, service: p)
             }
-            FeedView(feed: store.discovery)
+            FeedView(feed: store.discovery).onAppear { store.ensureDiscovery() }
         }
     }
 }
