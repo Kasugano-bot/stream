@@ -1,0 +1,111 @@
+import Foundation
+import zlib
+
+extension Data {
+    mutating func integer<T: FixedWidthInteger>(_ value: T, little: Bool = false) {
+        var n = little ? value.littleEndian : value.bigEndian
+        Swift.withUnsafeBytes(of:&n) { append(contentsOf:$0) }
+    }
+    func unpack(_ offset: Int, _ width: Int = 4, little: Bool = false) -> Int? {
+        guard offset >= 0, (1...8).contains(width), offset <= count-width else { return nil }
+        var n = 0
+        for i in 0..<width { n = (n << 8) | Int(self[startIndex + offset + (little ? width-1-i : i)]) }
+        return n
+    }
+    func expanded(limit: Int = 4*1024*1024) -> Data? {
+        guard count > 0 && count < 8*1024*1024, limit > 0 else { return nil }
+        var stream = z_stream()
+        guard inflateInit2_(&stream,47,ZLIB_VERSION,Int32(MemoryLayout<z_stream>.size)) == Z_OK else { return nil }
+        defer { inflateEnd(&stream) }
+        return withUnsafeBytes { input in
+            stream.next_in = UnsafeMutablePointer(mutating:input.bindMemory(to:Bytef.self).baseAddress)
+            stream.avail_in = uInt(input.count)
+            var result = Data()
+            var chunk = [UInt8](repeating:0,count:Swift.min(32*1024,limit))
+            while true {
+                let status = chunk.withUnsafeMutableBytes { output -> Int32 in
+                    stream.next_out = output.bindMemory(to:Bytef.self).baseAddress
+                    stream.avail_out = uInt(output.count)
+                    return inflate(&stream,Z_NO_FLUSH)
+                }
+                let n = chunk.count-Int(stream.avail_out)
+                guard n <= limit-result.count else { return nil }
+                result.append(contentsOf:chunk.prefix(n))
+                if status == Z_STREAM_END { return result }
+                if status != Z_OK || n == 0 { return nil }
+            }
+        }
+    }
+}
+
+enum OfflineRegion {
+    static func find(_ address: String, file: URL? = Bundle.main.url(forResource:"regions",withExtension:"psip")) -> String? {
+        let v6 = address.contains(":")
+        var key = [UInt8](repeating:0,count:v6 ? 16 : 4)
+        guard inet_pton(v6 ? AF_INET6 : AF_INET,address,&key) == 1 else { return nil }
+        if !v6 && (key[0] == 127 || key[0] == 10 || key[0] == 0 || (key[0] == 192 && key[1] == 168) ||
+            (key[0] == 172 && (16...31).contains(key[1])) || (key[0] == 198 && (18...19).contains(key[1]))) { return "本地或保留地址" }
+        if v6 && ((key[0] & 0xfe) == 0xfc || key.dropLast().allSatisfy { $0 == 0 }) { return "本地或保留地址" }
+        guard let file, let table = try? Data(contentsOf:file,options:.mappedIfSafe),table.unpack(0) == 0x50534932,
+              let v4Count = table.unpack(4),let v6Count = table.unpack(8),let places = table.unpack(12),let networks = table.unpack(16),
+              (1...4096).contains(v4Count),(1...4096).contains(v6Count),(1...128).contains(places),(1...128).contains(networks) else { return nil }
+        let v6Start = 20+12*v4Count, placeStart = v6Start+24*v6Count
+        let networkStart = placeStart+8*places
+        guard table.count >= networkStart+8*networks else { return nil }
+        func block(_ at: Int) -> Data? {
+            guard let offset = table.unpack(at),let size = table.unpack(at+4),
+                  (5...262144).contains(size),offset+size <= table.count,let n = table.unpack(offset),(1...131072).contains(n),
+                  let data = table.subdata(in:offset+4..<offset+size).expanded(limit:n), data.count == n else { return nil }
+            return data
+        }
+        func label(_ id: Int, _ start: Int, _ count: Int) -> String? {
+            guard id/512 < count, let data = block(start+8*(id/512)) else { return nil }
+            let labels = data.split(separator:10,omittingEmptySubsequences:false)
+            guard id%512 < labels.count else { return nil }
+            return String(decoding:labels[id%512],as:UTF8.self)
+        }
+        let base = v6 ? v6Start : 20
+        let stride = key.count+8
+        var low = 0, high = v6 ? v6Count : v4Count
+        while low+1 < high {
+            let mid = (low+high)/2, i = base+mid*stride
+            if key.lexicographicallyPrecedes(table[i..<i+key.count]) { high = mid } else { low = mid }
+        }
+        let start = base+low*stride
+        var current = Array(table[start..<start+key.count])
+        guard let ranges = block(start+key.count), let count = ranges.unpack(0,2),(1...4096).contains(count),
+              ranges.count >= count*4+2 else { return nil }
+        let ids = ranges.count-count*4
+        var cursor = 2, selected = 0
+        for row in 1..<count {
+            guard cursor < ids else { return nil }
+            let tag = Int(ranges[cursor]),len = (tag & 15)+1
+            var p = current.count-1-(tag >> 4),carry = 0
+            cursor += 1
+            guard len <= p+1, cursor+len <= ids else { return nil }
+            for byte in ranges[cursor..<cursor+len].reversed() {
+                let total = Int(current[p])+Int(byte)+carry
+                current[p] = UInt8(truncatingIfNeeded:total)
+                carry = total >> 8
+                p -= 1
+            }
+            while carry != 0 {
+                guard p >= 0 else { return nil }
+                let total = Int(current[p])+carry
+                current[p] = UInt8(truncatingIfNeeded:total)
+                carry = total >> 8
+                p -= 1
+            }
+            if key.lexicographicallyPrecedes(current) { break }
+            selected = row
+            cursor += len
+        }
+        guard let code = ranges.unpack(ids+2*selected,2),let provider = ranges.unpack(ids+2*(count+selected),2),
+              let place = label(code,placeStart,places),let network = label(provider,networkStart,networks) else { return nil }
+        var pieces = place.components(separatedBy:"|")
+        guard pieces.count == 3 else { return nil }
+        pieces[0] = Locale(identifier:"zh_CN").localizedString(forRegionCode:pieces[0]) ?? pieces[0]
+        pieces.append(network)
+        return pieces.filter { !$0.isEmpty }.unique().joined(separator:" · ")
+    }
+}

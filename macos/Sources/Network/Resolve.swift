@@ -98,14 +98,8 @@ extension Endpoint {
                 let bits = rate["iBitRate"].int
                 for entry in lines {
                     guard let base = entry.s("url").replacingOccurrences(of:"&amp;",with:"&").https,
-                          var c = URLComponents(url:base,resolvingAgainstBaseURL:false) else { continue }
-                    if bits > 0 {
-                        var params = (c.percentEncodedQuery ?? "").split(separator:"&").map(String.init).filter { !$0.hasPrefix("ratio=") }
-                        params.append("ratio=\(bits)")
-                        c.percentEncodedQuery = params.joined(separator:"&")
-                    }
+                          let url = HuyaRequest.playback(base,rate:bits) else { continue }
                     let code = entry.s("cdnType").uppercased()
-                    guard let url = c.url else { continue }
                     let label = rate.s("sDisplayName").or("原画")
                     sources.append(Source(url:url,quality:label,line:names[code].map { "\($0) \(code)" } ?? code,format:type,
                                           codec:rate["iCodecType"].int == 1 ? "HEVC" : "AVC",

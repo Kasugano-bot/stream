@@ -1,0 +1,254 @@
+import Foundation
+
+/// Public live chat. No session, playback URL or message body is ever logged.
+struct LiveChat {
+    let room: Broadcast
+    let endpoint: Endpoint
+    let emit: @Sendable ([Message]) -> Void
+    let state: @Sendable (String) -> Void
+    private var number: String { room.room.number }
+    private var service: Service { room.room.platform }
+    private var unavailable: AppFailure { AppFailure("暂时无法连接聊天") }
+
+    func run() async {
+        var delay = 2
+        while !Task.isCancelled {
+            let started = Date()
+            do {
+                state("连接中")
+                switch service {
+                case .kuaishou: try await mobile()
+                case .douyin: try await douyin()
+                case .bilibili:
+                    do { try await socket() }
+                    catch { try Task.checkCancellation(); try await biliFeed() }
+                default: try await socket()
+                }
+            } catch {
+                if Task.isCancelled { return }
+                state("暂时无法连接，\(delay) 秒后重试")
+                try? await Task.sleep(for:.seconds(delay))
+                delay = Date().timeIntervalSince(started) > 45 ? 2 : min(45,delay*2)
+            }
+        }
+    }
+
+    typealias Frame = URLSessionWebSocketTask.Message
+    private func socket() async throws {
+        var address: String
+        var join = [Frame](), keep: Frame?, seconds = 30
+        switch service {
+        case .huya:
+            address = "wss://cdnws.api.huya.com"
+            join = try Tars.join(room.chat).map { .data($0) }
+        case .twitch:
+            address = "wss://irc-ws.chat.twitch.tv:443"
+            let login = "justinfan\(Int.random(in:10000...999999))"
+            join = [.string("CAP REQ :twitch.tv/tags twitch.tv/commands\r\n"),.string("NICK \(login)\r\n"),
+                    .string("JOIN #\(room.room.roomId.lowercased())\r\n")]
+            keep = .string("PING :tmi.twitch.tv\r\n")
+            seconds = 60
+        case .kick:
+            guard let id = room.chat["channel"], Int64(id) != nil else { throw unavailable }
+            let post = try JSON(["client":["id":UUID().uuidString,"type":"web"],
+                                 "capabilities":["accepted_providers":[["provider":"pusher"]]]]).encoded()
+            let setup = try await endpoint.api("https://web.kick.com/api/v1/realtime/connection",body:post)
+            let data = setup.list("data.connections","connections").first(where:{ $0.s("provider") == "pusher" })?["credentials"] ?? setup["data"]
+            let app = data.s("app_key","appKey","key"),region = data.s("cluster")
+            guard [app,region].allSatisfy({ $0.range(of:#"^[a-zA-Z0-9_-]{1,64}$"#,options:.regularExpression) != nil }) else { throw unavailable }
+            address = "wss://ws-\(region).pusher.com/app/\(app)?protocol=7&client=js&version=8.4.0&flash=false"
+            join = [.string("{\"event\":\"pusher:subscribe\",\"data\":{\"auth\":\"\",\"channel\":\"chatrooms.\(id).v2\"}}")]
+            keep = .string("{\"event\":\"pusher:ping\",\"data\":{}}")
+            seconds = 50
+        case .douyu:
+            address = "wss://danmuproxy.douyu.com:8506/"
+            join = [.data(ChatCodec.douyu("type@=loginreq/roomid@=\(number)/"))]
+            keep = .data(ChatCodec.douyu("type@=mrkl/"))
+            seconds = 40
+        case .bilibili:
+            let root = try await endpoint.api("https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo",
+                try await BiliQuery.shared.values(["id":number,"type":"0","web_location":"444.8"]),useAccount:true)
+            let server = root.at("data.host_list.0"), token = root.s("data.token")
+            let host = server.s("host"),port = server["wss_port"].int
+            guard service.owns(host), (1...65535).contains(port),!token.isEmpty,let id = Int64(number) else { throw unavailable }
+            address = "wss://\(host):\(port)/sub"
+            let packet: [String:Any] = ["uid":0,"roomid":id,"protover":2,"platform":"web","type":2,"key":token]
+            join = [.data(ChatCodec.bili(7,try JSON(packet).encoded()))]
+            keep = .data(ChatCodec.bili(2,Data("[object Object]".utf8)))
+            seconds = 28
+        default: throw unavailable
+        }
+        guard let url = URL(string:address) else { throw unavailable }
+        var req = URLRequest(url:url,timeoutInterval:15)
+        req.setValue(service.root,forHTTPHeaderField:"Origin")
+        req.setValue(HTTP.agent,forHTTPHeaderField:"User-Agent")
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        let session = URLSession(configuration:config)
+        let client = session.webSocketTask(with:req)
+        client.maximumMessageSize = 2*1024*1024
+        client.resume()
+        let interval = seconds, beat = keep
+        let heartbeat = Task {
+            while !Task.isCancelled {
+                try await Task.sleep(for:.seconds(interval))
+                if let beat { try await client.send(beat) }
+                else { client.sendPing { error in if error != nil { client.cancel() } } }
+            }
+        }
+        defer {
+            heartbeat.cancel()
+            client.cancel(with:.goingAway,reason:nil)
+            session.invalidateAndCancel()
+        }
+        try await withTaskCancellationHandler {
+            for frame in join { try await client.send(frame) }
+            var connected = false, joined = false
+            while !Task.isCancelled {
+                let frame = try await client.receive()
+                if !connected { state("已连接"); connected = true }
+                var rows = [Message]()
+                switch frame {
+                case .data(let data):
+                    switch service {
+                    case .bilibili: rows = try ChatCodec.readBili(data)
+                    case .douyu:
+                        if !joined {
+                            joined = true
+                            try await client.send(.data(ChatCodec.douyu("type@=joingroup/rid@=\(number)/gid@=-9999/")))
+                        }
+                        rows = ChatCodec.readDouyu(data)
+                    case .huya: rows = Tars.messages(data)
+                    default: break
+                    }
+                case .string(let text):
+                    if service == .twitch {
+                        if text.hasPrefix("PING") { try await client.send(.string("PONG :tmi.twitch.tv\r\n")) }
+                        rows = ChatCodec.irc(text)
+                    } else if service == .kick, let packet = try? JSON(text:text) {
+                        if packet.s("event") == "pusher:ping" { try await client.send(.string("{\"event\":\"pusher:pong\",\"data\":{}}")) }
+                        rows = ChatCodec.kick(packet)
+                    }
+                @unknown default: break
+                }
+                if !rows.isEmpty { emit(rows) }
+            }
+        } onCancel: { client.cancel(with:.goingAway,reason:nil) }
+    }
+
+    private func mobile() async throws {
+        guard let live = room.chat["stream"], !live.isEmpty else { throw unavailable }
+        var cursor = "", known = [String](), reported = false
+        while !Task.isCancelled {
+            var q = ["liveStreamId":live]
+            if !cursor.isEmpty { q["cursor"] = cursor }
+            var payload: JSON?
+            for host in ["livev.m.chenzhongtech.com","m.gifshow.com"] {
+                if let obj = try? await endpoint.api("https://"+host+"/wap/live/feed",q,headers:["Referer":"https://livev.m.chenzhongtech.com/"]),
+                   obj.s("result","data.result") == "1" { payload = obj.has("liveStreamFeeds") ? obj : obj["data"]; break }
+                try Task.checkCancellation()
+            }
+            guard let payload else { throw unavailable }
+            if !reported { state("已连接"); reported = true }
+            cursor = payload.s("cursor")
+            var rows = [Message]()
+            for item in payload.list("liveStreamFeeds") where item.s("type").lowercased() == "comment" {
+                let id = item.s("id","commentId").or(item.s("author.id")+item.s("time")+item.s("content"))
+                if known.contains(id) { continue }
+                known.append(id)
+                rows.append(Message(name:item.s("author.name","author.user_name","userName"),text:item.s("content")))
+            }
+            known = Array(known.suffix(256))
+            if !rows.isEmpty { emit(rows) }
+            try await Task.sleep(for:.seconds((Int(payload.s("pullCycleSeconds")) ?? 3).clipped(1...10)))
+        }
+    }
+    private func biliFeed() async throws {
+        var known = [String](), connected = false
+        while !Task.isCancelled {
+            let body = try await endpoint.api("https://api.live.bilibili.com/xlive/web-room/v1/dM/gethistory",["roomid":number],useAccount:true)
+            try body.check()
+            guard body.at("data.room").exists else { throw unavailable }
+            if !connected { state("最近消息"); connected = true }
+            var lines = [Message]()
+            for item in body.list("data.room") {
+                let id = item.s("timeline")+"-"+item.s("uid")+"-"+item.s("text")
+                if known.contains(id) { continue }
+                known.append(id)
+                lines.append(Message(name:item.s("nickname"),text:item.s("text"),color:item.at("dm_type").int > 0 ? item["color"].int : 0xffffff))
+            }
+            known = Array(known.suffix(128))
+            if !lines.isEmpty { emit(lines) }
+            try await Task.sleep(for:.seconds(4))
+        }
+    }
+    private func douyin() async throws {
+        var q = Endpoint.douyinParameters, known = [String](), connected = false
+        q.merge(["endpoint":"live_pc","room_id":number,"resp_content_type":"protobuf",
+                 "version_code":"180800","webcast_sdk_version":"1.0.15","identity":"audience"]) { _,b in b }
+        while !Task.isCancelled {
+            let reply = try await endpoint.response(service.root+"/webcast/im/fetch/",q,
+                headers:["Referer":room.room.address],useAccount:true,limit:2*1024*1024)
+            guard let fields = try? Wire(reply.bytes),fields.has(2) || fields.has(1) || fields.has(5) else { throw unavailable }
+            if !connected { state("已连接"); connected = true }
+            q["cursor"] = fields.text(2)
+            q["internal_ext"] = fields.text(5)
+            var lines = [Message]()
+            for raw in fields.values[1] ?? [] {
+                guard let msg = try? Wire(raw),msg.text(1) == "WebcastChatMessage",let envelope = msg.nested(2) else { continue }
+                let name = envelope.nested(2)?.text(3) ?? ""
+                let text = envelope.text(3)
+                let id = msg.numbers[3].map(String.init) ?? name+text
+                guard !text.isEmpty && !known.contains(id) else { continue }
+                known.append(id)
+                lines.append(Message(name:name,text:text))
+            }
+            known = Array(known.suffix(256))
+            if !lines.isEmpty { emit(lines) }
+            try await Task.sleep(for:.milliseconds(Int(min(10000,max(2000,fields.numbers[3] ?? 3000)))))
+        }
+    }
+}
+
+struct Wire {
+    var values = [Int:[Data]]()
+    var numbers = [Int:UInt64]()
+    func has(_ k: Int) -> Bool { values[k] != nil || numbers[k] != nil }
+    func text(_ k: Int) -> String { values[k]?.first.flatMap { String(data:$0,encoding:.utf8) } ?? "" }
+    func nested(_ k: Int) -> Wire? { values[k]?.first.flatMap { try? Wire($0) } }
+    init(_ data: Data) throws {
+        var cursor = 0, budget = 8192
+        let error = AppFailure("无效的消息")
+        func int() throws -> UInt64 {
+            var v: UInt64 = 0
+            for shift in stride(from:0,to:64,by:7) {
+                guard cursor < data.count else { throw error }
+                let b = data[cursor]
+                cursor += 1
+                if shift == 63 && b > 1 { throw error }
+                v |= UInt64(b & 127) << shift
+                if b < 128 { return v }
+            }
+            throw error
+        }
+        while cursor < data.count {
+            budget -= 1
+            let tag = try int(), k = Int(tag >> 3)
+            guard budget >= 0, k > 0 else { throw error }
+            switch tag & 7 {
+            case 0: numbers[k] = try int()
+            case 1: cursor += 8
+            case 2:
+                let length = try int()
+                guard length <= UInt64(data.count-cursor) else { throw error }
+                let end = cursor+Int(length)
+                values[k,default:[]].append(data.subdata(in:cursor..<end))
+                cursor = end
+            case 5: cursor += 4
+            default: throw error
+            }
+            if cursor > data.count { throw error }
+        }
+    }
+}

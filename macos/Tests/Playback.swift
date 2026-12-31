@@ -1,0 +1,60 @@
+import AppKit
+import AVFoundation
+
+final class SampleLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var snapshots = [PlaybackStats]()
+    func append(_ stats: PlaybackStats) { lock.withLock { snapshots.append(stats) } }
+    func read() -> [PlaybackStats] { lock.withLock { snapshots } }
+}
+
+extension Checks {
+    @MainActor static func play(_ args: [String]) async throws {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        app.finishLaunching()
+        guard let target = Room.jump(args[0]) else { throw AppFailure("请指定房间") }
+        let b = try await Endpoint(target.platform).broadcast(target)
+        guard let source = b.sources.first(where: { $0.format == .flv && (!args.contains("hevc") || $0.codec == "HEVC") })
+        else { throw AppFailure("没有对应的线路") }
+        let window = NSWindow(contentRect:NSRect(x:0,y:0,width:640,height:360),styleMask:[.borderless],backing:.buffered,defer:false)
+        window.isReleasedWhenClosed = false
+        let view = NSView(frame:window.frame)
+        view.wantsLayer = true
+        let layer = AVSampleBufferDisplayLayer()
+        func ready() -> Bool {
+            if #available(macOS 14.4, *) { return layer.isReadyForDisplay }
+            return layer.sampleBufferRenderer.status == .rendering
+        }
+        layer.frame = view.bounds
+        view.layer?.addSublayer(layer)
+        window.contentView = view
+        window.orderBack(nil)
+        let report = SampleLog()
+        let player = FLVPlayback(layer:layer,software:args.contains("software"),volume:0,
+            onStats:{ stats in report.append(stats) },onRenew:{ print("renew") })
+        defer { player.stop(); window.orderOut(nil) }
+        let file = URL(fileURLWithPath:FileManager.default.currentDirectoryPath+"/macos/.build/"+UUID().uuidString+".mp4")
+        player.start(source)
+        let length = args.compactMap { Int($0) }.first ?? 12
+        for i in 0..<length {
+            try await Task.sleep(for:.seconds(1))
+            if let latest = report.read().last {
+                print("\(args[0]) \(i) \(latest.size) \(latest.codec) \(latest.audio) \(latest.speed) fps=\(Int(latest.fps)) v=\(latest.videoFrames) a=\(latest.audioFrames) drop=\(latest.dropped) first=\(String(format:"%.3f",latest.firstFrame)) ready=\(ready()) playing=\(latest.playing) buffer=\(String(format:"%.2f",latest.buffer))")
+                if let err = latest.error { throw AppFailure(err) }
+            }
+            if i == 2 && args.contains("record") { player.record(to:file) }
+            if i == 4 && args.contains("pause") { player.pauseWhileRecording(true) }
+            if i == 7 && args.contains("pause") { player.pauseWhileRecording(false) }
+            if i == 4 && args.contains("listen") { player.setVideo(false) }
+            if i == 7 && args.contains("listen") { player.setVideo(true) }
+        }
+        if args.contains("record") {
+            let result = await withCheckedContinuation { continuation in player.stopRecording { continuation.resume(returning:$0) } }
+            print("Capture \(file.lastPathComponent) \(result.warning ?? "OK")")
+            try expect(result.file != nil && result.warning == nil)
+        }
+        let active = report.read().filter { $0.playing && $0.videoFrames > 0 }
+        try expect(!active.isEmpty && (active.last?.audioFrames ?? 0) > 0 && ready())
+    }
+}

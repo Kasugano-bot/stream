@@ -1,0 +1,396 @@
+import AVFoundation
+import VideoToolbox
+
+struct PlaybackStats: Equatable, Sendable {
+    var size = ""
+    var codec = ""
+    var decoder = ""
+    var audio = ""
+    var bytesPerSecond = 0.0
+    var fps = 0.0
+    var videoFrames = 0
+    var audioFrames = 0
+    var dropped = 0
+    var buffer = 0.0
+    var playing = false
+    var peer = ""
+    var started = Date()
+    var firstFrame = 0.0
+    var error: String?
+    var speed: String { bytesPerSecond >= 1048576 ? String(format:"%.1f MiB/s",bytesPerSecond/1048576) : String(format:"%.0f KiB/s",bytesPerSecond/1024) }
+}
+
+/// A software-only path for machines/streams that do not work with the system renderer.
+/// No CPU readback in the default compressed path.
+private final class CompatibilityVideo {
+    private var session: VTDecompressionSession?
+    private var format: CMFormatDescription?
+    private var output: CMVideoFormatDescription?
+    private let renderer: AVSampleBufferVideoRenderer
+    init(_ renderer: AVSampleBufferVideoRenderer) { self.renderer = renderer }
+    deinit { reset() }
+    func reset() {
+        if let session { VTDecompressionSessionInvalidate(session) }
+        session = nil
+        format = nil
+        output = nil
+    }
+    func render(_ frame: MediaFrame) throws {
+        guard let desc = frame.format else { return }
+        if format != desc {
+            reset()
+            var s: VTDecompressionSession?
+            let spec: [CFString:Any] = [kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder:false]
+            let attrs: [CFString:Any] = [kCVPixelBufferIOSurfacePropertiesKey:[:] as [String:Any],
+                kCVPixelBufferPixelFormatTypeKey:kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
+            let err = VTDecompressionSessionCreate(allocator:kCFAllocatorDefault,formatDescription:desc,
+                decoderSpecification:spec as CFDictionary,imageBufferAttributes:attrs as CFDictionary,
+                outputCallback:nil,decompressionSessionOut:&s)
+            guard err == noErr, let s else { throw AppFailure("该线路没有软件解码器，请切回硬解优先") }
+            session = s
+            format = desc
+        }
+        guard let session else { return }
+        let err = VTDecompressionSessionDecodeFrame(session,sampleBuffer:frame.sample,flags:[],infoFlagsOut:nil) { [weak self] status,_,image,time,duration in
+            guard let self, status == noErr, let image else { return }
+            if self.output == nil {
+                CMVideoFormatDescriptionCreateForImageBuffer(allocator:kCFAllocatorDefault,imageBuffer:image,formatDescriptionOut:&self.output)
+            }
+            guard let output = self.output else { return }
+            var timing = CMSampleTimingInfo(duration:duration,presentationTimeStamp:time,decodeTimeStamp:.invalid)
+            var buffer: CMSampleBuffer?
+            if CMSampleBufferCreateReadyWithImageBuffer(allocator:kCFAllocatorDefault,imageBuffer:image,formatDescription:output,
+                sampleTiming:&timing,sampleBufferOut:&buffer) == noErr, let buffer {
+                self.renderer.enqueue(buffer)
+            }
+        }
+        if err != noErr { throw AppFailure("软件解码失败，请切换解码方式") }
+    }
+}
+
+/// One FLV connection per room. Network callbacks, timeline and renderer queues
+/// are confined to a single dispatch queue. The UI reads one compact snapshot/s.
+final class FLVPlayback: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    let layer: AVSampleBufferDisplayLayer
+    private let queue = DispatchQueue(label:"PureStream.flv",qos:.userInitiated)
+    private let clock = AVSampleBufferRenderSynchronizer()
+    private let audio = AVSampleBufferAudioRenderer()
+    private let video: AVSampleBufferVideoRenderer
+    private let software: CompatibilityVideo?
+    private var session: URLSession?
+    private var task: URLSessionDataTask?
+    private var displayGeneration = 0
+    private var visibleFrame = false
+    private var source: Source?
+    private var parser = FLVDemux()
+    private var recorder: MovieCapture?
+    private var stats = PlaybackStats()
+    private var waiting = true, running = false, videoEnabled = true, stopped = false
+    private var primed = false, suspended = false
+    private var received = 0, submitted = 0
+    private var maxPTS = 0.0, lastTick = ProcessInfo.processInfo.systemUptime
+    private var firstPacket: Double?
+    private var startTime = ProcessInfo.processInfo.systemUptime
+    private var suppressUntilKey = true
+    private var tickTimer: DispatchSourceTimer?
+    private var lastVideo = 0.0, lastBytes = 0.0
+    private var retries = 0
+    private var pending: [MediaFrame] = []
+    private var pendingBytes = 0
+    private var draining = false
+    private var refreshing = false
+    private var paused = false
+    private var onStats: @Sendable (PlaybackStats) -> Void
+    private var onRenew: @Sendable () -> Void
+
+    init(layer: AVSampleBufferDisplayLayer, software: Bool, volume: Float, onStats: @escaping @Sendable (PlaybackStats)->Void,
+         onRenew: @escaping @Sendable ()->Void) {
+        self.layer = layer
+        self.video = layer.sampleBufferRenderer
+        self.software = software ? CompatibilityVideo(layer.sampleBufferRenderer) : nil
+        self.onStats = onStats
+        self.onRenew = onRenew
+        super.init()
+        clock.addRenderer(video)
+        clock.addRenderer(audio)
+        clock.delaysRateChangeUntilHasSufficientMediaData = false
+        audio.volume = volume
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.timeoutIntervalForRequest = 14
+        config.timeoutIntervalForResource = 7*24*3600
+        let delegate = OperationQueue()
+        delegate.underlyingQueue = queue
+        delegate.maxConcurrentOperationCount = 1
+        delegate.qualityOfService = .userInitiated
+        session = URLSession(configuration:config,delegate:self,delegateQueue:delegate)
+    }
+
+    func start(_ source: Source) {
+        queue.async { [self] in
+            guard !stopped else { return }
+            if tickTimer == nil {
+                let timer = DispatchSource.makeTimerSource(queue:queue)
+                timer.schedule(deadline:.now()+1,repeating:1,leeway:.milliseconds(120))
+                timer.setEventHandler { [weak self] in self?.tick() }
+                timer.resume()
+                tickTimer = timer
+            }
+            connect(source)
+        }
+    }
+    private func connect(_ next: Source) {
+        let resume = self.source != nil
+        task?.cancel()
+        task = nil
+        if resume {
+            retries += 1
+            parser = FLVDemux(baseTimeMS:Int64(maxPTS*1000)+30)
+            if !running || clock.currentTime().seconds - maxPTS > 0.25 { resetTimeline() }
+        }
+        refreshing = false
+        suspended = false
+        source = next
+        waiting = true
+        suppressUntilKey = true
+        lastBytes = ProcessInfo.processInfo.systemUptime
+        lastVideo = lastBytes
+        stats.error = nil
+        var req = URLRequest(url:next.url)
+        req.setValue(HTTP.agent,forHTTPHeaderField:"User-Agent")
+        req.setValue(next.referer,forHTTPHeaderField:"Referer")
+        req.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
+        task = session?.dataTask(with:req)
+        task?.resume()
+    }
+    func setVolume(_ level: Float) { queue.async { [self] in audio.volume = level } }
+    func setVideo(_ enabled: Bool) {
+        queue.async { [self] in
+            guard enabled != videoEnabled else { return }
+            displayGeneration += 1
+            visibleFrame = false
+            primed = false
+            videoEnabled = enabled
+            suppressUntilKey = true
+            lastVideo = ProcessInfo.processInfo.systemUptime
+            if !enabled {
+                video.flush(removingDisplayedImage:true,completionHandler:nil)
+                software?.reset()
+            }
+        }
+    }
+    func pauseWhileRecording(_ pause: Bool) {
+        queue.async { [self] in
+            paused = pause
+            resetTimeline()
+            if !pause { lastVideo = ProcessInfo.processInfo.systemUptime }
+        }
+    }
+    func record(to file: URL) {
+        queue.async { [self] in if !stopped && recorder == nil { recorder = MovieCapture(file:file) } }
+    }
+    func stopRecording(_ done: @escaping (CaptureResult)->Void) {
+        queue.async { [self] in
+            guard let current = recorder else { done(CaptureResult(file:nil,warning:"没有正在进行的录像")); return }
+            recorder = nil
+            current.finish(done)
+        }
+    }
+    func stop() {
+        queue.async { [self] in
+            guard !stopped else { return }
+            stopped = true
+            displayGeneration += 1
+            tickTimer?.cancel()
+            tickTimer = nil
+            task?.cancel()
+            task = nil
+            session?.invalidateAndCancel()
+            session = nil
+            resetTimeline()
+            recorder?.finish { _ in }
+            recorder = nil
+        }
+    }
+    private func observeFirstImage(_ generation: Int, tries: Int = 0) {
+        guard #available(macOS 14.4, *) else { return }
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.08) { [weak self] in
+            guard let self else { return }
+            let ready = self.layer.isReadyForDisplay
+            self.queue.async {
+                guard generation == self.displayGeneration && !self.stopped && self.videoEnabled else { return }
+                if ready {
+                    self.visibleFrame = true
+                    if self.stats.firstFrame == 0 { self.stats.firstFrame = ProcessInfo.processInfo.systemUptime-self.startTime }
+                    self.stats.playing = true
+                    self.onStats(self.stats)
+                } else if tries < 124 { self.observeFirstImage(generation,tries:tries+1) }
+                else { self.fail("没有可显示的视频帧，请尝试兼容解码或其他线路") }
+            }
+        }
+    }
+    private func resetTimeline() {
+        displayGeneration += 1
+        visibleFrame = false
+        clock.rate = 0
+        video.stopRequestingMediaData()
+        audio.stopRequestingMediaData()
+        draining = false
+        pending.removeAll()
+        pendingBytes = 0
+        video.flush(removingDisplayedImage:true,completionHandler:nil)
+        audio.flush()
+        software?.reset()
+        running = false
+        primed = false
+        suppressUntilKey = true
+        firstPacket = nil
+        stats.playing = false
+        if suspended { task?.resume(); suspended = false }
+    }
+    private func fail(_ message: String) {
+        guard !stopped && stats.error == nil else { return }
+        stats.error = message
+        stats.playing = false
+        task?.cancel()
+        task = nil
+        onStats(stats)
+    }
+    private func enqueue(_ frame: MediaFrame) throws {
+        recorder?.offer(frame,audioHint:parser.audioFormat)
+        maxPTS = max(maxPTS,frame.pts.seconds)
+        if frame.video { lastVideo = ProcessInfo.processInfo.systemUptime }
+        if paused { return }
+        if frame.video && !videoEnabled { return }
+        if frame.video && suppressUntilKey {
+            guard frame.key else { return }
+            suppressUntilKey = false
+        }
+        if !running {
+            if !frame.video && videoEnabled && parser.videoFormat != nil { return }
+            let now = CMClockGetTime(CMClockGetHostTimeClock())
+            let at = CMTimeAdd(now,CMTime(value:350,timescale:1000))
+            clock.setRate(1,time:frame.dts,atHostTime:at)
+            running = true
+            firstPacket = frame.pts.seconds
+        }
+        if pending.isEmpty && ready(frame) { try render(frame); return }
+        guard pending.count < 480 && pendingBytes+frame.bytes <= 12*1024*1024 else {
+            stats.dropped += 1
+            resetTimeline()
+            return
+        }
+        pending.append(frame)
+        pendingBytes += frame.bytes
+        if !draining { awaitReady() }
+        if (pending.count > 250 || pendingBytes > 6*1024*1024) && !suspended && recorder == nil {
+            task?.suspend()
+            suspended = true
+        }
+    }
+    private func ready(_ frame: MediaFrame) -> Bool { frame.video ? video.isReadyForMoreMediaData : audio.isReadyForMoreMediaData }
+    private func awaitReady() {
+        guard let first = pending.first else { return }
+        draining = true
+        let renderer: AVQueuedSampleBufferRendering = first.video ? video : audio
+        renderer.requestMediaDataWhenReady(on:queue) { [weak self,weak renderer] in
+            renderer?.stopRequestingMediaData()
+            self?.drain()
+        }
+    }
+    private func drain() {
+        guard !stopped,draining else { return }
+        draining = false
+        var i = 0
+        do {
+            while i < pending.count && ready(pending[i]) {
+                try render(pending[i])
+                pendingBytes -= pending[i].bytes
+                i += 1
+            }
+        } catch { fail(error.localizedDescription); return }
+        if i > 0 { pending.removeFirst(i) }
+        if suspended && pending.count < 100 && pendingBytes < 3*1024*1024 { task?.resume(); suspended = false }
+        if !pending.isEmpty { awaitReady() }
+    }
+    private func render(_ frame: MediaFrame) throws {
+        if frame.video {
+            guard videoEnabled else { return }
+            if let software { try software.render(frame) }
+            else { video.enqueue(frame.sample) }
+            submitted += 1
+            stats.videoFrames += 1
+        } else {
+            audio.enqueue(frame.sample)
+            stats.audioFrames += 1
+        }
+        if !primed && (frame.video || !videoEnabled) {
+            primed = true
+            if frame.video { observeFirstImage(displayGeneration) }
+            waiting = false
+            stats.size = "\(parser.dimensions.width) × \(parser.dimensions.height)"
+            stats.codec = parser.codec
+            stats.decoder = software == nil ? "系统优先 · AVFoundation" : "软件兼容 · VideoToolbox"
+        }
+    }
+
+    private func tick() {
+        guard !stopped && stats.error == nil else { return }
+        let now = ProcessInfo.processInfo.systemUptime, gap = max(0.01,now-lastTick)
+        stats.bytesPerSecond = Double(received)/gap
+        stats.fps = Double(submitted)/gap
+        received = 0
+        submitted = 0
+        lastTick = now
+        if parser.channels > 0 { stats.audio = "AAC · \(parser.sampleRate) Hz · \(parser.channels) 声道" }
+        if running && !paused {
+            let available = maxPTS-clock.currentTime().seconds
+            stats.buffer = max(0,available)
+            if video.status == .failed || video.requiresFlushToResumeDecoding { fail("视频解码中断，请切换解码方式或线路"); return }
+            if audio.status == .failed { fail("音频解码中断，请切换线路"); return }
+            if #unavailable(macOS 14.4) { visibleFrame = video.status == .rendering && stats.videoFrames > 0 }
+            if (visibleFrame || !videoEnabled) && stats.firstFrame == 0 { stats.firstFrame = now-startTime }
+            stats.playing = primed && available > -0.35 && (visibleFrame || !videoEnabled)
+            if available > 1.65 && available < 5 && clock.rate == 1 { clock.rate = 1.04 }
+            if available < 0.65 && clock.rate > 1 { clock.rate = 1 }
+            if available < -0.9 && !refreshing { resetTimeline() }
+        }
+        if !suspended && !refreshing && (now-lastBytes > (waiting ? 12 : 3.5) ||
+           (!paused && videoEnabled && now-lastVideo > 10) || (source?.expires?.timeIntervalSinceNow ?? 300) < 18) {
+            refreshing = true
+            onRenew()
+        }
+        onStats(stats)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard task == dataTask, let r = response as? HTTPURLResponse, (200...299).contains(r.statusCode) else {
+            completionHandler(.cancel)
+            if task == dataTask { fail("当前线路暂不可用") }
+            return
+        }
+        completionHandler(.allow)
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(request.url?.scheme == "https" ? request : nil)
+    }
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard task == dataTask, !stopped else { return }
+        lastBytes = ProcessInfo.processInfo.systemUptime
+        received += data.count
+        do { try parser.append(data) { try enqueue($0) } }
+        catch { fail(error.localizedDescription) }
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        if self.task == task { stats.peer = metrics.transactionMetrics.last?.remoteAddress ?? "" }
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard task == self.task, !stopped, stats.error == nil else { return }
+        self.task = nil
+        fail(error == nil ? "直播线路已结束" : "连接中断")
+    }
+}

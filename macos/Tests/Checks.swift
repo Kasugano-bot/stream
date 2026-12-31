@@ -12,12 +12,18 @@ import AppKit
             let flags = Array(CommandLine.arguments.dropFirst())
             if let action = flags.first {
                 switch action {
+                case "chat": try await chat(Array(flags.dropFirst()))
+                case "hls": try await hls(Array(flags.dropFirst()))
+                case "play": try await play(Array(flags.dropFirst()))
+                case "media": try await media(URL(fileURLWithPath:flags[1]))
                 case "resolve": try await resolve(Array(flags.dropFirst()))
                 case "catalog","browse": try await catalog(Array(flags.dropFirst()),more:action == "browse")
                 default: throw AppFailure("未知测试选项")
                 }
             } else {
                 try await core()
+                try await invalidFLV()
+                try codecs()
                 print("PureStream · \(count) 项离线检查通过")
             }
         } catch { fputs("❌ \(error.localizedDescription)\n",stderr); exit(1) }
