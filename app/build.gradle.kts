@@ -34,9 +34,9 @@ check(!formalSigningRequired || releaseStoreFile != null) { "正式签名文件�
 val requestedVersionCode = providers.gradleProperty("appVersionCode").orNull?.let {
     requireNotNull(it.toIntOrNull()?.takeIf { n -> n in 1..2_100_000_000 }) { "appVersionCode 无效" }
 }
-// The TV package has its own upgrade sequence. local-ci.sh reads the same defaults.
-val tvVersionCode = 152
-val tvVersionName = "1.5.0-tv.2"
+// All clients share a stable tag and build number. The suite checks both Android variants.
+val tvVersionCode = 153
+val tvVersionName = "1.5.0"
 
 android {
     namespace = "io.github.kasuganobot.stream"
@@ -53,8 +53,8 @@ android {
         applicationId = "io.github.kasuganobot.stream"
         minSdk = 28
         targetSdk = 37
-        versionCode = requestedVersionCode ?: 151
-        versionName = (project.findProperty("appVersionName") as? String) ?: "1.4.11"
+        versionCode = requestedVersionCode ?: 153
+        versionName = (project.findProperty("appVersionName") as? String) ?: "1.5.0"
 
         buildConfigField("String", "GITHUB_OWNER", "\"Kasugano-bot\"")
         buildConfigField("String", "GITHUB_REPO", "\"stream\"")
@@ -186,6 +186,20 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = true
+    }
+}
+
+// Track the external shell tested by LocalCiScriptTest and keep the two
+// Android backup exports independent, even with a custom build directory.
+val requireFreshTests = providers.environmentVariable("PURESTREAM_SUITE_CI").orNull == "1"
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    inputs.file(rootProject.file("scripts/local-ci.sh"))
+    val backup = layout.buildDirectory.file("interop/$name/Android.json")
+    outputs.file(backup)
+    systemProperty("purestream.interop.output", backup.get().asFile.absolutePath)
+    if (requireFreshTests) {
+        outputs.upToDateWhen { false }
+        outputs.doNotCacheIf("Includes live platform probes") { true }
     }
 }
 

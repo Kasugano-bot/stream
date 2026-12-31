@@ -462,7 +462,7 @@ class DataPersistenceAndBackupTest {
         lib.editFollowGroups(FollowGroupEdit.Save(null, "音乐", setOf(room.followKey)))
         lib.recordWatch(room)
         val manager = BackupManager(prefs, lib)
-        val output = File("build/interop/Android.json")
+        val output = File(System.getProperty("purestream.interop.output", "build/interop/Android.json"))
         output.parentFile.mkdirs()
         output.writeText(manager.exportBackupJson())
         val swift = javaClass.getResourceAsStream("/macos-v2.json")?.bufferedReader()?.use { it.readText() }

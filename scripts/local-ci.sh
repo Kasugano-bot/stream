@@ -11,12 +11,13 @@
 #   ./scripts/local-ci.sh lint [--tv]         # 仅静态审查所选版本
 #   ./scripts/local-ci.sh test [--tv] [--tests PATTERN]  # 单元测试，可按类或方法筛选
 #   ./scripts/local-ci.sh build [vX.Y.Z] [--tv] # 编译签名所选版本的 Release APK 至 dist/
-#   ./scripts/local-ci.sh release vX.Y.Z-tv.N --tv  # 电视版专属预发布标签，独立于手机更新通道
-#   ./scripts/local-ci.sh release <vX.Y.Z> [--skip-tests] [--version-code N] [--notes-file FILE] [--publish --confirm-exclusive-writer] [--replace-assets]
-#                                             # 本机测试 + 本机编译签名 APK + 创建已核验私有草稿 Release (draft=true) + 自动清理已合并分支
-#                                             # （新 Release 默认停在已完成标签与资产核验的私有草稿，不自动公开，避免外部并发写入导致半成品公开或不可变 Release 无法修复；
-#                                             #  仅当能保证仓库单写入方排他控制时，同时传入 --publish --confirm-exclusive-writer 才会自动公开；
-#                                             #  已有 Release 默认拒绝覆盖；仅在本地/远端标签均与 HEAD 一致且显式传入 --replace-assets 时按 Release/Asset ID 严格绑定替换）
+#   ./scripts/local-ci.sh {test|build|ci} --macos  # 原生 macOS 客户端
+#   ./scripts/local-ci.sh ci --all          # 三端编译和测试
+#   ./scripts/local-ci.sh release <vX.Y.Z> [--skip-tests] [--publish --confirm-exclusive-writer]  # 同一草稿内核验全部三端
+#                                             # 默认停在已核验的草稿。公开须同时启用两个发布参数
+#                                             # --resume-draft ID 只补缺失产物，不替换已有资产
+#   ./scripts/local-ci.sh {compare|compare-ui} --macos  # 可选性能对照
+#   ./scripts/local-ci.sh test --suite       # 测试统一发布逻辑，无网络请求
 #   ./scripts/local-ci.sh prune-branches [--local-only]
 #                                             # 安全清理所有已合并入 main 的本地与远端遗留分支（保护 main 与未合并分支）
 # ==============================================================================
@@ -27,6 +28,27 @@ cd "$PROJECT_ROOT"
 
 # 确保不被环境变量误判为海外 GitHub Actions Runner，默认完整执行国内实网回归测试
 unset GITHUB_ACTIONS
+
+# Keep the single-device build actions for incremental development. A release
+# from the unified project must go through the three-artifact gate.
+# The single-file Android test fixture has no application manifests. The
+# actual repository must fail closed even if a client source is missing.
+if [[ "${1:-}" == release && ( -e scripts/release-suite.py || -d macos || -d app/src ) ]]; then
+  shift
+  exec python3 scripts/release-suite.py release "$@"
+fi
+if [[ "${1:-}" == test && "${2:-}" == --suite ]]; then
+  exec python3 scripts/test_release_suite.py
+fi
+if [[ "${2:-}" == --all && "${1:-}" == ci ]]; then
+  shift 2
+  exec python3 scripts/release-suite.py ci "$@"
+fi
+if [[ "${2:-}" == --macos ]]; then
+  action=$1
+  shift 2
+  exec bash scripts/macos.sh "$action" "$@"
+fi
 
 # 1. 自动探测本机 JDK 21（兼容 Linux 与 macOS）
 if [[ -z "${JAVA_HOME:-}" ]]; then
