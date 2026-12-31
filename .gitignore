@@ -23,3 +23,11 @@ keystore.properties
 
 # Swarm temporary worktrees
 .worktrees/
+
+# macOS native client
+.build/
+.swiftpm/
+*.xcuserstate
+xcuserdata/
+__pycache__/
+*.pyc
