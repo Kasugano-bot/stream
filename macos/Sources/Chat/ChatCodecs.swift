@@ -51,8 +51,10 @@ enum ChatCodec {
             let version = data.unpack(i+6,2)
             let body = data.subdata(in:i+header..<i+n)
             i += n
-            if version == 2 {
-                if let raw = body.expanded() { messages += try readBili(raw,depth:depth+1) }
+            if version == 2 || version == 3 {
+                if let raw = (version == 2 ? body.expanded() : body.brotli()) {
+                    messages += try readBili(raw,depth:depth+1).prefix(256-messages.count)
+                }
                 continue
             }
             guard let json = try? JSON(data:body) else { continue }

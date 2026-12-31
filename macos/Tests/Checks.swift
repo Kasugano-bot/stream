@@ -8,10 +8,15 @@ import AppKit
         count += 1
     }
     @MainActor static func main() async {
+        defer { try? FileManager.default.removeItem(at:Paths.sandbox) }
         do {
             let flags = Array(CommandLine.arguments.dropFirst())
             if let action = flags.first {
                 switch action {
+                case "benchmark": try await benchmarkChat(Array(flags.dropFirst()))
+                case "ui": try await ui(Array(flags.dropFirst()))
+                case "replay": try await replay(Array(flags.dropFirst()))
+                case "interop": try await interop(Array(flags.dropFirst()))
                 case "chat": try await chat(Array(flags.dropFirst()))
                 case "hls": try await hls(Array(flags.dropFirst()))
                 case "play": try await play(Array(flags.dropFirst()))
@@ -24,6 +29,7 @@ import AppKit
                 try await core()
                 try await invalidFLV()
                 try codecs()
+                try await application()
                 print("PureStream · \(count) 项离线检查通过")
             }
         } catch { fputs("❌ \(error.localizedDescription)\n",stderr); exit(1) }

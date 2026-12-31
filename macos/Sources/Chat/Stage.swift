@@ -50,6 +50,7 @@ final class ChatInbox: @unchecked Sendable {
     @ObservationIgnored var platform: Service?
     @ObservationIgnored weak var stage: DanmakuStage?
     @ObservationIgnored private var task: Task<Void,Never>?
+    var connected: Bool { task != nil }
     @ObservationIgnored private var token = UUID()
     @ObservationIgnored var visibleChat = true
     @ObservationIgnored var visibleStage = true { didSet { if !visibleStage { stage?.reset() } } }
@@ -83,9 +84,11 @@ final class ChatInbox: @unchecked Sendable {
             return row
         }
         if accepted.isEmpty { return }
-        var fresh = Array(messages.suffix(max(0,200-accepted.count)))
-        fresh.append(contentsOf:accepted.suffix(200))
-        messages = fresh
+        if visibleChat {
+            var fresh = Array(messages.suffix(max(0,200-accepted.count)))
+            fresh.append(contentsOf:accepted.suffix(200))
+            messages = fresh
+        }
         if visibleStage && options.enabled {
             stage?.receive(accepted,config:options,highRefresh:highRefresh)
         }

@@ -1,5 +1,6 @@
 import Foundation
 import zlib
+import Compression
 
 extension Data {
     mutating func integer<T: FixedWidthInteger>(_ value: T, little: Bool = false) {
@@ -11,6 +12,24 @@ extension Data {
         var n = 0
         for i in 0..<width { n = (n << 8) | Int(self[startIndex + offset + (little ? width-1-i : i)]) }
         return n
+    }
+    func brotli(limit: Int = 4*1024*1024) -> Data? {
+        guard !isEmpty && count <= limit && limit > 0 else { return nil }
+        return withUnsafeBytes { ptr in
+            guard let input = ptr.bindMemory(to:UInt8.self).baseAddress else { return nil }
+            var size = Swift.min(limit+1,Swift.max(16*1024,count*4))
+            while size <= limit+1 {
+                var result = Data(count:size)
+                let n = result.withUnsafeMutableBytes { out in
+                    compression_decode_buffer(out.bindMemory(to:UInt8.self).baseAddress!,size,input,count,nil,COMPRESSION_BROTLI)
+                }
+                if n <= 0 { return nil }
+                if n < size { result.count = n; return result }
+                if size == limit+1 { break }
+                size = Swift.min(limit+1,size*2)
+            }
+            return nil
+        }
     }
     func expanded(limit: Int = 4*1024*1024) -> Data? {
         guard count > 0 && count < 8*1024*1024, limit > 0 else { return nil }

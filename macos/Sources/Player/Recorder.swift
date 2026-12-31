@@ -36,7 +36,11 @@ final class MovieCapture: @unchecked Sendable {
     private var startupBytes = 0
     private var failed = false
 
-    init(file: URL) { destination = file }
+    private let didWrite: @Sendable ()->Void
+    init(file: URL,didWrite: @escaping @Sendable ()->Void = {}) {
+        destination = file
+        self.didWrite = didWrite
+    }
     func offer(_ frame: MediaFrame, audioHint: CMAudioFormatDescription?) {
         lock.withLock {
             guard !closed else { return }
@@ -123,7 +127,11 @@ final class MovieCapture: @unchecked Sendable {
             warning = "写入速度不足，录像可能有缺口"
             return
         }
-        if frame.video { needsKey = false; wroteVideo = true; lastVideo = frame.dts }
+        if frame.video {
+            needsKey = false
+            if !wroteVideo { wroteVideo = true; didWrite() }
+            lastVideo = frame.dts
+        }
         else { lastAudio = frame.dts }
     }
     func finish(_ completion: @escaping (CaptureResult) -> Void) {

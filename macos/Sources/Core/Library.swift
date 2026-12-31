@@ -204,9 +204,16 @@ struct Backup: Sendable {
 }
 
 enum Paths {
+    #if TESTING
+    static let sandbox = FileManager.default.temporaryDirectory.appendingPathComponent("PureStreamTests-"+UUID().uuidString)
+    static let support = sandbox.appendingPathComponent("Library")
+    static let movies = sandbox.appendingPathComponent("Movies")
+    static let library = support.appendingPathComponent("library.json")
+    #else
     static let support = FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("PureStream")
     static let library = support.appendingPathComponent("library.json")
     static let movies = FileManager.default.urls(for:.moviesDirectory,in:.userDomainMask)[0].appendingPathComponent("PureStream")
+    #endif
     static func make(_ folder: URL) throws {
         try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
     }

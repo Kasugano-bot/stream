@@ -14,7 +14,9 @@ final class HLSArchive {
     private var stopped = false
     let room: Room
     let output: URL?
-    init(room: Room, output: URL? = nil) {
+    private let didWrite: @Sendable ()->Void
+    init(room: Room, output: URL? = nil,didWrite: @escaping @Sendable ()->Void = {}) {
+        self.didWrite = didWrite
         self.room = room
         self.output = output
     }
@@ -55,6 +57,7 @@ final class HLSArchive {
             if let part = queue.removeValue(forKey:n) {
                 queuedBytes -= part.count
                 try file?.write(contentsOf:part)
+                if written == 0 { didWrite() }
                 written += part.count
                 next = n+1
             } else if force, let available = queue.keys.min() {

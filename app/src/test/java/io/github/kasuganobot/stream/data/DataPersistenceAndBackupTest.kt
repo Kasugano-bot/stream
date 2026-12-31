@@ -448,6 +448,40 @@ class DataPersistenceAndBackupTest {
     }
 
     @Test
+    fun macNativeBackupRoundTripWithAndroid() = runBlocking {
+        val prefs = createPrefsRepo("native_prefs.preferences_pb")
+        val lib = createLibraryRepo("native_lib.preferences_pb")
+        prefs.awaitLoaded()
+        lib.awaitLoaded()
+        val rules = DanmakuFilters(
+            keywords = listOf("BlockMe"), nicknames = listOf(MutedNickname("One", Platform.TWITCH)), hideSystem = true
+        )
+        prefs.updatePreferences { it.copy(danmakuFilters = rules) }
+        val room = LiveRoom(Platform.HUYA, "music", "123", "Concert", streamerName = "Artist")
+        lib.toggleFollow(room)
+        lib.editFollowGroups(FollowGroupEdit.Save(null, "音乐", setOf(room.followKey)))
+        lib.recordWatch(room)
+        val manager = BackupManager(prefs, lib)
+        val output = File("build/interop/Android.json")
+        output.parentFile.mkdirs()
+        output.writeText(manager.exportBackupJson())
+        val swift = javaClass.getResourceAsStream("/macos-v2.json")?.bufferedReader()?.use { it.readText() }
+        requireNotNull(swift)
+        manager.importBackupJson(swift).getOrThrow()
+        val imported = lib.followedRooms.value.single()
+        assertEquals("music", imported.roomId)
+        assertEquals("123", imported.realRoomId)
+        assertTrue(imported.isPinned)
+        assertEquals("音乐", lib.followGroups.value.single().name)
+        assertEquals(setOf(imported.followKey), lib.followGroups.value.single().roomKeys)
+        assertEquals(imported.roomId, lib.watchHistory.value.single().roomId)
+        assertEquals(rules, prefs.preferencesFlow.value.danmakuFilters)
+        assertEquals(0.65f, prefs.preferencesFlow.value.danmakuConfig.opacity, 0.001f)
+        assertFalse(prefs.preferencesFlow.value.dynamicColor)
+        assertEquals("直播测试", lib.searchHistory.value.first())
+    }
+
+    @Test
     fun `backup transfers groups by room key and keeps local credentials out of imports and exports`() = runBlocking {
         val source = createLibraryRepo("group_export.preferences_pb")
         val prefs = createPrefsRepo("group_source.preferences_pb")

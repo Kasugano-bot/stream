@@ -72,7 +72,7 @@ struct LiveChat {
             let host = server.s("host"),port = server["wss_port"].int
             guard service.owns(host), (1...65535).contains(port),!token.isEmpty,let id = Int64(number) else { throw unavailable }
             address = "wss://\(host):\(port)/sub"
-            let packet: [String:Any] = ["uid":0,"roomid":id,"protover":2,"platform":"web","type":2,"key":token]
+            let packet: [String:Any] = ["uid":0,"roomid":id,"protover":3,"platform":"web","type":2,"key":token]
             join = [.data(ChatCodec.bili(7,try JSON(packet).encoded()))]
             keep = .data(ChatCodec.bili(2,Data("[object Object]".utf8)))
             seconds = 28
@@ -105,6 +105,7 @@ struct LiveChat {
         try await withTaskCancellationHandler {
             for frame in join { try await client.send(frame) }
             var connected = false, joined = false
+            var mirrors = DuplicateChat()
             while !Task.isCancelled {
                 let frame = try await client.receive()
                 if !connected { state("已连接"); connected = true }
@@ -112,14 +113,20 @@ struct LiveChat {
                 switch frame {
                 case .data(let data):
                     switch service {
-                    case .bilibili: rows = try ChatCodec.readBili(data)
+                    case .bilibili:
+                        rows = try ChatCodec.readBili(data)
+                        #if TESTING
+                        if ProcessInfo.processInfo.environment["PURESTREAM_CHAT_STATS"] == "1" {
+                            print("webcast op=\(data.unpack(8) ?? 0) format=\(data.unpack(6,2) ?? 0) bytes=\(data.count) rows=\(rows.count)")
+                        }
+                        #endif
                     case .douyu:
                         if !joined {
                             joined = true
                             try await client.send(.data(ChatCodec.douyu("type@=joingroup/rid@=\(number)/gid@=-9999/")))
                         }
                         rows = ChatCodec.readDouyu(data)
-                    case .huya: rows = Tars.messages(data)
+                    case .huya: rows = mirrors.accept(Tars.messages(data),command:data.unpack(1,1) ?? 0)
                     default: break
                     }
                 case .string(let text):
@@ -207,6 +214,27 @@ struct LiveChat {
             known = Array(known.suffix(256))
             if !lines.isEmpty { emit(lines) }
             try await Task.sleep(for:.milliseconds(Int(min(10000,max(2000,fields.numbers[3] ?? 3000)))))
+        }
+    }
+}
+
+/// Huya may push the same event on both subscription channels. Pair only
+/// messages from different envelopes and leave same-channel repeats alone.
+struct DuplicateChat {
+    private struct Entry { let at: Double; let command: Int }
+    private var last = [String:Entry]()
+    mutating func accept(_ rows: [Message],command: Int,now: Double = ProcessInfo.processInfo.systemUptime) -> [Message] {
+        guard !rows.isEmpty else { return [] }
+        if last.count > 256 { last = last.filter { now-$0.value.at < 1.5 } }
+        if last.count > 512 { last.removeAll(keepingCapacity:true) }
+        return rows.filter { row in
+            let key = row.name+"\u{0}"+row.text
+            if let peer = last[key],now-peer.at < 1.5 && command != peer.command {
+                last.removeValue(forKey:key)
+                return false
+            }
+            last[key] = Entry(at:now,command:command)
+            return true
         }
     }
 }

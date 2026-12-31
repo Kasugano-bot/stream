@@ -93,6 +93,22 @@ class GithubReleaseUpdaterTest {
         assertNull(GithubReleaseUpdater.validateApkArchive(file, expectedPackage = "io.github.kasuganobot.stream.tv"))
     }
 
+    @Test
+    fun onlyPhoneApkIsOfferedFromCombinedReleaseInAnyOrder() {
+        val names = listOf(
+            "PureStream-v1.5.0-universal-release.apk",
+            "PureStream-v1.5.0-tv-release.apk",
+            "PureStream-v1.5.0-macos-arm64.zip"
+        )
+        val all = (names + names.map { "$it.sha256" }).map { GithubReleaseUpdater.GithubAssetDto(name = it) }
+        for (assets in listOf(all, all.reversed())) {
+            val release = GithubReleaseUpdater.GithubReleaseDto(tagName = "v1.5.0", assets = assets)
+            assertEquals(release, GithubReleaseUpdater.selectNewestRelease(listOf(release)))
+            assertEquals(listOf(all.first()), GithubReleaseUpdater.rankCompatibleApkAssets(assets))
+        }
+        assertTrue(GithubReleaseUpdater.rankCompatibleApkAssets(all.drop(1)).isEmpty())
+    }
+
     private class TestCacheContext(private val testCacheDir: File) : ContextWrapper(null) {
         override fun getCacheDir(): File = testCacheDir
         override fun getPackageName(): String = "io.github.kasuganobot.stream"

@@ -68,8 +68,8 @@ actor HLSRelay {
         return url
     }
     func stats() -> (Int,String,Int,Int) { (byteCount,peer,requestCount,errorCount) }
-    func begin(_ room: Room, output: URL? = nil) {
-        if archive == nil { archive = HLSArchive(room:room,output:output) }
+    func begin(_ room: Room, output: URL? = nil,didWrite: @escaping @Sendable ()->Void = {}) {
+        if archive == nil { archive = HLSArchive(room:room,output:output,didWrite:didWrite) }
     }
     func finish() -> CaptureResult {
         let result = archive?.finish() ?? CaptureResult(file:nil,warning:"未开始录像")

@@ -8,6 +8,10 @@ struct PlaybackStats: Equatable, Sendable {
     var audio = ""
     var bytesPerSecond = 0.0
     var fps = 0.0
+    var outputFPS: Double?
+    var displayed = 0
+    var rate = 1.0
+    var totalBytes = 0
     var videoFrames = 0
     var audioFrames = 0
     var dropped = 0
@@ -95,6 +99,8 @@ final class FLVPlayback: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private var tickTimer: DispatchSourceTimer?
     private var lastVideo = 0.0, lastBytes = 0.0
     private var retries = 0
+    private var lastMetrics: (frames:Int,drops:Int,time:Double)?
+    private var measuring = false
     private var pending: [MediaFrame] = []
     private var pendingBytes = 0
     private var draining = false
@@ -188,8 +194,8 @@ final class FLVPlayback: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             if !pause { lastVideo = ProcessInfo.processInfo.systemUptime }
         }
     }
-    func record(to file: URL) {
-        queue.async { [self] in if !stopped && recorder == nil { recorder = MovieCapture(file:file) } }
+    func record(to file: URL,didWrite: @escaping @Sendable ()->Void = {}) {
+        queue.async { [self] in if !stopped && recorder == nil { recorder = MovieCapture(file:file,didWrite:didWrite) } }
     }
     func stopRecording(_ done: @escaping (CaptureResult)->Void) {
         queue.async { [self] in
@@ -353,8 +359,11 @@ final class FLVPlayback: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             if #unavailable(macOS 14.4) { visibleFrame = video.status == .rendering && stats.videoFrames > 0 }
             if (visibleFrame || !videoEnabled) && stats.firstFrame == 0 { stats.firstFrame = now-startTime }
             stats.playing = primed && available > -0.35 && (visibleFrame || !videoEnabled)
-            if available > 1.65 && available < 5 && clock.rate == 1 { clock.rate = 1.04 }
+            if available > 1.65 && clock.rate == 1 { clock.rate = 1.04 }
             if available < 0.65 && clock.rate > 1 { clock.rate = 1 }
+            stats.rate = Double(clock.rate)
+            if videoEnabled && visibleFrame { reportFrames() }
+            else { lastMetrics = nil; stats.outputFPS = nil }
             if available < -0.9 && !refreshing { resetTimeline() }
         }
         if !suspended && !refreshing && (now-lastBytes > (waiting ? 12 : 3.5) ||
@@ -363,6 +372,28 @@ final class FLVPlayback: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             onRenew()
         }
         onStats(stats)
+    }
+
+    private func reportFrames() {
+        guard #available(macOS 14.4,*), !measuring else { return }
+        measuring = true
+        video.loadVideoPerformanceMetrics { [weak self] item in
+            let total = item?.totalNumberOfFrames, dropped = item?.numberOfDroppedFrames
+            self?.queue.async { [weak self] in
+                guard let self else { return }
+                self.measuring = false
+                guard let total,let dropped,!self.stopped else { return }
+                let now = ProcessInfo.processInfo.systemUptime
+                let frames = max(0,total-dropped)
+                if let last = self.lastMetrics,frames >= last.frames {
+                    let duration = now-last.time
+                    if duration >= 0.5 { self.stats.outputFPS = Double(frames-last.frames)/duration }
+                    self.stats.dropped += max(0,dropped-last.drops)
+                } else { self.stats.dropped += dropped }
+                self.stats.displayed = frames
+                self.lastMetrics = (frames,dropped,now)
+            }
+        }
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
@@ -382,6 +413,7 @@ final class FLVPlayback: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         guard task == dataTask, !stopped else { return }
         lastBytes = ProcessInfo.processInfo.systemUptime
         received += data.count
+        stats.totalBytes += data.count
         do { try parser.append(data) { try enqueue($0) } }
         catch { fail(error.localizedDescription) }
     }
