@@ -109,8 +109,16 @@ struct ChatPanel: View {
                 ZStack(alignment:.bottom) {
                     ChatText(rows:feed.messages,theme:theme,scroll:jump,onPosition:{ atEnd = $0 },onMenu:{ store.sheet = .filters($0) })
                     if feed.messages.isEmpty {
-                        Text(feed.status.or("正在接入实时弹幕…")).font(.callout).multilineTextAlignment(.center)
-                            .foregroundStyle(theme.secondary).frame(maxWidth:.infinity,maxHeight:.infinity).padding(16)
+                        VStack(spacing:10) {
+                            Text(feed.status.or("正在接入实时弹幕…")).font(.callout).multilineTextAlignment(.center)
+                                .foregroundStyle(theme.secondary)
+                            if (feed.status.contains("暂") || feed.status.contains("重试")),let room = store.player.room {
+                                if room.platform.supportsLogin {
+                                    Button("平台登录") { store.sheet = .login(room.platform) }
+                                }
+                                if let url = room.address.https { Link("官方直播间",destination:url) }
+                            }
+                        }.frame(maxWidth:.infinity,maxHeight:.infinity).padding(16)
                     }
                     if !atEnd { Button("回到底部",systemImage:"arrow.down") { jump += 1 }.padding(.bottom,9) }
                 }

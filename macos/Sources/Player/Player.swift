@@ -43,6 +43,10 @@ import Observation
                 if recordingSince == nil { play(current) }
             }
             if oldValue.comments.enabled != config.comments.enabled { chatVisibilityChanged() }
+            if oldValue.recover != config.recover {
+                flv?.setRecovery(config.recover)
+                scheduleExpiry()
+            }
         }
     }
     let chat = ChatFeed()
@@ -69,21 +73,18 @@ import Observation
     @ObservationIgnored private var videoBeforeListen: Source?
     @ObservationIgnored private var hidden = false
     @ObservationIgnored private var backgroundStop = false
-    @ObservationIgnored private var failures = 0
     @ObservationIgnored private var healthySince: Date?
     @ObservationIgnored private var retryCount = 0
     @ObservationIgnored private var helpTask: Task<Void,Never>?
     @ObservationIgnored private var power: NSObjectProtocol?
     @ObservationIgnored private var finishing: Task<Void,Never>?
     @ObservationIgnored private var recordingStart: Task<Void,Never>?
-    @ObservationIgnored private var audioOnlyHidden = false
     @ObservationIgnored private var wantsPlayback = false
-    @ObservationIgnored private var advancing = false
+    @ObservationIgnored private var requesting = false
     @ObservationIgnored private var previousHlsBytes = 0
     @ObservationIgnored private var lastPosition = -1.0
     @ObservationIgnored private var blockedAt: Date?
     @ObservationIgnored private var hlsStart = Date()
-    @ObservationIgnored private var screenListener: NSObjectProtocol?
     @ObservationIgnored private var previousSelection: Source?
     var recording: Bool { recordingSince != nil }
     var active: Bool { phase == .playing || phase == .loading }
@@ -98,7 +99,7 @@ import Observation
         generation = UUID()
         room = card
         wantsPlayback = true
-        failures = 0
+        meter.snapshot = PlaybackStats()
         recoveries = 0
         retryCount = 0
         listening = false
@@ -141,24 +142,27 @@ import Observation
         guard let room else { return }
         let stamp = generation
         pending?.cancel()
+        requesting = true
         if !refreshing { phase = .loading }
         pending = Task { [weak self] in
             guard let self else { return }
+            defer { if !Task.isCancelled && generation == stamp { requesting = false } }
             do {
                 let account = await sessionFor(room.platform)
                 try Task.checkCancellation()
                 let endpoint = Endpoint(room.platform,session:account)
-                var info = try await endpoint.broadcast(room,quality:quality)
+                let requested = quality ?? Endpoint.initialQuality(room.platform,rank:config.quality)
+                var info = try await endpoint.broadcast(room,quality:requested)
                 // The room and stream manifests can change in adjacent requests.
                 // Retry an empty live result once, never replay a rejected request.
                 if info.room.status == .live && info.sources.isEmpty && config.recover && !refreshing {
                     try await Task.sleep(for:.milliseconds(850))
-                    info = try await endpoint.broadcast(room,quality:quality)
+                    info = try await endpoint.broadcast(room,quality:requested)
                 }
                 try Task.checkCancellation()
                 guard generation == stamp && allowedNow() else { return }
                 self.room = info.room
-                onOpen?(info.room)
+                if !refreshing { onOpen?(info.room) }
                 guard info.room.status != .offline else {
                     if recording { endRecording() }
                     releaseEngine()
@@ -166,7 +170,7 @@ import Observation
                     wantsPlayback = false
                     return
                 }
-                let best = choose(info,quality:quality,prefer:refreshing ? selected : nil)
+                let best = choose(info,quality:requested,prefer:refreshing ? selected : nil)
                 guard let best else { throw AppFailure("平台没有提供可用线路，可在官方页面查看") }
                 if refreshing && recording && best.format != selected?.format {
                     message("没有兼容的续录线路，正在保存当前录像")
@@ -194,14 +198,23 @@ import Observation
             if let other = compatible.first { return other }
         }
         if let quality, let match = list.first(where:{ $0.quality == quality }) { return match }
-        let options = list.map(\.quality).unique()
+        let explicit = list.filter { $0.quality != "自动" }
+        let fixed = explicit.isEmpty ? list : explicit
+        let options = fixed.map(\.quality).unique()
         if config.quality == 4 {
-            let known = list.filter { $0.height > 0 && $0.height <= 1080 }
+            let known = fixed.filter { $0.height > 0 && $0.height <= 1080 }
             if let h = known.map(\.height).max(),let best = known.first(where:{ $0.height == h }) { return best }
-            return list.first(where: { $0.bitrate > 0 && $0.bitrate <= 6000 }) ?? list.first
+            return fixed.first(where: { $0.bitrate > 0 && $0.bitrate <= 6000 }) ?? fixed.first
         }
         guard !options.isEmpty else { return nil }
-        let index = config.quality == 3 ? options.count-1 : min(config.quality,options.count-1)
+        if config.quality == 3 {
+            if let low = fixed.filter({ $0.bitrate > 0 }).map(\.bitrate).min(),
+               fixed.allSatisfy({ $0.bitrate > 0 }) {
+                return fixed.first(where:{ $0.bitrate == low })
+            }
+            return fixed.first(where:{ $0.quality == options.last })
+        }
+        let index = min(config.quality,options.count-1)
         return list.first { $0.quality == options[index] }
     }
 
@@ -217,8 +230,8 @@ import Observation
         if recording { message("请先停止录像再切换线路"); return }
         if source == selected && phase == .playing { return }
         pending?.cancel()
+        requesting = false
         recovery?.cancel()
-        failures = 0
         wantsPlayback = true
         if (source.expires?.timeIntervalSinceNow ?? 60) < 12 { resolve(quality:source.quality) }
         else { play(source) }
@@ -256,6 +269,7 @@ import Observation
                 surface = layer
                 preparePiP(layer:layer)
             }
+            flv?.setRecovery(config.recover)
             flv?.setVideo(!listening && !inactiveVideo)
             flv?.start(source)
         } else {
@@ -333,7 +347,7 @@ import Observation
                 } else if track.assetTrack?.mediaType == .audio { stats.audio = "系统音轨" }
             }
         }
-        if !stats.playing && (wantsPlayback || recording) {
+        if !stats.playing && wantsPlayback {
             if blockedAt == nil { blockedAt = Date() }
             if Date().timeIntervalSince(blockedAt ?? Date()) > (stats.firstFrame == 0 ? 15 : 5) {
                 handleError("HLS 缓冲超时")
@@ -350,13 +364,13 @@ import Observation
         if stats.playing && wantsPlayback {
             if phase != .playing { phase = .playing; log("首帧",stats:true); energy() }
             if healthySince == nil { healthySince = Date() }
-            if let start = healthySince, Date().timeIntervalSince(start) > 20 { failures = 0; retryCount = 0 }
+            if let start = healthySince, Date().timeIntervalSince(start) > 20 { retryCount = 0 }
         } else if phase == .playing && wantsPlayback { phase = .loading }
     }
 
     private func scheduleExpiry() {
         renewal?.cancel()
-        guard let current = selected else { return }
+        guard let current = selected,config.recover || recording else { return }
         let delay = current.expires.map { $0.timeIntervalSinceNow-25 } ?? (room?.platform == .douyu ? 270 : 0)
         if delay > 0 && delay < 7*86400 {
             renewal = Task { [weak self] in
@@ -366,8 +380,8 @@ import Observation
         }
     }
     func renew() {
-        guard allowedNow() else { return }
-        if !config.recover && !recording { handleError("当前线路中断"); return }
+        guard allowedNow() && !requesting else { return }
+        if !config.recover && !recording { return }
         if recording && hls != nil { return }
         recoveries += 1
         resolve(quality:selected?.quality,refreshing:true)
@@ -420,6 +434,7 @@ import Observation
     private func pause() {
         wantsPlayback = false
         pending?.cancel()
+        requesting = false
         recovery?.cancel()
         recovery = nil
         if recording || pip {
@@ -585,6 +600,7 @@ import Observation
         wantsPlayback = false
         pending?.cancel()
         pending = nil
+        requesting = false
         visibility?.cancel()
         helpTask?.cancel()
         setSleep(nil)

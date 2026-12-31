@@ -11,6 +11,8 @@ actor HLSRelay {
         var manifest = false
         var map = false
         var sequence: Int?
+        var part: Int?
+        var independent = false
         var initURL: URL?
         var protected = false
     }
@@ -23,6 +25,7 @@ actor HLSRelay {
     private var paths = [String:Route]()
     private var names = [Route:String]()
     private var ticket = 0
+    private var used = [String:Int]()
     private var server: NWListener?
     private var clients = [ObjectIdentifier:NWConnection]()
     private var loading = [URL:Task<Reply,Error>]()
@@ -71,12 +74,12 @@ actor HLSRelay {
     func begin(_ room: Room, output: URL? = nil,didWrite: @escaping @Sendable ()->Void = {}) {
         if archive == nil { archive = HLSArchive(room:room,output:output,didWrite:didWrite) }
     }
-    func finish() -> CaptureResult {
-        let result = archive?.finish() ?? CaptureResult(file:nil,warning:"未开始录像")
+    func finish() async -> CaptureResult {
+        guard let current = archive else { return CaptureResult(file:nil,warning:"未开始录像") }
         archive = nil
-        return result
+        return await current.finish()
     }
-    func close() {
+    func close() async {
         active = false
         server?.cancel()
         server = nil
@@ -85,22 +88,26 @@ actor HLSRelay {
         clients.removeAll()
         paths.removeAll()
         names.removeAll()
+        used.removeAll()
         initialization = nil
-        if archive != nil { _ = finish() }
+        if archive != nil { _ = await finish() }
     }
     private func route(_ item: Route) -> String {
-        if let key = names[item] { return prefix+key }
+        if let key = names[item] { used[key] = ticket; return prefix+key }
         ticket += 1
         let suffix = item.manifest ? "m3u8" : item.map ? "mp4" : ["m4s","mp4","aac","vtt"].contains(item.url.pathExtension) ? item.url.pathExtension : "ts"
         let key = "\(ticket).\(suffix)"
         paths[key] = item
         names[item] = key
+        used[key] = ticket
         if paths.count > 1024 {
-            let threshold = ticket-768
-            let victims = paths.filter { pair in
-                !pair.value.manifest && !pair.value.map && (Int(pair.key.prefix(while:\.isNumber)) ?? ticket) < threshold
+            let victims = used.sorted { $0.value < $1.value }.prefix(256)
+            for (old,_) in victims {
+                guard let value = paths[old],value.url != source.url else { continue }
+                paths.removeValue(forKey:old)
+                used.removeValue(forKey:old)
+                names.removeValue(forKey:value)
             }
-            for (old,value) in victims { paths.removeValue(forKey:old); names.removeValue(forKey:value) }
         }
         return prefix+key
     }
@@ -121,6 +128,7 @@ actor HLSRelay {
         guard text.hasPrefix("#EXTM3U") else { throw AppFailure("没有收到 HLS 列表") }
         var index = 0, child = false, media = false, encrypted = false, ranged = false
         var map: URL?
+        var ordinal = 0, counts = [Int:Int]()
         var output = ""
         output.reserveCapacity(text.utf8.count)
         let lines = text.split(whereSeparator:\.isNewline)
@@ -133,6 +141,13 @@ actor HLSRelay {
                     throw AppFailure("无效的 HLS 分片序号")
                 }
                 index = n
+            }
+            if line.hasPrefix("#EXT-X-SKIP:") {
+                let skip = Int(Playlist.attributes(line)["SKIPPED-SEGMENTS"] ?? "") ?? 0
+                guard (0...100000).contains(skip), index < Int.max-20000-skip else {
+                    throw AppFailure("无效的 HLS 增量序号")
+                }
+                index += skip
             }
             if line.hasPrefix("#EXT-X-STREAM-INF:") { child = true }
             if line.hasPrefix("#EXTINF:") { media = true }
@@ -148,7 +163,12 @@ actor HLSRelay {
                         let isChild = line.hasPrefix("#EXT-X-MEDIA:") || line.hasPrefix("#EXT-X-I-FRAME-STREAM-INF:") ||
                             line.hasPrefix("#EXT-X-RENDITION-REPORT:")
                         if isMap { map = resource }
-                        let local = route(Route(url:resource,manifest:isChild,map:isMap,protected:encrypted))
+                        let isPart = line.hasPrefix("#EXT-X-PART:")
+                        let fields = isPart ? Playlist.attributes(line) : [:]
+                        let local = route(Route(url:resource,manifest:isChild,map:isMap,sequence:isPart ? index : nil,
+                            part:isPart ? ordinal : nil,independent:fields["INDEPENDENT"] == "YES",initURL:isPart ? map : nil,
+                            protected:encrypted || fields["BYTERANGE"] != nil))
+                        if isPart { ordinal += 1 }
                         line.replaceSubrange(a.upperBound..<b,with:local)
                     }
                 }
@@ -156,13 +176,18 @@ actor HLSRelay {
                 let remote = try absolute(line,base:base)
                 let item = Route(url:remote,manifest:child,sequence:media ? index : nil,initURL:map,protected:encrypted || ranged)
                 line = route(item)
-                if media { index += 1 }
+                if media {
+                    if ordinal > 0 { counts[index] = ordinal }
+                    ordinal = 0
+                    index += 1
+                }
                 media = false
                 child = false
                 ranged = false
             }
             output += line + "\n"
         }
+        archive?.completedParts(counts)
         return Data(output.utf8)
     }
 
@@ -186,6 +211,10 @@ actor HLSRelay {
         return reply
     }
     private func resource(_ route: Route) async throws -> Resource {
+        if let n = route.sequence { archive?.reserve(n) }
+        if route.map, let cached = initialization,cached.0 == route.url {
+            return Resource(body:cached.1,type:"video/mp4")
+        }
         let response = try await request(route.url)
         guard active else { throw CancellationError() }
         if route.manifest || response.bytes.prefix(7) == Data("#EXTM3U".utf8) {
@@ -202,7 +231,9 @@ actor HLSRelay {
                 }
                 map = initialization?.1
             }
-            if self.archive === archive { archive.receive(response.bytes,sequence:n,map:map,protected:route.protected) }
+            if self.archive === archive {
+                archive.receive(response.bytes,sequence:n,map:map,protected:route.protected,part:route.part,independent:route.independent)
+            }
         }
         let type = route.map || route.initURL != nil ? "video/mp4" :
             response.type.isEmpty || response.type == "application/octet-stream" ? "video/mp2t" : response.type
@@ -240,6 +271,7 @@ actor HLSRelay {
         guard line.count == 3, line[0] == "GET" || line[0] == "HEAD" else { client.cancel(); return }
         let parts = line[1].prefix(while:{ $0 != "?" }).split(separator:"/")
         guard parts.count == 2, parts[0] == secret, let entry = paths[String(parts[1])] else { client.cancel(); return }
+        used[String(parts[1])] = ticket
         do {
             let data = try await resource(entry)
             var bytes = data.body, extra = "", status = "200 OK"

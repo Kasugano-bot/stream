@@ -16,6 +16,9 @@ struct MediaFrame {
 final class FLVDemux {
     static let maxTag = 8 * 1024 * 1024
     private var partial = Data()
+    // Preserve codec and timeline headers while an audio-only listener
+    // skips all video sample allocations and compressed data copies.
+    var discardVideoPayload = false
     private var header = true
     private(set) var videoFormat: CMVideoFormatDescription?
     private(set) var audioFormat: CMAudioFormatDescription?
@@ -155,6 +158,7 @@ final class FLVDemux {
             format = desc
         }
         guard offset < end, let ms = time(timestamp,type:type) else { return nil }
+        if video && discardVideoPayload { waitForKey = true; return nil }
         if video && waitForKey {
             if !key { return nil }
             waitForKey = false

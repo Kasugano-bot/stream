@@ -4,6 +4,7 @@ struct Page: Sendable {
     var items: [Room]
     var next = ""
     var exhausted = false
+    var scope = ""
 }
 
 extension Endpoint {
@@ -55,7 +56,19 @@ extension Endpoint {
             if find {
                 obj = try await api("https://www.douyin.com/aweme/v1/web/live/search/",
                     ["aid":"6383","device_platform":"webapp","keyword":search,"search_channel":"aweme_live",
-                     "offset":String((page-1)*10),"count":"10","version_code":"190500"],useAccount:true)
+                     "offset":String((page-1)*10),"count":"10","version_code":"190500"],
+                    headers:["Referer":Self.officialSearch(.douyin,keyword:search)?.absoluteString ?? platform.root],useAccount:true)
+                if obj["status_code"].int != 0 || obj.list("data").isEmpty {
+                    if page > 1 { return Page(items:[],exhausted:true) }
+                    let groups = (try? await CatalogCache.shared.categories(self,refresh:false)) ?? []
+                    if let category = groups.first(where:{ $0.name.localizedCaseInsensitiveContains(search) }),
+                       let list = try? await rooms(category:category),!list.items.isEmpty {
+                        return Page(items:list.items,exhausted:true,scope:"抖音仅返回「\(category.name)」分区")
+                    }
+                    let popular = try await CatalogCache.shared.popular(self,refresh:false)
+                    let matches = popular.items.filter { ($0.name+" "+$0.title+" "+$0.areaName).localizedCaseInsensitiveContains(search) }
+                    return Page(items:matches,exhausted:true,scope:"抖音仅匹配热门直播")
+                }
             } else {
                 let partition = (category?.code ?? "720,1").components(separatedBy:",")
                 var params = Self.douyinParameters
@@ -69,16 +82,40 @@ extension Endpoint {
                         "live_id":"1","device_platform":"web","language":"zh-CN","count":"20",
                         "source_key":"web_homepage_hot_web_live_card"],useAccount:true)
                     finished = true
-                } else { throw AppFailure("平台暂时无法提供该分区") }
+                } else if let category,page == 1,partition.count == 2,
+                          let key = Int(partition[0]),let type = Int(partition[1]),key > 0,type > 0 {
+                    let pageData = try await response(platform.root+"/categorynew/\(type)_\(key)",
+                        useAccount:true,limit:6*1024*1024)
+                    let rooms = Self.categoryCards(pageData.text)
+                    guard !rooms.isEmpty else { throw AppFailure("平台暂时无法提供「\(category.name)」分区") }
+                    obj = JSON(["data":rooms.map(\.raw)])
+                    finished = true
+                } else if page > 1 { return Page(items:[],exhausted:true) }
+                else { throw AppFailure("平台暂时无法提供该分区") }
             }
             try obj.check()
             raw = obj.list("data.data","data")
         case .kuaishou:
             if find {
-                let obj = try await api(platform.root+"/live_api/search/author",["keyword":search,"page":number,"lssid":cursor],useAccount:true)
+                let ref = try HTTP.address(platform.root+"/search",["keyword":search]).absoluteString
+                let fields = ["keyword":search,"page":number,"lssid":cursor]
+                let obj = try await api(platform.root+"/live_api/search/author",fields,headers:["Referer":ref],useAccount:true)
                 try obj.check()
                 raw = obj.list("data.list","list")
                 next = obj.s("data.ussid","ussid")
+                if !session.isEmpty {
+                    var live = fields
+                    live["pageSize"] = "20"
+                    if let result = try? await api(platform.root+"/live_api/search/liveStream",live,
+                                                   headers:["Referer":ref],useAccount:true) {
+                        raw = result.list("data.list","list") + raw
+                    }
+                }
+                if raw.isEmpty && page == 1 {
+                    let popular = try await CatalogCache.shared.popular(self,refresh:false)
+                    let matches = popular.items.filter { ($0.name + " " + $0.title + " " + $0.areaName).localizedCaseInsensitiveContains(search) }
+                    return Page(items:matches,exhausted:true,scope:"快手仅匹配热门直播")
+                }
             } else if let category {
                 let board = category.code.count < 7 ? "gameboard" : "non-gameboard"
                 var q = ["page":number,"pageSize":"20","filterType":"0","gameId":category.code]
@@ -130,6 +167,31 @@ extension Endpoint {
         return Page(items:Array(cards.prefix(180)),next:next,exhausted:finished || cards.isEmpty)
     }
 
+    static func officialSearch(_ platform: Service,keyword: String) -> URL? {
+        guard !keyword.trimmed.isEmpty else { return nil }
+        switch platform {
+        case .douyin:
+            var url = URLComponents()
+            url.scheme = "https"
+            url.host = "www.douyin.com"
+            url.path = "/search/"+keyword
+            url.queryItems = [URLQueryItem(name:"type",value:"live")]
+            return url.url
+        case .kuaishou:
+            return try? HTTP.address(platform.root+"/search",["keyword":keyword])
+        default: return nil
+        }
+    }
+    static func categoryCards(_ html: String) -> [JSON] {
+        for chunk in html.components(separatedBy:"self.__pace_f.push(").dropFirst() where chunk.contains("roomsData") {
+            guard let end = chunk.range(of:")</script>"),
+                  let frame = try? JSON(text:String(chunk[..<end.lowerBound])),
+                  let list = JSON.embedded(in:frame[1].string,after:"\"roomsData\":") else { continue }
+            let rows = list.list("data")
+            if !rows.isEmpty { return rows }
+        }
+        return []
+    }
     static let douyinParameters = ["aid":"6383","app_name":"douyin_web","live_id":"1","device_platform":"web",
         "language":"zh-CN","cookie_enabled":"true","screen_width":"1920","screen_height":"1080",
         "browser_language":"zh-CN","browser_platform":"MacIntel","browser_name":"Safari",
@@ -180,7 +242,7 @@ extension Endpoint {
             room.streamerAvatar = data.s("owner.avatar_thumb.url_list.0","owner.avatar_medium.url_list.0")
             room.coverUrl = data.s("cover.url_list.0","background.url_list.0").or(room.streamerAvatar)
             room.viewerCount = Int(data.s("user_count","stats.user_count","stats.total_user")) ?? 0
-            room.areaName = data.s("partition.title","game_tag.tag_name")
+            room.areaName = item.s("tag_name","game_tag.tag_name").or(data.s("partition.title","game_tag.tag_name"))
             if data.s("status") == "4" { room.status = .offline }
         case .kuaishou:
             room.roomId = item.s("author.id","author.principalId","user.id","author.user_id","principalId","userId","id")

@@ -152,10 +152,17 @@ struct Header<Actions:View>: View {
 }
 struct BrandMark: View {
     var size: CGFloat = 34
+    private static let icon = Bundle.main.url(forResource:"PureStream",withExtension:"icns").flatMap(NSImage.init(contentsOf:))
     var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius:size*0.3).fill(LinearGradient(colors:[Color(rgb:0x32dbef),Color(rgb:0x4655e9),Color(rgb:0x5942d7)],startPoint:.topLeading,endPoint:.bottomTrailing))
-            Image(systemName:"play.fill").font(.system(size:size*0.44,weight:.bold)).foregroundStyle(.white).offset(x:size*0.035)
+        Group {
+            if let icon = Self.icon {
+                Image(nsImage:icon).resizable().scaledToFit().scaleEffect(1.16)
+            } else {
+                ZStack {
+                    RoundedRectangle(cornerRadius:size*0.26).fill(Color(rgb:0x14203e))
+                    Image(systemName:"play.circle").font(.system(size:size*0.67,weight:.medium)).foregroundStyle(.cyan)
+                }
+            }
         }.frame(width:size,height:size).accessibilityHidden(true)
     }
 }

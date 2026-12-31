@@ -60,8 +60,9 @@ build_mac() {
   rm -rf -- "$staging"
 }
 case "$action" in
-  compare-ui)
+  compare-ui|profile)
     xcrun swiftc "${options[@]}" -Osize -whole-module-optimization -target "$host-apple-macosx14.0" -D TESTING "${sources[@]}" macos/Tests/*.swift -o "$build/Measure"
+    if [[ $action == profile ]]; then exec "$build/Measure" resources "$@"; fi
     exec python3 macos/Benchmarks/ui.py "$build/Measure" "$@" ;;
   compare) exec python3 macos/Benchmarks/compare.py ;;
   test) test_mac "$@" ;;

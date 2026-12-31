@@ -101,6 +101,23 @@ extension Checks {
                 if let pixels { print("显示像素 \(CVPixelBufferGetWidth(pixels))×\(CVPixelBufferGetHeight(pixels))") }
             }
             let surface = p.surface
+            if args.contains("pip") {
+                try expect(nav.performKey("p") && p.canPiP,"系统画中画支持")
+                for _ in 0..<50 {
+                    if p.pip { break }
+                    try await Task.sleep(for:.milliseconds(100))
+                }
+                print("画中画已进入 \(p.pip)，\(p.notice)")
+                try expect(p.pip && surface === p.surface && p.recording,"进入画中画")
+                try await Task.sleep(for:.seconds(2))
+                try expect(nav.performKey("p"))
+                for _ in 0..<50 {
+                    if !p.pip { break }
+                    try await Task.sleep(for:.milliseconds(100))
+                }
+                try expect(!p.pip && surface === p.surface && p.recording,"退出画中画")
+                print("画中画已退出，原图层保留")
+            }
             p.theater = true
             p.chatVisibilityChanged()
             try await shot("cinema")

@@ -107,6 +107,8 @@ struct LoginPage: NSViewRepresentable {
     let reload: Int
     @Binding var host: String
     @Binding var issue: String
+    var startURL: URL?
+    var selected: ((URL)->Void)?
     @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         var parent: LoginPage
         var revision = -1
@@ -118,14 +120,20 @@ struct LoginPage: NSViewRepresentable {
                 decisionHandler(.cancel)
                 return
             }
+            if action.navigationType == .linkActivated,let callback = parent.selected,
+               let room = Room.jump(url.absoluteString),room.platform == parent.platform {
+                decisionHandler(.cancel)
+                callback(url)
+                return
+            }
             if action.targetFrame == nil { view.load(action.request); decisionHandler(.cancel); return }
             decisionHandler(.allow)
         }
         func webView(_ view: WKWebView, didCommit navigation: WKNavigation!) {
-            parent.host = view.url?.host ?? ""
+            parent.host = parent.startURL != nil ? (view.url?.absoluteString ?? "") : (view.url?.host ?? "")
         }
         func webView(_ view: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,withError error: Error) {
-            if (error as NSError).code != NSURLErrorCancelled { parent.issue = "登录页暂时无法加载，请重试" }
+            if (error as NSError).code != NSURLErrorCancelled { parent.issue = "页面暂时无法加载，请重试" }
         }
     }
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -142,7 +150,7 @@ struct LoginPage: NSViewRepresentable {
     func updateNSView(_ view: WKWebView, context: Context) {
         if context.coordinator.revision != reload {
             context.coordinator.revision = reload
-            view.load(URLRequest(url:platform.loginURL))
+            view.load(URLRequest(url:startURL ?? platform.loginURL))
         }
     }
     static func dismantleNSView(_ web: WKWebView,coordinator:Coordinator) {

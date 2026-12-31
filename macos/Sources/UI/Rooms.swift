@@ -201,6 +201,22 @@ struct SearchView: View {
                 }
                 Toggle("仅看直播",isOn:$store.liveOnly).toggleStyle(.switch).controlSize(.small).fixedSize()
             }
+            if !store.results.scopes.isEmpty {
+                HStack(spacing:12) {
+                    ForEach([Service.douyin,.kuaishou]) { p in
+                        if let text = store.results.scopes[p],
+                           let url = Endpoint.officialSearch(p,keyword:store.results.request.query) {
+                            Button { store.sheet = .official(p,url) } label: {
+                                HStack(spacing:5) {
+                                    Text(text).foregroundStyle(theme.secondary)
+                                    Text("官方搜索").foregroundStyle(theme.accent)
+                                    Image(systemName:"arrow.up.right.square").foregroundStyle(theme.accent)
+                                }.lineLimit(1).font(.caption)
+                            }.buttonStyle(TapStyle())
+                        }
+                    }
+                }
+            }
             if store.results.request.query.isEmpty || store.searchText.isEmpty {
                 if !store.library.searches.isEmpty {
                     HStack {

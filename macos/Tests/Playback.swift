@@ -13,10 +13,16 @@ extension Checks {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         app.finishLaunching()
-        guard let target = Room.jump(args[0]) else { throw AppFailure("请指定房间") }
-        let b = try await Endpoint(target.platform).broadcast(target)
-        guard let source = b.sources.first(where: { $0.format == .flv && (!args.contains("hevc") || $0.codec == "HEVC") })
-        else { throw AppFailure("没有对应的线路") }
+        let source: Source
+        if let url = URL(string:args[0]),url.scheme == "http",url.host == "127.0.0.1" {
+            source = Source(url:url,quality:"测试",line:"本地",format:.flv)
+        } else {
+            guard let target = Room.jump(args[0]) else { throw AppFailure("请指定房间") }
+            let b = try await Endpoint(target.platform).broadcast(target)
+            guard let selected = b.sources.first(where: { $0.format == .flv && (!args.contains("hevc") || $0.codec == "HEVC") })
+            else { throw AppFailure("没有对应的线路") }
+            source = selected
+        }
         let window = NSWindow(contentRect:NSRect(x:0,y:0,width:640,height:360),styleMask:[.borderless],backing:.buffered,defer:false)
         window.isReleasedWhenClosed = false
         let view = NSView(frame:window.frame)
@@ -35,12 +41,13 @@ extension Checks {
             onStats:{ stats in report.append(stats) },onRenew:{ print("renew") })
         defer { player.stop(); window.orderOut(nil) }
         let file = URL(fileURLWithPath:FileManager.default.currentDirectoryPath+"/macos/.build/"+UUID().uuidString+".mp4")
+        player.setCatchUp(!args.contains("normal-rate"))
         player.start(source)
         let length = args.compactMap { Int($0) }.first ?? 12
         for i in 0..<length {
             try await Task.sleep(for:.seconds(1))
             if let latest = report.read().last {
-                print("\(args[0]) \(i) \(latest.size) \(latest.codec) \(latest.audio) \(latest.speed) fps=\(Int(latest.fps)) v=\(latest.videoFrames) a=\(latest.audioFrames) drop=\(latest.dropped) first=\(String(format:"%.3f",latest.firstFrame)) ready=\(ready()) playing=\(latest.playing) buffer=\(String(format:"%.2f",latest.buffer))")
+                print("\(args[0]) \(i) \(latest.size) \(latest.codec) \(latest.audio) \(latest.speed) fps=\(Int(latest.fps)) v=\(latest.videoFrames) a=\(latest.audioFrames) drop=\(latest.dropped)/\(latest.reportedFrames) shown=\(latest.displayed) delay=\(String(format:"%.4f",latest.frameDelay)) rate=\(latest.rate) first=\(String(format:"%.3f",latest.firstFrame)) ready=\(ready()) playing=\(latest.playing) buffer=\(String(format:"%.2f",latest.buffer))")
                 if let err = latest.error { throw AppFailure(err) }
             }
             if i == 2 && args.contains("record") { player.record(to:file) }

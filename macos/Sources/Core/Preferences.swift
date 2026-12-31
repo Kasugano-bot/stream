@@ -21,6 +21,7 @@ struct Message: Identifiable, Equatable, Sendable {
     var text: String
     var color = 0xffffff
     var kind: MessageKind = .scroll
+    var deliveryID: Int?
 }
 struct Mute: Hashable, Sendable {
     var name: String

@@ -22,9 +22,10 @@ for size in [16, 32, 128, 256, 512] {
         context.restoreGState()
         context.addPath(background)
         context.clip()
-        let colors = [CGColor(red: 0.10, green: 0.17, blue: 0.31, alpha: 1), CGColor(red: 0.045, green: 0.075, blue: 0.17, alpha: 1)]
-        context.drawLinearGradient(CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors as CFArray, locations: [0, 1])!,
-                                   start: .zero, end: CGPoint(x: 108, y: 100), options: [])
+        // A solid base retains the launcher motif without gradient dithering
+        // that otherwise dominates the 1024px PNG and the final archive.
+        context.setFillColor(CGColor(red:0.077,green:0.126,blue:0.244,alpha:1))
+        context.fill(rect)
         context.move(to: CGPoint(x: 0, y: 54))
         context.addCurve(to: CGPoint(x: 108, y: 44), control1: CGPoint(x: 30, y: 34), control2: CGPoint(x: 78, y: 74))
         context.addLines(between: [CGPoint(x:108,y:44),CGPoint(x:108,y:108),CGPoint(x:0,y:108),CGPoint(x:0,y:54)])

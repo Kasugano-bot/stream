@@ -95,7 +95,7 @@ struct PanelContainer: View {
         let screen = store.window?.screen?.visibleFrame.size ?? NSScreen.main?.visibleFrame.size ?? CGSize(width:1100,height:780)
         let desired: (CGFloat,CGFloat)
         switch panel {
-        case .login: desired = (1000,740)
+        case .login,.official: desired = (1000,740)
         case .groups,.recordings,.history,.logs: desired = (760,610)
         case .restore: desired = (540,300)
         case .accounts: desired = (600,535)
@@ -118,6 +118,7 @@ struct PanelContainer: View {
     }
     @ViewBuilder private var content: some View {
         switch panel {
+        case .official(let service,let url): OfficialSearch(service:service,url:url)
         case .groups: GroupsView()
         case .login(let service): LoginView(platform:service)
         case .comments: CommentSettings()

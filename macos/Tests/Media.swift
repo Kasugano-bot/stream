@@ -2,6 +2,12 @@ import AVFoundation
 
 extension Checks {
     static func invalidFLV() async throws {
+        try expect(Endpoint.initialQuality(.bilibili,rank:4) == "蓝光")
+        try expect(Endpoint.initialQuality(.bilibili,rank:1) == "蓝光")
+        try expect(Endpoint.initialQuality(.bilibili,rank:2) == "超清")
+        try expect(Endpoint.initialQuality(.bilibili,rank:3) == "流畅")
+        try expect(Endpoint.initialQuality(.bilibili,rank:0) == nil)
+        try expect(Endpoint.initialQuality(.huya,rank:1) == nil)
         let bad = [Data(repeating:0,count:40),
                    Data([70,76,86,1,5,0,0,0,9,0,0,0,0,9,255,255,255]+Array(repeating:0,count:20))]
         for value in bad {
@@ -51,6 +57,14 @@ extension Checks {
             index += 1
             if index % 8 == 0 { try await Task.sleep(for:.milliseconds(2)) }
         }
+        let listening = FLVDemux()
+        listening.discardVideoPayload = true
+        var heard = 0
+        try listening.append(bytes) { frame in
+            try expect(!frame.video)
+            heard += 1
+        }
+        try expect(heard == audio)
         let result = await withCheckedContinuation { continuation in recorder.finish { continuation.resume(returning:$0) } }
         print("文件 \(output.path) · \(demux.codec) \(demux.dimensions.width)x\(demux.dimensions.height) \(demux.sampleRate) Hz \(demux.channels) ch · 视频 \(video) 音频 \(audio) 关键帧 \(keys) · 末帧 \(v.seconds) \(a.seconds)")
         try expect(demux.retainedBytes == 0 && video > 25 && keys >= 2 && audio > 50)

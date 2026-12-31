@@ -13,12 +13,14 @@ import Observation
         var waiting = [Room]()
         var exhausted = false
         var error = ""
+        var scope = ""
         var canLoad: Bool { !waiting.isEmpty || !exhausted }
     }
     var items = [Room]()
     private(set) var request = Request()
     var working = false
     var more = false
+    var scopes = [Service:String]()
     var failures = [Service:String]()
     var version = UUID()
     @ObservationIgnored private var sections = [Service:Section]()
@@ -36,6 +38,8 @@ import Observation
         seen.removeAll()
         sections.removeAll()
         failures.removeAll()
+        scopes.removeAll()
+        request = Request()
         more = false
         working = false
     }
@@ -80,6 +84,7 @@ import Observation
                                 part.waiting = page.items.filter { !existing.contains($0.id) }
                                 part.page += 1
                                 part.cursor = page.next
+                                part.scope = page.scope
                                 part.exhausted = page.exhausted || part.waiting.isEmpty
                             } catch { part.error = error.localizedDescription }
                         }
@@ -92,6 +97,7 @@ import Observation
                     var next = section
                     next.waiting.removeFirst(rows.count)
                     self.sections[p] = next
+                    self.scopes[p] = section.scope.isEmpty ? nil : section.scope
                     self.failures[p] = section.error.isEmpty ? nil : section.error
                     if !rows.isEmpty {
                         self.seen.formUnion(rows.map(\.id))

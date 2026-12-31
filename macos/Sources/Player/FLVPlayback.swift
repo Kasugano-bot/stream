@@ -10,6 +10,8 @@ struct PlaybackStats: Equatable, Sendable {
     var fps = 0.0
     var outputFPS: Double?
     var displayed = 0
+    var reportedFrames = 0
+    var frameDelay = 0.0
     var rate = 1.0
     var totalBytes = 0
     var videoFrames = 0
@@ -24,39 +26,68 @@ struct PlaybackStats: Equatable, Sendable {
     var speed: String { bytesPerSecond >= 1048576 ? String(format:"%.1f MiB/s",bytesPerSecond/1048576) : String(format:"%.0f KiB/s",bytesPerSecond/1024) }
 }
 
-/// A software-only path for machines/streams that do not work with the system renderer.
-/// No CPU readback in the default compressed path.
-private final class CompatibilityVideo {
+/// A small presentation queue for streams with decode-order B frames.
+/// VideoToolbox returns IOSurfaces. No pixel readback or format conversion.
+private final class OrderedVideo {
+    private let software: Bool
+    private var buffered = [(time:CMTime,sample:CMSampleBuffer)]()
+    private var depth = 8
+    private var lowerOffset = CMTime.zero
+    private var last = CMTime.invalid
+    private var decodingFailed = false
     private var session: VTDecompressionSession?
     private var format: CMFormatDescription?
     private var output: CMVideoFormatDescription?
     private let renderer: AVSampleBufferVideoRenderer
-    init(_ renderer: AVSampleBufferVideoRenderer) { self.renderer = renderer }
+    init(_ renderer: AVSampleBufferVideoRenderer, software: Bool) {
+        self.renderer = renderer
+        self.software = software
+    }
     deinit { reset() }
     func reset() {
         if let session { VTDecompressionSessionInvalidate(session) }
         session = nil
         format = nil
         output = nil
+        buffered.removeAll()
+        lowerOffset = .zero
+        last = .invalid
+        decodingFailed = false
+    }
+
+    private func display(until bound: CMTime) {
+        while let first = buffered.first,first.time <= bound || buffered.count > depth {
+            buffered.removeFirst()
+            if last.isValid && first.time <= last { continue }
+            last = first.time
+            renderer.enqueue(first.sample)
+        }
     }
     func render(_ frame: MediaFrame) throws {
         guard let desc = frame.format else { return }
         if format != desc {
             reset()
             var s: VTDecompressionSession?
-            let spec: [CFString:Any] = [kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder:false]
+            let spec: [CFString:Any] = [kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder:!software]
             let attrs: [CFString:Any] = [kCVPixelBufferIOSurfacePropertiesKey:[:] as [String:Any],
                 kCVPixelBufferPixelFormatTypeKey:kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
             let err = VTDecompressionSessionCreate(allocator:kCFAllocatorDefault,formatDescription:desc,
                 decoderSpecification:spec as CFDictionary,imageBufferAttributes:attrs as CFDictionary,
                 outputCallback:nil,decompressionSessionOut:&s)
-            guard err == noErr, let s else { throw AppFailure("该线路没有软件解码器，请切回硬解优先") }
+            guard err == noErr, let s else { throw AppFailure(software ? "该线路没有软件解码器，请切回硬解优先" : "无法启动视频解码器，请切换线路") }
+            let size = CMVideoFormatDescriptionGetDimensions(desc)
+            depth = (32*1024*1024 / max(1, Int(size.width)*Int(size.height)*3/2)).clipped(3...12)
+            if #available(macOS 14.4,*) { renderer.presentationTimeExpectation = .monotonicallyIncreasing }
             session = s
             format = desc
         }
         guard let session else { return }
+        if frame.key { display(until:.positiveInfinity) }
+        // Both asynchronous and temporal processing flags are off. The
+        // callback completes before DecodeFrame returns on this serial queue.
         let err = VTDecompressionSessionDecodeFrame(session,sampleBuffer:frame.sample,flags:[],infoFlagsOut:nil) { [weak self] status,_,image,time,duration in
-            guard let self, status == noErr, let image else { return }
+            guard let self else { return }
+            guard status == noErr, let image else { self.decodingFailed = true; return }
             if self.output == nil {
                 CMVideoFormatDescriptionCreateForImageBuffer(allocator:kCFAllocatorDefault,imageBuffer:image,formatDescriptionOut:&self.output)
             }
@@ -65,10 +96,13 @@ private final class CompatibilityVideo {
             var buffer: CMSampleBuffer?
             if CMSampleBufferCreateReadyWithImageBuffer(allocator:kCFAllocatorDefault,imageBuffer:image,formatDescription:output,
                 sampleTiming:&timing,sampleBufferOut:&buffer) == noErr, let buffer {
-                self.renderer.enqueue(buffer)
-            }
+                let index = self.buffered.firstIndex { $0.time > time } ?? self.buffered.count
+                self.buffered.insert((time,buffer),at:index)
+            } else { self.decodingFailed = true }
         }
-        if err != noErr { throw AppFailure("软件解码失败，请切换解码方式") }
+        if err != noErr || decodingFailed { throw AppFailure("视频解码失败，请切换解码方式") }
+        lowerOffset = min(lowerOffset,frame.pts-frame.dts)
+        display(until:frame.dts+lowerOffset)
     }
 }
 
@@ -80,7 +114,13 @@ final class FLVPlayback: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let clock = AVSampleBufferRenderSynchronizer()
     private let audio = AVSampleBufferAudioRenderer()
     private let video: AVSampleBufferVideoRenderer
-    private let software: CompatibilityVideo?
+    private let ordered: OrderedVideo?
+    private let software: Bool
+    private var positiveCompositionTime = true
+    private var recover = true
+    func setRecovery(_ value: Bool) {
+        queue.async { [self] in recover = value }
+    }
     private var session: URLSession?
     private var task: URLSessionDataTask?
     private var displayGeneration = 0
@@ -101,6 +141,14 @@ final class FLVPlayback: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private var retries = 0
     private var lastMetrics: (frames:Int,drops:Int,time:Double)?
     private var measuring = false
+    private var observedDrops = 0
+    private var observedFrames = 0
+    #if TESTING
+    private var catchUp = true
+    func setCatchUp(_ value: Bool) { queue.async { [self] in catchUp = value } }
+    #else
+    private let catchUp = true
+    #endif
     private var pending: [MediaFrame] = []
     private var pendingBytes = 0
     private var draining = false
@@ -113,7 +161,8 @@ final class FLVPlayback: NSObject, URLSessionDataDelegate, @unchecked Sendable {
          onRenew: @escaping @Sendable ()->Void) {
         self.layer = layer
         self.video = layer.sampleBufferRenderer
-        self.software = software ? CompatibilityVideo(layer.sampleBufferRenderer) : nil
+        self.software = software
+        self.ordered = software ? OrderedVideo(layer.sampleBufferRenderer,software:true) : nil
         self.onStats = onStats
         self.onRenew = onRenew
         super.init()
@@ -149,6 +198,7 @@ final class FLVPlayback: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     }
     private func connect(_ next: Source) {
         let resume = self.source != nil
+        positiveCompositionTime = true
         task?.cancel()
         task = nil
         if resume {
@@ -159,6 +209,7 @@ final class FLVPlayback: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         refreshing = false
         suspended = false
         source = next
+        updateDiscard()
         waiting = true
         suppressUntilKey = true
         lastBytes = ProcessInfo.processInfo.systemUptime
@@ -172,6 +223,9 @@ final class FLVPlayback: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         task?.resume()
     }
     func setVolume(_ level: Float) { queue.async { [self] in audio.volume = level } }
+    private func updateDiscard() {
+        parser.discardVideoPayload = (!videoEnabled || paused) && recorder == nil
+    }
     func setVideo(_ enabled: Bool) {
         queue.async { [self] in
             guard enabled != videoEnabled else { return }
@@ -179,28 +233,42 @@ final class FLVPlayback: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             visibleFrame = false
             primed = false
             videoEnabled = enabled
+            updateDiscard()
             suppressUntilKey = true
             lastVideo = ProcessInfo.processInfo.systemUptime
             if !enabled {
+                video.stopRequestingMediaData()
+                audio.stopRequestingMediaData()
+                pending.removeAll { $0.video }
+                pendingBytes = pending.reduce(0) { $0+$1.bytes }
                 video.flush(removingDisplayedImage:true,completionHandler:nil)
-                software?.reset()
+                ordered?.reset()
+                draining = true
+                drain()
             }
         }
     }
     func pauseWhileRecording(_ pause: Bool) {
         queue.async { [self] in
             paused = pause
+            updateDiscard()
             resetTimeline()
             if !pause { lastVideo = ProcessInfo.processInfo.systemUptime }
         }
     }
     func record(to file: URL,didWrite: @escaping @Sendable ()->Void = {}) {
-        queue.async { [self] in if !stopped && recorder == nil { recorder = MovieCapture(file:file,didWrite:didWrite) } }
+        queue.async { [self] in
+            if !stopped && recorder == nil {
+                recorder = MovieCapture(file:file,didWrite:didWrite)
+                updateDiscard()
+            }
+        }
     }
     func stopRecording(_ done: @escaping (CaptureResult)->Void) {
         queue.async { [self] in
             guard let current = recorder else { done(CaptureResult(file:nil,warning:"没有正在进行的录像")); return }
             recorder = nil
+            updateDiscard()
             current.finish(done)
         }
     }
@@ -248,7 +316,7 @@ final class FLVPlayback: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         pendingBytes = 0
         video.flush(removingDisplayedImage:true,completionHandler:nil)
         audio.flush()
-        software?.reset()
+        ordered?.reset()
         running = false
         primed = false
         suppressUntilKey = true
@@ -283,7 +351,7 @@ final class FLVPlayback: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             firstPacket = frame.pts.seconds
         }
         if pending.isEmpty && ready(frame) { try render(frame); return }
-        guard pending.count < 480 && pendingBytes+frame.bytes <= 12*1024*1024 else {
+        guard pending.count < 960 && pendingBytes+frame.bytes <= 12*1024*1024 else {
             stats.dropped += 1
             resetTimeline()
             return
@@ -324,8 +392,21 @@ final class FLVPlayback: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private func render(_ frame: MediaFrame) throws {
         if frame.video {
             guard videoEnabled else { return }
-            if let software { try software.render(frame) }
-            else { video.enqueue(frame.sample) }
+            if let ordered { try ordered.render(frame) }
+            else {
+                // Decode timestamps increase even when presentation order
+                // changes (B frames). PTS is not necessarily monotonic. Give
+                // AVFoundation the lower bound, never the latest frame's PTS.
+                if #available(macOS 14.4,*),positiveCompositionTime {
+                    if frame.pts >= frame.dts {
+                        video.presentationTimeExpectation = .minimumUpcoming(frame.dts)
+                    } else {
+                        positiveCompositionTime = false
+                        video.presentationTimeExpectation = .none
+                    }
+                }
+                video.enqueue(frame.sample)
+            }
             submitted += 1
             stats.videoFrames += 1
         } else {
@@ -338,7 +419,7 @@ final class FLVPlayback: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             waiting = false
             stats.size = "\(parser.dimensions.width) × \(parser.dimensions.height)"
             stats.codec = parser.codec
-            stats.decoder = software == nil ? "系统优先 · AVFoundation" : "软件兼容 · VideoToolbox"
+            stats.decoder = software ? "软件兼容 · VideoToolbox" : "系统优先 · AVFoundation"
         }
     }
 
@@ -359,17 +440,26 @@ final class FLVPlayback: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             if #unavailable(macOS 14.4) { visibleFrame = video.status == .rendering && stats.videoFrames > 0 }
             if (visibleFrame || !videoEnabled) && stats.firstFrame == 0 { stats.firstFrame = now-startTime }
             stats.playing = primed && available > -0.35 && (visibleFrame || !videoEnabled)
-            if available > 1.65 && clock.rate == 1 { clock.rate = 1.04 }
+            if catchUp && available > 1.65 && clock.rate == 1 { clock.rate = 1.04 }
             if available < 0.65 && clock.rate > 1 { clock.rate = 1 }
             stats.rate = Double(clock.rate)
             if videoEnabled && visibleFrame { reportFrames() }
             else { lastMetrics = nil; stats.outputFPS = nil }
             if available < -0.9 && !refreshing { resetTimeline() }
         }
-        if !suspended && !refreshing && (now-lastBytes > (waiting ? 12 : 3.5) ||
-           (!paused && videoEnabled && now-lastVideo > 10) || (source?.expires?.timeIntervalSinceNow ?? 300) < 18) {
-            refreshing = true
-            onRenew()
+        if !suspended && !refreshing {
+            let stalled = now-lastBytes > (waiting ? 12 : 3.5) && (stats.buffer < 0.5 || !running)
+            let missing = !paused && videoEnabled && now-lastVideo > 10
+            let expiring = (source?.expires?.timeIntervalSinceNow ?? 300) < 18
+            if recover || recorder != nil {
+                if stalled || missing || expiring {
+                    refreshing = true
+                    onRenew()
+                }
+            } else if stalled || missing {
+                fail("当前线路中断")
+                return
+            }
         }
         onStats(stats)
     }
@@ -378,18 +468,25 @@ final class FLVPlayback: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         guard #available(macOS 14.4,*), !measuring else { return }
         measuring = true
         video.loadVideoPerformanceMetrics { [weak self] item in
-            let total = item?.totalNumberOfFrames, dropped = item?.numberOfDroppedFrames
+            let total = item?.totalNumberOfFrames, dropped = item?.numberOfDroppedFrames, delay = item?.totalAccumulatedFrameDelay
             self?.queue.async { [weak self] in
                 guard let self else { return }
                 self.measuring = false
                 guard let total,let dropped,!self.stopped else { return }
                 let now = ProcessInfo.processInfo.systemUptime
-                let frames = max(0,total-dropped)
+                let reset = total < self.observedFrames || dropped < self.observedDrops
+                let delta = total - (reset ? 0 : self.observedFrames)
+                let missed = dropped - (reset ? 0 : self.observedDrops)
+                self.stats.dropped += missed
+                self.stats.reportedFrames += delta
+                self.stats.frameDelay = delay ?? 0
+                self.observedDrops = dropped
+                self.observedFrames = total
+                let frames = max(self.stats.displayed,self.stats.reportedFrames - self.stats.dropped)
                 if let last = self.lastMetrics,frames >= last.frames {
                     let duration = now-last.time
                     if duration >= 0.5 { self.stats.outputFPS = Double(frames-last.frames)/duration }
-                    self.stats.dropped += max(0,dropped-last.drops)
-                } else { self.stats.dropped += dropped }
+                }
                 self.stats.displayed = frames
                 self.lastMetrics = (frames,dropped,now)
             }

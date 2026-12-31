@@ -15,9 +15,10 @@ enum Tab: String, CaseIterable, Identifiable {
     }
 }
 enum Panel: Identifiable {
-    case groups, login(Service), filters(Message?), comments, playback, details, history, recordings, updates, logs, keys, restore(Backup), accounts
+    case official(Service,URL), groups, login(Service), filters(Message?), comments, playback, details, history, recordings, updates, logs, keys, restore(Backup), accounts
     var id: String {
         switch self {
+        case .official(let p,_): return p.short+"官方搜索"
         case .groups: return "管理分组"
         case .login(let p): return p.short+"登录"
         case .filters: return "弹幕屏蔽"

@@ -188,20 +188,24 @@ struct Tars {
         group += Data([22,0])
         return [envelope(1,profile),envelope(16,group)]
     }
-    static func messages(_ data: Data) -> [Message] {
+    static func messages(_ data: Data) -> [Message] { delivery(data).rows }
+    static func delivery(_ data: Data) -> (channel:Int,rows:[Message]) {
         var reader = Tars(data:data)
-        guard let outer = try? reader.record(0),let push = try? outer[1].decoded() else { return [] }
-        var packets = [Value]()
-        if outer[0].integer == 7 && push[1].integer == 1400 { packets.append(push[2]) }
-        if outer[0].integer == 22,case .list(let many) = push[1] {
-            packets += many.filter { $0[0].integer == 1400 }.map { $0[1] }
+        guard let outer = try? reader.record(0),let push = try? outer[1].decoded() else { return (0,[]) }
+        let command = outer[0].integer
+        var packets = [(Value,Int)]()
+        let group = command == 7 ? push[4].string : push[0].string
+        let channel = command * 10 + (group.hasPrefix("live:") ? 1 : group.hasPrefix("chat:") ? 2 : 0)
+        if command == 7 && push[1].integer == 1400 { packets.append((push[2],push[5].integer)) }
+        if command == 22,case .list(let many) = push[1] {
+            packets += many.filter { $0[0].integer == 1400 }.map { ($0[1],$0[2].integer) }
         }
-        return packets.compactMap { value in
+        return (channel,packets.compactMap { value,number in
             guard let msg = try? value.decoded(), !msg[3].string.isEmpty else { return nil }
             let mode = msg[6][3].integer
             let rgb = msg[6][0].integer > 0 ? msg[6][0].integer : msg[5][0].integer
             return Message(name:msg[0][2].string.or("虎牙用户"),text:msg[3].string,color:rgb > 0 ? rgb & 0xffffff : 0xffffff,
-                           kind:mode == 2 ? .top : mode == 3 ? .bottom : .scroll)
-        }
+                           kind:mode == 2 ? .top : mode == 3 ? .bottom : .scroll,deliveryID:number != 0 ? number : nil)
+        })
     }
 }

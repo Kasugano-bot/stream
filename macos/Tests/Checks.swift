@@ -13,6 +13,7 @@ import AppKit
             let flags = Array(CommandLine.arguments.dropFirst())
             if let action = flags.first {
                 switch action {
+                case "resources": try await resources(Array(flags.dropFirst()))
                 case "benchmark": try await benchmarkChat(Array(flags.dropFirst()))
                 case "ui": try await ui(Array(flags.dropFirst()))
                 case "replay": try await replay(Array(flags.dropFirst()))
@@ -28,6 +29,7 @@ import AppKit
             } else {
                 try await core()
                 try await invalidFLV()
+                try await archiveOrder()
                 try codecs()
                 try await application()
                 print("PureStream · \(count) 项离线检查通过")

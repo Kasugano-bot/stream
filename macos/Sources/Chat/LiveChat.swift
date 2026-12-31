@@ -126,7 +126,15 @@ struct LiveChat {
                             try await client.send(.data(ChatCodec.douyu("type@=joingroup/rid@=\(number)/gid@=-9999/")))
                         }
                         rows = ChatCodec.readDouyu(data)
-                    case .huya: rows = mirrors.accept(Tars.messages(data),command:data.unpack(1,1) ?? 0)
+                    case .huya:
+                        let frame = Tars.delivery(data)
+                        rows = mirrors.accept(frame.rows,command:frame.channel)
+                        #if TESTING
+                        if !frame.rows.isEmpty, ProcessInfo.processInfo.environment["PURESTREAM_CHAT_STATS"] == "1" {
+                            let ids = frame.rows.compactMap(\.deliveryID)
+                            print("push channel=\(frame.channel) count=\(frame.rows.count) ids=\(ids.count) unique=\(Set(ids).count) kept=\(rows.count)")
+                        }
+                        #endif
                     default: break
                     }
                 case .string(let text):
@@ -144,6 +152,13 @@ struct LiveChat {
         } onCancel: { client.cancel(with:.goingAway,reason:nil) }
     }
 
+    static func mobileFeed(_ response: JSON) -> JSON? {
+        let outer = (response.raw as? String).flatMap { try? JSON(text:$0) } ?? response
+        if outer.has("result") && outer["result"].int != 1 { return nil }
+        let feed = outer.has("liveStreamFeeds") || !outer.has("data") ? outer : outer["data"]
+        guard feed.s("result").or(outer.s("result")) == "1" else { return nil }
+        return feed
+    }
     private func mobile() async throws {
         guard let live = room.chat["stream"], !live.isEmpty else { throw unavailable }
         var cursor = "", known = [String](), reported = false
@@ -152,19 +167,25 @@ struct LiveChat {
             if !cursor.isEmpty { q["cursor"] = cursor }
             var payload: JSON?
             for host in ["livev.m.chenzhongtech.com","m.gifshow.com"] {
-                if let obj = try? await endpoint.api("https://"+host+"/wap/live/feed",q,headers:["Referer":"https://livev.m.chenzhongtech.com/"]),
-                   obj.s("result","data.result") == "1" { payload = obj.has("liveStreamFeeds") ? obj : obj["data"]; break }
+                let url = try HTTP.address("https://"+host+"/wap/live/feed",q)
+                let headers = ["Referer":"https://livev.m.chenzhongtech.com/","Accept":"application/json, text/plain, */*",
+                               "User-Agent":"Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"]
+                if let result = try? await HTTP.shared.fetch(url,headers:headers,limit:2*1024*1024).json(),
+                   let body = Self.mobileFeed(result) {
+                    payload = body
+                    break
+                }
                 try Task.checkCancellation()
             }
             guard let payload else { throw unavailable }
             if !reported { state("已连接"); reported = true }
-            cursor = payload.s("cursor")
+            cursor = payload.s("cursor").or(cursor)
             var rows = [Message]()
             for item in payload.list("liveStreamFeeds") where item.s("type").lowercased() == "comment" {
                 let id = item.s("id","commentId").or(item.s("author.id")+item.s("time")+item.s("content"))
                 if known.contains(id) { continue }
                 known.append(id)
-                rows.append(Message(name:item.s("author.name","author.user_name","userName"),text:item.s("content")))
+                rows.append(Message(name:item.s("author.userName","author.name","author.user_name","userName").or("快手用户"),text:item.s("content")))
             }
             known = Array(known.suffix(256))
             if !rows.isEmpty { emit(rows) }
@@ -190,6 +211,26 @@ struct LiveChat {
             try await Task.sleep(for:.seconds(4))
         }
     }
+    static func webComments(_ page: JSON,known: inout [String]) -> [Message] {
+        var rows = [Message]()
+        for item in page.list("data.messages","data.message_list","data","messages").prefix(512) {
+            let method = item.s("method","type")
+            guard method == "WebcastChatMessage" || method == "chat" else { continue }
+            let data = item.has("payload") ? item["payload"] : item
+            var name = data.s("user.nickname","nickname")
+            var text = data.s("content","text")
+            if text.isEmpty,let body = Data(base64Encoded:data.string),let chat = try? Wire(body) {
+                name = chat.nested(2)?.text(3) ?? ""
+                text = chat.text(3)
+            }
+            let id = item.s("msg_id","id").or(name+"\u{0}"+text)
+            guard !text.isEmpty,!known.contains(id) else { continue }
+            known.append(id)
+            rows.append(Message(name:name,text:text))
+        }
+        known = Array(known.suffix(256))
+        return rows
+    }
     private func douyin() async throws {
         var q = Endpoint.douyinParameters, known = [String](), connected = false
         q.merge(["endpoint":"live_pc","room_id":number,"resp_content_type":"protobuf",
@@ -197,6 +238,19 @@ struct LiveChat {
         while !Task.isCancelled {
             let reply = try await endpoint.response(service.root+"/webcast/im/fetch/",q,
                 headers:["Referer":room.room.address],useAccount:true,limit:2*1024*1024)
+            if let page = try? JSON(data:reply.bytes),page.has("status_code") {
+                try page.check()
+                let incoming = Self.webComments(page,known:&known)
+                if !incoming.isEmpty {
+                    if !connected { state("已连接"); connected = true }
+                    emit(incoming)
+                } else if !connected { state("平台暂未返回弹幕") }
+                let cursor = page.s("cursor","data.cursor","extra.cursor")
+                if !cursor.isEmpty { q["cursor"] = cursor }
+                let delay = page.at("data.fetch_interval").int
+                try await Task.sleep(for:.milliseconds(delay > 0 ? delay.clipped(2000...15000) : (connected ? 3500 : 8500)))
+                continue
+            }
             guard let fields = try? Wire(reply.bytes),fields.has(2) || fields.has(1) || fields.has(5) else { throw unavailable }
             if !connected { state("已连接"); connected = true }
             q["cursor"] = fields.text(2)
@@ -221,7 +275,7 @@ struct LiveChat {
 /// Huya may push the same event on both subscription channels. Pair only
 /// messages from different envelopes and leave same-channel repeats alone.
 struct DuplicateChat {
-    private struct Entry { let at: Double; let command: Int }
+    private struct Entry { let at: Double; let command: Int; let id: Int? }
     private var last = [String:Entry]()
     mutating func accept(_ rows: [Message],command: Int,now: Double = ProcessInfo.processInfo.systemUptime) -> [Message] {
         guard !rows.isEmpty else { return [] }
@@ -229,11 +283,12 @@ struct DuplicateChat {
         if last.count > 512 { last.removeAll(keepingCapacity:true) }
         return rows.filter { row in
             let key = row.name+"\u{0}"+row.text
-            if let peer = last[key],now-peer.at < 1.5 && command != peer.command {
+            if let peer = last[key],now-peer.at < 1.5,
+               command != peer.command || (row.deliveryID != nil && row.deliveryID == peer.id) {
                 last.removeValue(forKey:key)
                 return false
             }
-            last[key] = Entry(at:now,command:command)
+            last[key] = Entry(at:now,command:command,id:row.deliveryID)
             return true
         }
     }

@@ -19,6 +19,18 @@ extension Endpoint {
         return resolved
     }
 
+    // Bilibili serves only the requested rendition per response. Pass the
+    // preference on the first request to avoid a second round trip at startup.
+    static func initialQuality(_ service: Service, rank: Int) -> String? {
+        guard service == .bilibili else { return nil }
+        switch rank {
+        case 1,4: return biliNames["400"]
+        case 2: return biliNames["250"]
+        case 3: return biliNames["80"]
+        default: return nil
+        }
+    }
+
     private func bili(_ target: Room, quality: String?, detailsOnly: Bool) async throws -> Broadcast {
         let host = "https://api.live.bilibili.com/"
         let info = try await api(host+"room/v1/Room/get_info",["room_id":target.roomId],useAccount:true)
@@ -190,8 +202,10 @@ extension Endpoint {
         let html = try await response(target.address,useAccount:true,limit:8*1024*1024).text
         let text = html.replacingOccurrences(of:#":(?:undefined|NaN|Infinity)(?=[,}])"#,with:":null",options:.regularExpression)
         guard let state = JSON.embedded(in:text,after:"__INITIAL_STATE__"),
-              let node = state.list("liveroom.playList","liveRoom.playList").first(where:{ $0.s("author.id","author.principalId").lowercased() == target.roomId.lowercased() }) ??
-                state.list("liveroom.playList","liveRoom.playList").first else { throw AppFailure("快手没有返回该房间资料") }
+              let node = state.list("liveroom.playList","liveRoom.playList").first(where:{ candidate in
+                  let identities = ["author.id","author.principalId","author.userId"].map { candidate.s($0).lowercased() }
+                  return identities.contains(target.roomId.lowercased())
+              }) else { throw AppFailure("快手没有返回该房间资料") }
         let live = node["liveStream"]
         var room = card(node) ?? target
         room.realRoomId = room.roomId
