@@ -1,5 +1,6 @@
 """Exercise release transitions offline, including interrupted uploads and concurrent writes."""
 import importlib.util
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase, main, mock
@@ -91,6 +92,26 @@ class SuiteTests(TestCase):
             with self.assertRaises(suite.Failure):
                 suite.apk_signer(bad, legacy=True)
         self.assertEqual(suite.apk_signer(report.replace("v1 scheme", "v9 scheme"), legacy=False), "b0" * 32)
+
+    def test_backup_cross_check(self):
+        fixture = suite.ROOT / "app/src/test/resources/macos-v2.json"
+        android = self.folder / "Android.json"
+        returned = self.folder / "Swift.json"
+        value = json.loads(fixture.read_text())
+        value["exportedAtEpochMs"] += 555
+        value["followGroups"][0]["id"] = "new-id"
+        android.write_text(json.dumps(value))
+        returned.write_text(json.dumps(value))
+        suite.cross_check_backup(android, returned, fixture)
+        value["followGroups"][0]["id"] = "changed"
+        returned.write_text(json.dumps(value))
+        with self.assertRaises(suite.Failure):
+            suite.cross_check_backup(android, returned, fixture)
+        value["followGroups"][0]["id"] = "new-id"
+        value["followedRooms"][0]["roomId"] = "changed"
+        returned.write_text(json.dumps(value))
+        with self.assertRaises(suite.Failure):
+            suite.cross_check_backup(android, returned, fixture)
 
     def test_bad_checksum(self):
         for name in self.names:

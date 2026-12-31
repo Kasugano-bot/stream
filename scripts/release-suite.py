@@ -176,6 +176,20 @@ def local_checks(tag, code, folder):
         run(exe, "--check-bundle", tag[1:])
 
 
+def cross_check_backup(android, swift, reference):
+    """Compare fresh output with the exact backup imported by the Kotlin tests."""
+    produced, returned, fixture = [json.loads(path.read_text()) for path in (android, swift, reference)]
+    require(produced["followGroups"][0]["id"] and
+            produced["followGroups"][0]["id"] == returned["followGroups"][0]["id"], "分组 ID 未能往返保留")
+    # The Kotlin seed creates a fresh UUID. Group membership and every other
+    # user preference must still match the values actually read by Android.
+    for data in (returned, fixture):
+        require(data["exportedAtEpochMs"] > 0 and len(data["followGroups"]) == 1, "备份缺少导出时间或示例分组")
+        del data["exportedAtEpochMs"]
+        del data["followGroups"][0]["id"]
+    require(returned == fixture, "Swift 回传内容与 Android 导入用例不一致")
+
+
 def ci(tag, code, require_clean):
     head = clean_head() if require_clean else git("rev-parse", "HEAD")
     clean = not git("status", "--porcelain", "--untracked-files=normal")
@@ -189,7 +203,10 @@ def ci(tag, code, require_clean):
     for flavor in ("Phone", "Tv"):
         android = ROOT / f"app/build/interop/test{flavor}DebugUnitTest/Android.json"
         require(android.is_file(), f"缺少 Android {flavor} 端导出的跨端测试备份")
-        run("macos/.build/Tests", "interop", android, ROOT / f"macos/.build/from-{flavor}.json")
+        output = ROOT / f"macos/.build/from-{flavor}.json"
+        run("macos/.build/Tests", "interop", android, output)
+        cross_check_backup(android, output, ROOT / "app/src/test/resources/macos-v2.json")
+        print(f"已核对 {flavor} → Mac → Android 备份的全部数据字段")
     files = manifest(DIST, tag)
     formal = bool(os.environ.get("KEYSTORE_PATH") or (ROOT / "keystore.properties").is_file())
     if formal:
