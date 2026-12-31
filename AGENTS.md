@@ -13,6 +13,7 @@ description: "PureStream (流光直播) 项目工程索引、分支生命周期�
 | 文档 / 脚本路径 | 核心定位与查阅时机 |
 | :--- | :--- |
 | [`README.md`](README.md) | 项目特性总览、本机 JDK 21 / Android SDK 环境要求、Deep-Link 命令行直达调试及应用内公私仓自更新说明。 |
+| [`docs/MACOS.md`](docs/MACOS.md) | Apple Silicon 原生应用、快捷键、播放与录制、跨端备份、测试及签名。三端发版使用 `./scripts/local-ci.sh ci --all` 与 `./scripts/local-ci.sh release vX.Y.Z`。 |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | **架构与协议白皮书**：整体分层、统一 `LivePlatformExtractor` / `DanmakuClient` 契约、B站/虎牙/斗鱼/抖音/快手/Twitch/Kick 七大平台 2026 防断流签名、弹幕接收与解析、Media3 软硬解 + FLV 无缝续期拼接、高刷精灵弹幕与崩溃安全录像设计。 |
 | [`docs/BRANCH_MANAGEMENT.md`](docs/BRANCH_MANAGEMENT.md) | **Git 分支管理与多智能体工作流规范（必读）**：`main` 主干唯一常驻原则、短生命周期主题分支命名（`feat/*`、`fix/*`、`perf/*`）、Swarm 隔离工作区不推远端与**合流即删（禁止遗留已合并分支）**闭环。 |
 | [`CHANGELOG.md`](CHANGELOG.md) | 遵循 Keep a Changelog 与 SemVer 2.0.0 的版本演进记录；每次发版前必须同步补齐对应 `[X.Y.Z]` 章节（发版脚本自动提取该章节作为 GitHub Release Notes）。 |

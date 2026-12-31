@@ -6,7 +6,11 @@
 
 ## 1. 总体分层与模块化架构
 
-### 设备发行版
+### macOS 原生客户端
+
+`macos/Sources` 与 Android 共享 JSON 备份协议、直播间地址、离线 IP 资源和版本号。Swift 进程内的 `Core` 保存资料和偏好，`Network` 负责平台目录、房间、登录和更新，`Player` 处理播放和录像，`Chat` 负责接收、过滤和渲染。AppKit 管理窗口、菜单和原生视频图层，SwiftUI 承载页面。高频聊天室和弹幕动画分别使用增量文本存储和 Core Animation，不向页面分发逐帧通知。详细约束和测试方法见 [Mac 使用与开发指南](MACOS.md)。
+
+### Android 设备发行版
 
 同一 `app` 模块用 `device` 产品维度生成 `phone` 和 `tv`。二者共用平台协议、播放器、弹幕、数据模型与 `StreamUiBridge`。各自的 `MainActivity` 放在对应源集，电视包追加 `.tv`，两个应用各自持有沙箱和版本码。手机版最低 API 28、目标 API 37，电视版最低 API 23、目标 API 33。仅手机清单声明文件分享、网页登录、录像回放和前台播放服务。
 

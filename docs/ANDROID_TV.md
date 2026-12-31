@@ -8,11 +8,11 @@ ARMv7 版包含使用 Neon 指令的 AndroidX 图形库。按 [Android NDK 说�
 
 ## 安装与升级
 
-找到文件名带 `-tv.` 的安装包，例如 `PureStream-v1.5.0-tv.2-release.apk`。通过 U 盘或设备已有的文件管理器安装。安装后在电视桌面或普通应用列表中打开「流光直播 TV」。若厂商桌面隐藏了侧载应用，可在系统设置的应用列表中打开。
+打开[最新发行页](https://github.com/Kasugano-bot/stream/releases/latest)，找到文件名以 `-tv-release.apk` 结尾的安装包，例如 `PureStream-v1.5.0-tv-release.apk`。通过 U 盘或设备已有的文件管理器安装。安装后在电视桌面或普通应用列表中打开「流光直播 TV」。若厂商桌面隐藏了侧载应用，可在系统设置的应用列表中打开。
 
 - 电视版包名为 `io.github.kasuganobot.stream.tv`，可以和手机包 `io.github.kasuganobot.stream` 同时安装。两版分别保存帐号、设置、关注与历史。
 - 电视安装包使用 V1、V2 和 V3 签名。电视版没有安装其他应用的权限。升级时安装同一签名、版本码更高的电视 APK 即可保留数据。请勿卸载后再升级。
-- 手机的「检查更新」只处理手机包。电视版使用独立的 `vX.Y.Z-tv.N` 预发布标签，不占用手机正式版的最新版本入口。
+- 手机的「检查更新」只处理手机包。从 1.5.0 起，电视、手机和 Mac 使用同一个正式版标签。旧电视预发布版 `1.5.0-tv.2` 可以直接覆盖升级。
 
 ## 只用遥控器观看
 
@@ -86,12 +86,12 @@ ARMv7 版包含使用 Neon 指令的 AndroidX 图形库。按 [Android NDK 说�
 ./scripts/local-ci.sh ci --tv
 ```
 
-筛选测试用于开发时快速验证，完整 CI 会运行所有共享测试、电视专用测试、实网探测、Lint 和 R8。省略 `--tv` 时默认构建手机版。安装包与同名 `.sha256` 校验文件保存在 `dist/`。发版前同步更新 `app/build.gradle.kts` 中的 `tvVersionName`、`tvVersionCode` 和更新日志。
+筛选测试用于开发时快速验证，完整 CI 会运行所有共享测试、电视专用测试、实网探测、Lint 和 R8。省略 `--tv` 时默认构建手机版。安装包与同名 `.sha256` 校验文件保存在 `dist/`。发版前将 `app/build.gradle.kts` 中的 `tvVersionName`、`tvVersionCode` 与手机版本同步，补齐更新日志，并按[三端发版流程](../README.md#发版流程与应用内自更新指南)核验。
 
 以下命令适用于已连接且获得调试授权的测试设备。先用 `adb devices -l` 核对设备。使用模拟器时，再用 `adb -s 设备序列号 emu avd name` 和 `adb -s 设备序列号 shell getprop ro.build.version.sdk` 核对名称与系统版本。多台设备并行时，可在以下命令的 `adb` 后加 `-t 连接编号`，编号取自本次连接的 `transport_id`。设备重新连接后应重新核对。
 
 ```bash
-adb install -r dist/PureStream-v1.5.0-tv.2-release.apk
+adb install -r dist/PureStream-v1.5.0-tv-release.apk
 adb shell am start -n io.github.kasuganobot.stream.tv/io.github.kasuganobot.stream.MainActivity
 adb shell input keyevent KEYCODE_DPAD_DOWN
 adb shell input keyevent KEYCODE_DPAD_CENTER

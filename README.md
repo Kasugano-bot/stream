@@ -1,14 +1,15 @@
 # PureStream · 流光直播
 
 <p align="center">
-  <strong>面向 Android 17 (API 37.2) 原生打造的超轻量、高刷、零广告七合一聚合直播客户端</strong><br/>
-  <sub>哔哩哔哩 (Bilibili) · 虎牙直播 (Huya) · 斗鱼直播 (Douyu) · 抖音直播 (Douyin) · 快手直播 (Kuaishou) · Twitch · Kick ｜ Material 3 Expressive 1.5.0 ｜ Kotlin 与 R8</sub>
+  <strong>为 Android 手机、电视与投影仪、Apple Silicon Mac 开发的轻量原生直播客户端</strong><br/>
+  <sub>哔哩哔哩 (Bilibili) · 虎牙直播 (Huya) · 斗鱼直播 (Douyu) · 抖音直播 (Douyin) · 快手直播 (Kuaishou) · Twitch · Kick ｜ Kotlin · Compose ｜ Swift · SwiftUI · AppKit</sub>
 </p>
 
 <p align="center">
   <img alt="Android 17 API 37.2" src="https://img.shields.io/badge/Android_17-API_37.2-3DDC84?logo=android&logoColor=white" />
   <img alt="手机 Android 9+" src="https://img.shields.io/badge/Phone-Android_9+-4CAF50" />
   <img alt="电视与投影仪 Android 6+" src="https://img.shields.io/badge/TV-Android_6+-00796B" />
+  <img alt="macOS 14+ Apple Silicon" src="https://img.shields.io/badge/macOS_14+-Apple_Silicon-333333?logo=apple" />
   <img alt="Kotlin 2.5" src="https://img.shields.io/badge/Kotlin-2.5.0-7F52FF?logo=kotlin&logoColor=white" />
   <img alt="Compose M3 Expressive" src="https://img.shields.io/badge/Material_3_Expressive-1.5.0-0061A4?logo=jetpackcompose&logoColor=white" />
   <img alt="Media3 1.11.1" src="https://img.shields.io/badge/Media3-1.11.1-FF6F00" />
@@ -21,13 +22,14 @@
 
 ## 项目简介
 
-**PureStream (`流光直播`)** 是一款专为现代 Android 设备设计的开源多平台直播聚合播放器。手机版面向 **Android 17 (API 37.2)** 与 **Jetpack Compose Material 3 Expressive (`1.5.0`)** 规范构建，在 **零广告、零后台追踪、零臃肿原生依赖** 的前提下，将 **哔哩哔哩、虎牙直播、斗鱼直播、抖音直播、快手直播、Twitch、Kick** 海内外七大主流直播平台的实时看播、120Hz 满帧精灵弹幕、多线路无感切换、长时不断流续期与无损直播录像融于一体。
+**PureStream (`流光直播`)** 是面向 Android 与 macOS 的开源多平台直播聚合播放器。手机版面向 **Android 17 (API 37.2)** 与 **Jetpack Compose Material 3 Expressive (`1.5.0`)** 规范构建，在 **零广告、零后台追踪、零臃肿原生依赖** 的前提下，将 **哔哩哔哩、虎牙直播、斗鱼直播、抖音直播、快手直播、Twitch、Kick** 海内外七大主流直播平台的实时看播、120Hz 满帧精灵弹幕、多线路无感切换、长时不断流续期与无损直播录像融于一体。
 
-七个平台共用一套原生播放器。两个版本可以安装在同一台设备上，登录、设置和观看记录各自保存。电视版重点适配 Android 6–13，支持遥控器操作。播放时打开「节点」后，可按确定键在线查询当前直播线路的 IP 属地。
+[从同一发行页下载三个版本及其 SHA-256 校验文件](https://github.com/Kasugano-bot/stream/releases/latest)。Mac 与手机沿用「发现、关注、分区、我的」四个入口，支持 JSON 备份互通。两个 Android 版本可以安装在同一台设备上，登录、设置和观看记录各自保存。电视版重点适配 Android 6–13，支持遥控器操作。播放时打开「节点」后，可按确定键在线查询当前直播线路的 IP 属地。
 
 | 设备 | 安装包 | 使用方式 |
 | --- | --- | --- |
-| Android 电视、机顶盒、投影仪，Android 6.0 起，含 32 位 ARMv7 | `PureStream-v1.5.0-tv.2-release.apk`，约 2.7 MiB | [遥控器操作、1080p 性能档、兼容显示和手机备份导入](docs/ANDROID_TV.md) |
+| Android 电视、机顶盒、投影仪，Android 6.0 起，含 32 位 ARMv7 | `PureStream-vX.Y.Z-tv-release.apk`，约 2.7 MiB | [遥控器操作、1080p 性能档、兼容显示和手机备份导入](docs/ANDROID_TV.md) |
+| Apple Silicon Mac，macOS 14 起 | `PureStream-vX.Y.Z-macos-arm64.zip`，约 3.5 MiB | [安装、签名、功能差异、快捷键与性能实测](docs/MACOS.md) |
 | Android 手机，Android 9 起 | `PureStream-vX.Y.Z-universal-release.apk`，约 10 MiB | 下方的触屏使用指南。包含约 2.95 MiB 的离线 IP 属地与运营商索引 |
 
 > 深入阅读底层协议与多媒体管线设计请参阅：[**架构设计与 2026 协议工程白皮书 (`docs/ARCHITECTURE.md`)**](docs/ARCHITECTURE.md) ｜ 版本演进记录请参阅：[**更新日志 (`CHANGELOG.md`)**](CHANGELOG.md)。
@@ -36,7 +38,7 @@
 
 ## 核心特性亮点
 
-[下载手机正式版](https://github.com/Kasugano-bot/stream/releases/latest) · [构建电视与投影版](docs/ANDROID_TV.md) · [同类项目调研与功能取舍](docs/FEATURE_RESEARCH.md)
+[下载三个正式版](https://github.com/Kasugano-bot/stream/releases/latest) · [Mac 使用指南](docs/MACOS.md) · [电视与投影版](docs/ANDROID_TV.md) · [同类项目调研与功能取舍](docs/FEATURE_RESEARCH.md)
 
 ### 手机使用指南
 
@@ -214,35 +216,35 @@ adb shell am start -n io.github.kasuganobot.stream/.MainActivity \
 
 ## 发版流程与应用内自更新指南
 
-### 1. 本机 CI 验证与本机编译发版 (`scripts/local-ci.sh`)
+### 1. 本机 CI、编译与发版
 
-项目使用本机 CI 完成单元测试、国内五平台实网探测、R8 编译、V3 签名和 GitHub Release 上传。正式发布前还会校验签名及 16 KB 页对齐。
+发布机需要 Apple Silicon、macOS 14 或更高版本、Swift 6 工具链、Android SDK、JDK 21、Python 3.9 或更高版本，以及已登录的 GitHub CLI。只开发 Android 时仍可单独运行原有命令。
 
-- **完整 CI** 会为选定版本运行 `lintPhoneRelease` 或 `lintTvRelease`、单元测试和 Release 编译，并校验包名、版本、签名、16 KB 页对齐和 SHA-256。电视版另查 API 23 / 33、V1 / V2 签名、双桌面入口、架构和离线 IP 资源。产物保存在 `dist/` 下。
-  ```bash
-  ./scripts/local-ci.sh ci
-  ./scripts/local-ci.sh ci --tv
-  ```
-- **仅编译并校验安装包**
-  ```bash
-  ./scripts/local-ci.sh build v1.4.11
-  ```
-- **发布至 GitHub Releases** 前，请配置正式签名，登录 GitHub CLI（`gh`），更新版本名、版本码和 `CHANGELOG.md`，并确保本机与远端 `main` 同步。以下两种模式按需选择一种。
-  ```bash
-  # 默认模式将打标签并上传 APK 和校验文件，保留为草稿
-  ./scripts/local-ci.sh release v1.4.11
+| 命令 | 作用 |
+| --- | --- |
+| `./scripts/local-ci.sh ci` | 手机，含实网探测、单元测试、Lint、R8、APK 签名和 16 KiB 对齐验证 |
+| `./scripts/local-ci.sh ci --tv` | 电视与投影仪，额外检查 API 23 / 33、桌面入口、架构、V1 和 V2 签名及资源 |
+| `./scripts/local-ci.sh ci --macos` | Swift 离线测试、单一 arm64 构建、签名、压缩后重新解包并启动自检 |
+| `./scripts/local-ci.sh test --suite` | 离线检查三端发版逻辑 |
+| `./scripts/local-ci.sh ci --all v1.5.0` | 执行全部检查，验证 Kotlin 与 Swift 备份互通，产物保存到 `dist/` |
 
-  # 仅在确认发布期间目标仓库只有一个写入方时使用此模式直接公开
-  ./scripts/local-ci.sh release v1.4.11 --publish --confirm-exclusive-writer
-  ```
-- **一键清理已合并入 `main` 的本地/远端遗留分支**（分支生命周期规范详见 [`docs/BRANCH_MANAGEMENT.md`](docs/BRANCH_MANAGEMENT.md)）：
-  ```bash
-  ./scripts/local-ci.sh prune-branches
-  ```
+每次发布同步修改 `app/build.gradle.kts` 的手机和电视版本名、版本码及 `CHANGELOG.md`，Mac 自动使用同一版本。将开发分支合入本机 `main`，确认远端主干包含在本次提交内，配置 Android 正式签名并按[Mac 构建说明](docs/MACOS.md)选择签名身份。
+
+```bash
+# 完整 CI 后推送 main 和注释标签。上传三个安装包和三个同名 .sha256 并回读，默认保留草稿。
+./scripts/local-ci.sh release v1.5.0
+
+# 核对回显的草稿 ID，确认发布期间只有当前写入方后，再公开同一份草稿。
+./scripts/local-ci.sh release v1.5.0 --skip-tests --resume-draft 123456 --publish --confirm-exclusive-writer
+```
+
+第一步也可以在已经通过完整三端 CI 的同一干净提交上加 `--skip-tests`。这个参数要求本地已有匹配提交、版本及所有文件摘要的 CI 记录。示例中的 `123456` 应替换为实际 ID。若上传中断，先核对仓库、标签和草稿，再使用 `--resume-draft` 只补缺失资产。发现意外资产、同名替换或摘要变化时会停止。公开后再次回读，并核对标签和最新发行页。
+
+合流后按[分支管理规范](docs/BRANCH_MANAGEMENT.md)清理本次已合并分支。
 
 ### 2. 手机应用内自更新配置（支持 Public 公开仓与 Private 私有仓）
 
-电视版通过同签名的电视 APK 覆盖升级。电视发行标签独立使用 `vX.Y.Z-tv.N`，手机更新器会跳过这些标签和电视包。详见[电视发行与验证](docs/ANDROID_TV.md)。
+电视版通过同签名的电视 APK 覆盖升级。自 1.5.0 起三端共用稳定版标签。手机更新器选择通用 APK，Mac 更新器只接受当前标签对应的 arm64 ZIP。详见[电视发行与验证](docs/ANDROID_TV.md)。
 
 打开应用进入 **「我的 -> 应用更新 / GitHub 仓库设置」**：
 
@@ -260,6 +262,7 @@ adb shell am start -n io.github.kasuganobot.stream/.MainActivity \
 
 ```text
 .
+├── macos/                           # Swift 客户端、测试与性能对照
 ├── scripts/
 │   └── local-ci.sh                  # 本机全量 CI 实网测试、Release 签名编译与 GitHub 发版脚本
 ├── app/
@@ -313,6 +316,6 @@ adb shell am start -n io.github.kasuganobot.stream/.MainActivity \
 
 本项目基于 [MIT License](LICENSE) 开源发布。
 
-手机版的 IP 属地索引由 [ip2region 的 IPv4 和 IPv6 数据](https://github.com/lionsoul2014/ip2region/tree/6a53f6acfca7c3a5bdaa953cd1745fc7dc6b920f/data) 转换而来，随包保留[原作者与 MIT 许可声明](app/src/phone/assets/ip2region-LICENSE.txt)。离线索引的生成方式见[播放实测与反馈](docs/PLAYBACK_DIAGNOSTICS.md)。
+手机版和 Mac 版的 IP 属地索引由 [ip2region 的 IPv4 和 IPv6 数据](https://github.com/lionsoul2014/ip2region/tree/6a53f6acfca7c3a5bdaa953cd1745fc7dc6b920f/data) 转换而来，随包保留[原作者与 MIT 许可声明](app/src/phone/assets/ip2region-LICENSE.txt)。离线索引的生成方式见[播放实测与反馈](docs/PLAYBACK_DIAGNOSTICS.md)。
 
 电视版不打包离线索引。手动查询节点属地时使用 [IP9 免费 IP 查询接口](https://www.ip9.com.cn/)，仅提交当前媒体节点的公网 IP。接口服务方也能看到请求的出口 IP。
